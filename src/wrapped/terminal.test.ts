@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { stripVTControlCharacters as plain } from 'node:util';
 import { renderTerminalCard, yearSparkline } from './terminal.ts';
+import { WRAPPED_CMD } from '../site.ts';
 import type { WrappedData } from './types.ts';
 
 const DATA: WrappedData = {
@@ -83,7 +84,7 @@ describe('terminal card', () => {
     expect(out).toContain('649 times you cut Claude off mid-task');
     expect(out).not.toContain('should work');
     expect(out).toContain('word of the year: refactor');
-    expect(out).toContain('curl -fsSL https://sessions.engineering/wrapped | sh');
+    expect(out).toContain(WRAPPED_CMD);
   });
 
   test('the year strip fits the card and leaves silent weeks blank', () => {

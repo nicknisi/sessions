@@ -65,7 +65,7 @@ const HISTORY = [
 const REFUSALS = [
   {
     title: 'Nothing is uploaded',
-    body: 'Every transcript searched is already on your disk, the index is a local SQLite file, and the report and wrapped are HTML written to your machine and opened from it. There is no account and no server. The one seam that talks to anything is <code>--roast</code>, which hands your computed <em>stats</em> — counts and project names, never transcript text — to an agent CLI you already have installed.',
+    body: 'Every transcript searched is already on your disk, the index is a local SQLite file, and the report and wrapped are HTML written to your machine and opened from it. There is no account and no server. The one seam that talks to anything is the wrapped AI roast (skip with <code>--no-roast</code>), which hands only your computed <em>stats</em> — counts with repo and file names redacted by default, never transcript text — to an agent CLI you already have installed.',
   },
   {
     title: 'Every MCP tool is read-only',
@@ -340,8 +340,9 @@ const lede = 'text-[15.5px] leading-[1.62] text-ink-2';
             </p>
             <p>
               No install needed:
-              <code class="font-mono text-[14px] text-ink">curl -fsSL https://sessions.engineering/wrapped | sh</code>
-              downloads the binary, checks its checksum, and runs it.
+              <code class="font-mono text-[14px] text-ink">npx @nicknisi/sessions wrapped</code>
+              (or <code class="font-mono text-[14px] text-ink">curl -fsSL https://sessions.engineering/wrapped | sh</code>
+              without Node).
             </p>
           </SectionHead>
 
@@ -354,15 +355,15 @@ const lede = 'text-[15.5px] leading-[1.62] text-ink-2';
               [
                 {
                   title: 'The slides are chosen, not fixed',
-                  body: 'Every candidate stat is scored for how notable it is in your data, and only the top ones render. A daylight coder never sees a 3 AM slide.',
+                  body: 'Every candidate stat is scored for how notable it is in your data, and only the top ones render — from hidden thinking-block confessions to 15-minute agent rebounds.',
                 },
                 {
-                  title: 'It ends with a reveal',
-                  body: 'A coding personality built from three behavioural axes, with the evidence printed on the card — then a shareable image at 1200×630 or 1080×1920.',
+                  title: 'Five procedural card styles + Stealth',
+                  body: 'Every slide exports as a Braun Swiss x Hardware PNG (Spec Sheet, 4-Key Pad, Caught On Tape, Movie Poster, Job Title, Toxic Friend) in Bone, Slate, or Signal finishes — with black censor bars hiding private repos by default.',
                 },
                 {
-                  title: 'Roast mode is opt-in',
-                  body: 'Hands your stats to an agent CLI you already have and asks it to improvise. Only stats are sent, never transcripts, and it fails open.',
+                  title: 'Fast AI roast, fail-open by default',
+                  body: 'Runs a stripped, ephemeral local agent CLI on stats only (25s cap, --no-roast to skip). Never sends transcripts, stamps provenance, and fails open cleanly.',
                 },
               ].map(item => (
                 <Panel as="section" pad="tight">

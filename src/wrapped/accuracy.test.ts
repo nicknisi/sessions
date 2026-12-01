@@ -18,11 +18,13 @@ describe('isJunkCwd', () => {
     expect(isJunkCwd('/private/tmp/my-app')).toBe(true);
     expect(isJunkCwd('/tmp/test4')).toBe(true);
     expect(isJunkCwd('/Users/nick/Library/Application Support/CodexBar/ClaudeProbe')).toBe(true);
+    expect(isJunkCwd('/Users/nick/.pi/agent/subagent-worktrees/abc-123')).toBe(true);
+    expect(isJunkCwd('C:\\Users\\nick\\.pi\\agent\\subagent-worktrees\\abc-123')).toBe(true);
   });
 
   test('junkCwdSql produces NOT LIKE clauses for the qualified column', () => {
     const sql = junkCwdSql('s.cwd');
-    expect(sql).toContain('s.cwd NOT LIKE');
+    expect(sql).toContain("replace(s.cwd, char(92), '/') NOT LIKE");
     expect(sql).toContain('/var/folders/');
     expect(sql).toContain('/private/tmp/');
     expect(sql).toContain('/ClaudeProbe');
@@ -103,5 +105,33 @@ describe('computeEventStats model tracking', () => {
     );
     expect(stats.modelFirsts.get('Opus 4.5')?.firstTopDay).toBe('2026-02-01');
     expect(stats.modelFirsts.get('Sonnet 4.6')?.firstTopDay).toBeNull();
+  });
+
+  test('tracks fastMode, subagents, and 5-minute parallel active bursts', () => {
+    const base = {
+      tool: 'claude-code' as const,
+      provider: 'anthropic' as const,
+      model: 'claude-opus-4-6',
+      projectPath: '/Users/nick/Developer/cli',
+      tokens: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0 },
+    };
+    const stats = computeEventStats(
+      [
+        // Session A active 10:00 -> 10:04 (4 min)
+        { ...base, sessionId: 'a', timestamp: '2026-02-01T10:00:00Z', speed: 'fast' },
+        { ...base, sessionId: 'a', timestamp: '2026-02-01T10:04:00Z' },
+        // Session B overlaps 10:02 -> 10:06 (2 min overlap with A)
+        { ...base, sessionId: 'b', timestamp: '2026-02-01T10:02:00Z' },
+        { ...base, sessionId: 'b', timestamp: '2026-02-01T10:06:00Z' },
+        // Subagent dispatch does not inflate human parallel sessions
+        { ...base, sessionId: 'a', timestamp: '2026-02-01T10:03:00Z', agent: { id: 'ag1', type: 'Explore' } },
+      ],
+      'UTC',
+    );
+    expect(stats.fastMode?.events).toBe(1);
+    expect(stats.subagents?.dispatches).toBe(1);
+    expect(stats.subagents?.topTypes).toEqual([{ type: 'Explore', dispatches: 1 }]);
+    expect(stats.parallel?.peakConcurrent).toBe(2);
+    expect(stats.parallel?.pctMultitasking).toBeGreaterThan(30);
   });
 });

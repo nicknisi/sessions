@@ -80,8 +80,11 @@ describe('parseWrappedArgs', () => {
     expect(o.offline).toBe(true);
   });
 
-  test('parses --roast and --roast-with', () => {
+  test('parses --roast, --no-roast, --roast-with, and --stealth flags', () => {
     expect(parseWrappedArgs(['--roast']).roast).toBe(true);
+    expect(parseWrappedArgs(['--no-roast']).roast).toBe(false);
+    expect(parseWrappedArgs(['--stealth']).stealth).toBe(true);
+    expect(parseWrappedArgs(['--no-stealth']).stealth).toBe(false);
     const o = parseWrappedArgs(['--roast-with', 'codex']);
     expect(o.roast).toBe(true);
     expect(o.roastWith).toBe('codex');
@@ -365,6 +368,45 @@ describe('runWrapped', () => {
     const html = readFileSync(out, 'utf8');
     expect(html).toContain('A bespoke roast');
     expect(html).toContain('id="extra-0"');
+  });
+
+  test('fires onBeforeRoast before running the AI verdict and honors --no-roast', async () => {
+    const order: string[] = [];
+    const out = join(tmp, 'hook.html');
+    await runWrapped({
+      tz: 'UTC',
+      stdout: false,
+      offline: true,
+      roots,
+      now: NOW,
+      out,
+      roast: true,
+      roastWith: 'claude',
+      noContent: true,
+      onBeforeRoast: () => order.push('before-roast'),
+      roastRunner: async () => {
+        order.push('roast');
+        return '[{"headline":"fast verdict"}]';
+      },
+    });
+    expect(order).toEqual(['before-roast', 'roast']);
+
+    let called = false;
+    await runWrapped({
+      tz: 'UTC',
+      stdout: false,
+      offline: true,
+      roots,
+      now: NOW,
+      out: join(tmp, 'no-roast.html'),
+      roast: false,
+      noContent: true,
+      roastRunner: async () => {
+        called = true;
+        return '[{"headline":"should not run"}]';
+      },
+    });
+    expect(called).toBe(false);
   });
 
   test('a long extra headline steps down to the punchline ramp instead of overflowing', async () => {

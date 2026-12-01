@@ -14,8 +14,10 @@
 export const SITE_HOST = 'sessions.engineering';
 export const SITE_URL = `https://${SITE_HOST}`;
 
-/** The no-install command, printed on every wrapped image: an image cannot be
- *  clicked, but a command someone can read off it can be typed. */
-// The scheme is explicit: a bare host makes curl start over plain HTTP, and the
-// script it fetches is the thing doing the verifying.
-export const WRAPPED_CMD = `curl -fsSL ${SITE_URL}/wrapped | sh`;
+/** The primary zero-install command printed on every wrapped image and terminal
+ *  card: short enough to read and type off a 350px mobile screenshot, works on
+ *  macOS, Linux, and Windows. */
+export const WRAPPED_CMD = 'npx @nicknisi/sessions wrapped';
+
+/** Shell fallback for machines without Node.js. */
+export const WRAPPED_CURL_CMD = `curl -fsSL ${SITE_URL}/wrapped | sh`;

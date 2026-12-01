@@ -1,7 +1,7 @@
 import { describe, test, expect } from 'bun:test';
 import { buildCandidates, selectFunCards, selectPersona, selectWordOfYear } from './select.ts';
 import { costEquivalence, heroClass, prettyModel } from './html.ts';
-import { cleanTitle, commandFamily, mineWords } from './content.ts';
+import { cleanTitle, commandFamily, minePromptHabits, mineWords } from './content.ts';
 import type { WrappedContentStats, WrappedRhythm } from './types.ts';
 import type { WrappedEventStats } from './compute.ts';
 
@@ -157,6 +157,95 @@ describe('dynamic selection', () => {
     const aiSorry = buildCandidates(contentWith({ userSorry: 2, assistantApology: 20 }), quietRhythm);
     const sb2 = aiSorry.find((c) => c.stat.label.includes('apology scoreboard'))!;
     expect(sb2.stat.sub).not.toContain('you apologized to the robot');
+  });
+
+  test('20/10 behavioral themes fire from thinking, manners, rebounds, caveman, and event extras', () => {
+    const richContent = contentWith(
+      { interrupts: 120, greatCatch: 40, myBad: 25 },
+      {
+        thinking: {
+          sessions: 200,
+          chars: 5_000_000,
+          gossipUser: 140,
+          feltStuck: 35,
+          admittedConfused: 25,
+          secretOops: 22,
+          calledUgly: 18,
+          caughtOverengineering: 12,
+          sensedFrustration: 11,
+        },
+        manners: {
+          pleaseShort: 120,
+          thanksShort: 3,
+          begToThankRatio: 40,
+          politeClosings: 2,
+          totalClosings: 200,
+          ghostedEdits: 85,
+          endedOnError: 15,
+        },
+        rebounds: { within15m: 24, twoTimingDays: 18 },
+        prompts: {
+          totalUser: 1200,
+          oneWord: 90,
+          cavemanUnder15: 200,
+          wallOver2k: 120,
+          allCapsRage: 9,
+          multiQ: 12,
+          broDude: 45,
+          sorryAfterEsc: 6,
+          swearsShort: 60,
+          nightSwearRate: 0.06,
+          daySwearRate: 0.03,
+          topCaveman: [{ text: 'do it', count: 35 }],
+        },
+        branches: { tracked: 200, onMain: 90, worktrees: 25 },
+        filesRead: { totalRead: 400, totalTouched: 150, readOnlySessions: 60 },
+        topFiles: [{ name: 'src/core.ts', sessions: 25 }],
+        piForks: { sessions: 12, branches: 19, maxInSession: 4 },
+      },
+    );
+    const cards = selectFunCards(richContent, quietRhythm, {
+      costUSD: 5000,
+      activeDays: 100,
+      modelsTried: 10,
+      cacheHitRate: 0.9,
+      fastMode: { events: 500, tokens: 1_000_000, shareOfClaude: 0.2 },
+      subagents: { dispatches: 300, replies: 2000, shareOfReplies: 0.18, topTypes: [] },
+      parallel: { activeHours: 100, twoPlusHours: 28.4, threePlusHours: 6, pctMultitasking: 28.4, peakConcurrent: 5 },
+    });
+    const ids = cards.map((c) => c.id);
+    expect(ids).toContain('diary');
+    expect(ids).toContain('manners');
+    expect(ids).toContain('infidelity');
+    expect(ids).toContain('caveman');
+    expect(cards.find((c) => c.id === 'diary')!.stats[0]!.big).toBe('18');
+    expect(cards.find((c) => c.id === 'manners')!.stats[0]!.big).toBe('40:1');
+    expect(cards.find((c) => c.id === 'infidelity')!.stats[0]!.big).toBe('24');
+  });
+
+  test('minePromptHabits filters harness noise and code ALL-CAPS while counting real habits', () => {
+    const res = minePromptHabits(
+      [
+        { text: 'do it', startedAt: '2026-05-01T15:00:00Z' },
+        { text: 'do it', startedAt: '2026-05-01T15:05:00Z' },
+        { text: 'do it', startedAt: '2026-05-01T15:10:00Z' },
+        { text: 'tool loaded', startedAt: '2026-05-01T15:12:00Z' },
+        { text: 'tool loaded', startedAt: '2026-05-01T15:13:00Z' },
+        { text: 'tool loaded', startedAt: '2026-05-01T15:14:00Z' },
+        { text: '/commit', startedAt: '2026-05-01T15:15:00Z' },
+        { text: 'WHY IS THIS STILL BROKEN', startedAt: '2026-05-01T15:16:00Z' },
+        { text: 'API_KEY=SUPER_SECRET_VALUE', startedAt: '2026-05-01T15:17:00Z' },
+        { text: 'sorry continue', startedAt: '2026-05-01T15:18:00Z' },
+        { text: 'bro please fix this', startedAt: '2026-05-01T15:19:00Z' },
+      ],
+      'UTC',
+    );
+    expect(res).not.toBeNull();
+    expect(res!.habits.topCaveman).toEqual([{ text: 'do it', count: 3 }]);
+    expect(res!.habits.allCapsRage).toBe(1);
+    expect(res!.habits.sorryAfterEsc).toBe(1);
+    expect(res!.habits.broDude).toBe(1);
+    expect(res!.pleaseShort).toBe(1);
   });
 });
 

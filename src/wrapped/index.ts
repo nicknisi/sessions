@@ -14,7 +14,7 @@ import { drainPricingWarnings, resetPricingWarnings, mergeRuntimePricing } from 
 import { loadRuntimePricing } from '../report/pricing-cache.ts';
 import { localDate } from '../report/parsers/util.ts';
 import { writeStdoutFully } from '../stdout.ts';
-import { computeEventStats, computeLoops, longestGapRange, longestStreakRange } from './compute.ts';
+import { computeCodingEras, computeEventStats, computeLoops, longestGapRange, longestStreakRange } from './compute.ts';
 import { collectClaudeUserTurns, groupUserTurns } from './loops.ts';
 import { computeContentStats } from './content.ts';
 import { selectFunCards, selectPersona, selectWordOfYear } from './select.ts';
@@ -33,11 +33,15 @@ export interface WrappedOptions {
   offline?: boolean;
   refreshPricing?: boolean;
   extras?: string;
-  /** Ask an installed agent CLI to write bespoke roast slides from the stats. */
+  /** Ask an installed agent CLI to write bespoke roast slides from the stats.
+   *  Default: true on interactive runs (false with --no-roast or --offline). */
   roast?: boolean;
   /** Force a specific roast CLI instead of autodetecting. */
   roastWith?: RoastToolId;
-  /** Open on every slide instead of the short reel. */
+  /** Redact private repo and file names by default on share cards and in the
+   *  AI roast digest (default: true; pass --no-stealth to reveal). */
+  stealth?: boolean;
+  /** Open on every slide (default: true; pass --reel / false for the short cut). */
   full?: boolean;
   /** Test injection, same convention as report. */
   roots?: ReportRoots;
@@ -46,6 +50,8 @@ export interface WrappedOptions {
   noContent?: boolean;
   /** Test injection: stub the roast CLI instead of spawning one. */
   roastRunner?: RoastRunner;
+  /** Hook fired once deterministic stats are ready, before the <=25s AI verdict. */
+  onBeforeRoast?: (data: WrappedData) => void;
 }
 
 interface RoastToolByName {
@@ -85,15 +91,16 @@ Usage:
 
 Options:
   --year <YYYY>    Calendar year to wrap (default: current year)
-  --full           Open on the whole deck instead of the short reel (the
-                   page can switch to it either way)
+  --full           Open on the whole deck (default)
+  --reel           Open on the condensed highlight reel instead of every slide
   --tool <name>    Only one tool: claude, codex, pi, or opencode
   --tz <zone>      Timezone for day/hour bucketing (default: TIMEZONE env or America/Chicago)
   --extras <path>  JSON file of extra slides: [{"headline": "...", "title"?, "subline"?, "footnote"?}]
-  --roast          Let an installed agent CLI (claude/codex/pi) improvise a few
-                   roast slides from your stats — opt-in, needs no setup, and the
-                   page still renders if it fails. Stats only; nothing else is sent.
+  --roast          Force the fast AI roast (on by default on interactive runs when claude/codex/pi is installed; 25s cap, stats only)
+  --no-roast       Skip the AI roast and render purely deterministic slides
   --roast-with <tool>  Force the roast CLI: claude, codex, or pi
+  --stealth        Redact private repo/file names on share cards and roast digest (default)
+  --no-stealth     Include real repo/file names on share cards and roast digest
   --out <path>     Write HTML here instead of a temp file (implies no auto-open)
   --stdout         Print wrapped data as JSON to stdout
   --offline        Skip the pricing refresh (use cached/embedded rates)
@@ -150,8 +157,20 @@ export function parseWrappedArgs(argv: string[]): WrappedOptions {
       case '--roast':
         opts.roast = true;
         break;
+      case '--no-roast':
+        opts.roast = false;
+        break;
+      case '--stealth':
+        opts.stealth = true;
+        break;
+      case '--no-stealth':
+        opts.stealth = false;
+        break;
       case '--full':
         opts.full = true;
+        break;
+      case '--reel':
+        opts.full = false;
         break;
       case '--roast-with': {
         const v = argv[++i] ?? '';
@@ -287,6 +306,7 @@ export async function runWrapped(opts: WrappedOptions): Promise<WrappedResult> {
         from,
         to,
         tool: opts.tool,
+        tz,
         onProgress: progressLine('indexing conversations'),
       });
       const { sessionOfYear: soy, ...rest } = c;
@@ -403,6 +423,9 @@ export async function runWrapped(opts: WrappedOptions): Promise<WrappedResult> {
     activeDays: agg.summary.activeDays,
     modelsTried: ev.modelFirsts.size,
     cacheHitRate: ev.cacheHitRate,
+    fastMode: ev.fastMode,
+    subagents: ev.subagents,
+    parallel: ev.parallel,
   });
   const wordOfYear = selectWordOfYear(content);
   // Focus = concentration on one project. Token share when there's a token meter;
@@ -414,6 +437,7 @@ export async function runWrapped(opts: WrappedOptions): Promise<WrappedResult> {
 
   const dataBegins = activeDaily[0]?.date ?? null;
 
+  const eras = computeCodingEras(inRange, tz);
   const data: WrappedData = {
     generator: 'sessions',
     version: 1,
@@ -445,19 +469,40 @@ export async function runWrapped(opts: WrappedOptions): Promise<WrappedResult> {
     cacheHitRate: ev.cacheHitRate,
     longestSession: ev.longestSession,
     loops,
+    fastMode: ev.fastMode ?? null,
+    subagents: ev.subagents ?? null,
+    parallel: ev.parallel ?? null,
     sessionOfYear,
     content,
     fun,
     wordOfYear,
+    eras,
     persona,
     extras,
   };
 
-  // The roast runs last: it needs the finished stats to riff on, and it appends
-  // to whatever --extras already supplied (capped at 6 total). Fail-open — a
-  // missing/failed CLI just leaves the deterministic page untouched.
-  if (opts.roast) {
-    const roasted = await runRoast(data, { preferred: opts.roastWith, runner: opts.roastRunner });
+  // Tier-2 AI verdict runs by default on interactive runs (fast stripped CLI,
+  // 25s cap, stats-only, fails open). Skipped with --no-roast, --offline,
+  // --stdout, non-TTY runs, or when 6 supplied --extras already fill the deck,
+  // unless --roast was requested explicitly (and space remains).
+  const stealth = opts.stealth !== false;
+  const hasCapacity = data.extras.length < 6;
+  const shouldRoast =
+    hasCapacity &&
+    (opts.roast === true ||
+      (opts.roast !== false &&
+        Boolean(process.stderr.isTTY) &&
+        !opts.offline &&
+        !opts.stdout &&
+        data.totals.sessions > 0));
+  opts.onBeforeRoast?.(data);
+  if (shouldRoast) {
+    const roasted = await runRoast(data, {
+      preferred: opts.roastWith,
+      runner: opts.roastRunner,
+      redactNames: stealth,
+      quietMissing: opts.roast !== true,
+    });
     if (roasted.length > 0) data.extras = [...data.extras, ...roasted].slice(0, 6);
   }
 
@@ -469,7 +514,7 @@ export async function runWrapped(opts: WrappedOptions): Promise<WrappedResult> {
     return result;
   }
 
-  const html = renderWrappedHtml(data, { full: opts.full });
+  const html = renderWrappedHtml(data, { full: opts.full, stealth });
   const p = opts.out ?? join(await mkdtemp(join(tmpdir(), 'sessions-wrapped-')), 'wrapped.html');
   await writeFile(p, html, 'utf8');
   result.htmlPath = p;
