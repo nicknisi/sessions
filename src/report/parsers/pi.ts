@@ -9,6 +9,8 @@
 //     provider/model since the entry does not store one;
 //   - all-zero-usage assistant turns (aborted/error) are skipped, matching Pi's own
 //     compaction accounting, so no-op turns don't inflate message/hour counts;
+//   - Pi's mock `faux` test provider (provider 'faux', model 'faux-1', or api 'faux:*')
+//     is skipped so test-harness transcripts don't pollute counts or warn as unpriced;
 //   - assistant messages emit a dedupKey from `message.responseId`, so /fork and
 //     /clone copies of the same API response are counted once (mirrors claude-code.ts);
 //   - `cacheWrite1h` is carried so the 1h cache-creation premium prices correctly;
@@ -42,6 +44,7 @@ const piMessageLineSchema = z.object({
   message: z
     .object({
       role: z.string().optional(),
+      api: z.string().optional(),
       provider: z.string().optional(),
       model: z.string().optional(),
       usage: piUsageSchema.optional(),
@@ -81,6 +84,9 @@ const SUBAGENT_RUN = new RegExp(
 );
 
 const totalTokens = (u: PiUsage): number => (u.input ?? 0) + (u.output ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
+// Pi's built-in fauxProvider is a mock stream for tests, never real AI usage.
+const isFauxUsage = (provider?: string, model?: string, api?: string): boolean =>
+  provider === 'faux' || model === 'faux-1' || api === 'faux' || (api?.startsWith('faux:') ?? false);
 // The schema already proved total is a number when present; a $0 total for real
 // tokens means Pi had no rate for the model (see the header note).
 const recordedCost = (u: PiUsage): number | undefined =>
@@ -143,6 +149,7 @@ export async function parsePiFile(path: string): Promise<UsageEvent[]> {
     // summary, so track the session's current provider/model while scanning.
     let curProvider: string | undefined;
     let curModel: string | undefined;
+    let curIsFaux = false;
     for await (const line of readJsonlLines(path)) {
       const sessionLine = piSessionLineSchema.safeParse(line);
       if (sessionLine.success) {
@@ -153,12 +160,13 @@ export async function parsePiFile(path: string): Promise<UsageEvent[]> {
       if (modelChange.success) {
         if (modelChange.data.provider) curProvider = modelChange.data.provider;
         if (modelChange.data.modelId) curModel = modelChange.data.modelId;
+        curIsFaux = isFauxUsage(curProvider, curModel);
         continue;
       }
       const summary = piSummaryLineSchema.safeParse(line);
       if (summary.success) {
         const usage = summary.data.usage;
-        if (!usage || !curProvider || !curModel || !session) continue;
+        if (!usage || !curProvider || !curModel || !session || curIsFaux) continue;
         if (totalTokens(usage) === 0 && recordedCost(usage) === undefined) continue;
         events.push(
           toEvent({
@@ -188,6 +196,8 @@ export async function parsePiFile(path: string): Promise<UsageEvent[]> {
       if (!usage || !provider || !model || !session) continue;
       curProvider = provider;
       curModel = model;
+      curIsFaux = isFauxUsage(provider, model, msg.message?.api);
+      if (curIsFaux) continue;
       // Aborted/error turns log all-zero usage (and $0); Pi's own accounting skips
       // them, and counting them would inflate message/hour stats for free no-ops.
       if (totalTokens(usage) === 0 && recordedCost(usage) === undefined) continue;

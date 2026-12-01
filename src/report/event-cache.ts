@@ -28,7 +28,8 @@ import type { AgentName, ClaudeUserTurn } from './parsers/claude-code.ts';
 // cache would silently miss all of it, so old caches are rebuilt.
 // v3: Claude events retain the Fast mode flag used for historical pricing.
 // v4: Claude files also store their human-typed turns (wrapped's loop stat).
-const SCHEMA_VERSION = 4;
+// v5: the Pi parser skips Pi's mock `faux` test provider.
+const SCHEMA_VERSION = 5;
 
 export function getEventCachePath(): string {
   return join(getCacheDir(), 'usage.db');
