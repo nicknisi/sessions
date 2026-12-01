@@ -59,6 +59,15 @@ if (command === 'uninstall') {
   process.exit(0);
 }
 
+function openInBrowser(target: string): void {
+  if (process.platform === 'win32') {
+    Bun.spawnSync(['cmd', '/c', 'start', '', target]);
+    return;
+  }
+  const opener = process.platform === 'darwin' ? 'open' : 'xdg-open';
+  Bun.spawnSync([opener, target]);
+}
+
 if (command === 'report') {
   const { parseReportArgs, runReport } = await import('./src/report/index.ts');
   const opts = parseReportArgs(Bun.argv.slice(3));
@@ -68,24 +77,29 @@ if (command === 'report') {
     if (res.htmlPath) process.stderr.write(`wrote ${res.htmlPath}\n`);
   }
   if (res.htmlPath && !opts.out && !opts.stdout) {
-    const opener = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'start' : 'xdg-open';
-    Bun.spawnSync([opener, res.htmlPath]);
+    openInBrowser(res.htmlPath);
   }
   process.exit(0);
 }
 
 if (command === 'wrapped') {
   const { parseWrappedArgs, runWrapped } = await import('./src/wrapped/index.ts');
+  const { renderTerminalCard } = await import('./src/wrapped/terminal.ts');
   const opts = parseWrappedArgs(Bun.argv.slice(3));
-  const res = await runWrapped(opts);
+  let printedCard = false;
   if (!opts.stdout && process.stderr.isTTY) {
-    const { renderTerminalCard } = await import('./src/wrapped/terminal.ts');
+    opts.onBeforeRoast = (data) => {
+      printedCard = true;
+      process.stderr.write(renderTerminalCard(data));
+    };
+  }
+  const res = await runWrapped(opts);
+  if (!printedCard && !opts.stdout && process.stderr.isTTY) {
     process.stderr.write(renderTerminalCard(res.data));
   }
   if (res.htmlPath) process.stderr.write(`wrote ${res.htmlPath}\n`);
   if (res.htmlPath && !opts.out && !opts.stdout) {
-    const opener = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'start' : 'xdg-open';
-    Bun.spawnSync([opener, res.htmlPath]);
+    openInBrowser(res.htmlPath);
   }
   process.exit(0);
 }

@@ -7,7 +7,7 @@
 import { describe, expect, test } from 'bun:test';
 import { renderWrappedHtml } from './html.ts';
 import type { WrappedData } from './types.ts';
-import { SITE_HOST } from '../site.ts';
+import { SITE_HOST, WRAPPED_CMD } from '../site.ts';
 
 const DAILY = Array.from({ length: 40 }, (_, i) => ({
   date: `2026-01-${String((i % 28) + 1).padStart(2, '0')}`,
@@ -215,13 +215,14 @@ interface StubPage {
   slidePainted: Painted[][];
   canvas: StubEl;
   byId: Map<string, StubEl>;
-  seg: StubEl[];
+  styles: StubEl[];
+  aspects: StubEl[];
   swatches: StubEl[];
   slide: StubEl;
 }
 
-function runPage(data: WrappedData): StubPage {
-  const html = renderWrappedHtml(data);
+function runPage(data: WrappedData, opts?: { stealth?: boolean }): StubPage {
+  const html = renderWrappedHtml(data, opts);
   const shareIds = [...html.matchAll(/data-copy="([^"]+)"/g)].map((m) => m[1]!);
   const slideButtons = new Map<string, StubEl>();
   for (const id of shareIds) {
@@ -251,16 +252,22 @@ function runPage(data: WrappedData): StubPage {
   mk('wc-flash');
   const slideJson = /<script type="application\/json" id="slide-shares">([\s\S]*?)<\/script>/.exec(html);
   if (slideJson) mk('slide-shares').textContent = slideJson[1]!;
-  for (const id of ['wc-png', 'wc-img', 'wc-txt', 'wc-eq', 'wc-roast']) mk(id);
+  for (const id of ['wc-png', 'wc-img', 'wc-txt', 'wc-eq', 'wc-roast', 'wc-roast-next', 'wc-stealth']) mk(id);
 
   const slide = mk('share');
 
-  const seg = ['wide', 'story', 'receipt'].map((a) => {
+  const styles = ['roast', 'pip', 'wanted', 'blackbox', 'autopsy'].map((s) => {
+    const el = new StubEl();
+    el.attrs['data-style'] = s;
+    return el;
+  });
+
+  const aspects = ['feed', 'x', 'wide', 'story'].map((a) => {
     const el = new StubEl();
     el.attrs['data-aspect'] = a;
     return el;
   });
-  seg[0]!.classNames.add('on');
+  aspects[0]!.classNames.add('on');
 
   const swatches = Array.from({ length: 6 }, (_, i) => {
     const el = new StubEl();
@@ -275,13 +282,15 @@ function runPage(data: WrappedData): StubPage {
     getElementById: (id: string) => byId.get(id) ?? null,
     querySelector: (sel: string) => (sel === 'main' ? main : null),
     querySelectorAll: (sel: string) =>
-      sel === '.seg button'
-        ? seg
-        : sel === '.swatches .sw'
-          ? swatches
-          : sel === '[data-copy],[data-save]'
-            ? [...slideButtons.values()]
-            : [],
+      sel === '.styles button'
+        ? styles
+        : sel === '.aspects button'
+          ? aspects
+          : sel === '.swatches .sw'
+            ? swatches
+            : sel === '[data-copy],[data-save]'
+              ? [...slideButtons.values()]
+              : [],
     createElement: (tag: string) => {
       const el = new StubEl();
       if (tag === 'canvas') {
@@ -319,76 +328,150 @@ function runPage(data: WrappedData): StubPage {
     script[1]!,
   );
   fn(doc, win, win.IntersectionObserver, win.requestAnimationFrame, win.setTimeout, win.clearTimeout, win.console, {});
-  return { painted, canvas, byId, seg, swatches, slide, slideButtons, slidePainted };
+  return { painted, canvas, byId, styles, aspects, swatches, slide, slideButtons, slidePainted };
 }
 
 describe('wrapped share card', () => {
   test('paints the payoff without throwing', () => {
     const { painted } = runPage(DATA);
-    const all = painted.map((p) => p.text).join(' | ');
+    const all = painted.map((p) => p.text).join(' ');
     expect(all).toContain('SESSIONS WRAPPED');
     expect(all).toContain('2026');
-    expect(all).toContain('The Nocturnal Refactorer');
+    expect(all).toContain('The Nocturnal');
+    expect(all).toContain('Refactorer');
     expect(all).toContain('2,903');
     expect(all).toContain('SESSIONS');
     expect(all).toContain('$4,313');
     expect(all).toContain('54');
     expect(all).toContain('180 active days');
-    // The image is a poster, not a privacy notice — that claim belongs on the
-    // page, not on something the reader is about to post.
+    expect(all).toContain(WRAPPED_CMD);
+    expect(all).toContain(SITE_HOST);
     expect(all).not.toContain('telemetry');
   });
 
-  test('opens at 1200 × 630 and switches to the story aspect', () => {
-    const { canvas, seg, painted } = runPage(DATA);
-    // Backing store is 2x for retina, so the CSS sizes double.
-    expect([canvas.width, canvas.height]).toEqual([2400, 1260]);
-    const wide = painted.length;
-    seg[1]!.click();
+  test('opens at 4:5 (1080 × 1350) and switches across 16:9, 1.91:1, and 9:16', () => {
+    const { canvas, aspects, painted } = runPage(DATA);
+    expect([canvas.width, canvas.height]).toEqual([2160, 2700]);
+    const n0 = painted.length;
+    aspects[1]!.click(); // 16:9 X
+    expect([canvas.width, canvas.height]).toEqual([3200, 1800]);
+    expect(painted.length).toBeGreaterThan(n0);
+    aspects[2]!.click(); // 1.91:1 LinkedIn
+    expect([canvas.width, canvas.height]).toEqual([2400, 1256]);
+    aspects[3]!.click(); // 9:16 Story
     expect([canvas.width, canvas.height]).toEqual([2160, 3840]);
-    expect(painted.length).toBeGreaterThan(wide);
-    expect(seg[1]!.classNames.has('on')).toBe(true);
-    expect(seg[0]!.classNames.has('on')).toBe(false);
+    expect(aspects[3]!.classNames.has('on')).toBe(true);
+    expect(aspects[0]!.classNames.has('on')).toBe(false);
   });
 
-  test('keeps every painted line inside the column at both aspects', () => {
-    for (const [story, W, pad] of [
-      [false, 1200, 64],
-      [true, 1080, 80],
-    ] as const) {
-      const { painted, seg } = runPage(DATA);
-      let drawn = painted;
-      if (story) {
-        const n = painted.length;
-        seg[1]!.click();
-        drawn = painted.slice(n);
-      }
-      for (const p of drawn) {
-        expect(p.x).toBeGreaterThanOrEqual(pad - 1);
-        expect(p.x + p.text.length * p.size * 0.5).toBeLessThanOrEqual(W - pad + 1);
+  test('all 4 procedural styles stay inside canvas bounds across all 4 aspects', () => {
+    const richData: WrappedData = {
+      ...DATA,
+      projects: [{ name: 'acme-secret-client', tokens: 900_000_000, costUSD: 3000, sessions: 1800, share: 0.75 }],
+      fastMode: { events: 24_646, tokens: 173_000_000, shareOfClaude: 0.13 },
+      subagents: {
+        dispatches: 5027,
+        replies: 73_822,
+        shareOfReplies: 0.17,
+        topTypes: [{ type: 'Explore', dispatches: 638 }],
+      },
+      content: {
+        indexedSessions: 2000,
+        phrases: [{ id: 'interrupts', count: 652, role: 'user' }],
+        monologue: { userAvg: 1147, assistantAvg: 587, longestUser: 255_718 },
+        driveBys: null,
+        abandoned: null,
+        errors: { sessionsErrored: 500, totalErrors: 15_262, cursedWeekday: 1, cursedCount: 3091 },
+        topFiles: [{ name: 'billing/ledger.ts', sessions: 61 }],
+        topCommands: [],
+        words: [],
+        depthMedian: 60,
+        thinking: {
+          sessions: 1000,
+          chars: 33_200_000,
+          gossipUser: 1902,
+          feltStuck: 294,
+          admittedConfused: 242,
+          secretOops: 163,
+          calledUgly: 105,
+          caughtOverengineering: 88,
+          sensedFrustration: 50,
+        },
+        manners: {
+          pleaseShort: 446,
+          thanksShort: 7,
+          begToThankRatio: 63.7,
+          politeClosings: 20,
+          totalClosings: 5154,
+          ghostedEdits: 1366,
+          endedOnError: 380,
+        },
+        prompts: {
+          totalUser: 23_194,
+          oneWord: 819,
+          cavemanUnder15: 2444,
+          wallOver2k: 2824,
+          allCapsRage: 23,
+          multiQ: 31,
+          broDude: 216,
+          sorryAfterEsc: 18,
+          swearsShort: 342,
+          nightSwearRate: 0.0187,
+          daySwearRate: 0.0144,
+          topCaveman: [{ text: 'do it', count: 170 }],
+        },
+        rebounds: { within15m: 128, twoTimingDays: 128 },
+        branches: { tracked: 2678, onMain: 1164, worktrees: 600 },
+      },
+    };
+
+    const dims: [number, number, number][] = [
+      [0, 1080, 1350],
+      [1, 1600, 900],
+      [2, 1200, 628],
+      [3, 1080, 1920],
+    ];
+    for (let sIdx = 0; sIdx < 4; sIdx++) {
+      for (const [aIdx, W, H] of dims) {
+        const { painted, styles, aspects } = runPage(richData);
+        aspects[aIdx]!.click();
+        const before = painted.length;
+        styles[sIdx]!.click();
+        const drawn = painted.slice(before);
+        expect(drawn.length).toBeGreaterThan(5);
+        const text = drawn.map((p) => p.text).join(' | ');
+        expect(text).toContain(WRAPPED_CMD);
+        expect(text).toContain(SITE_HOST);
+        // Stealth ON by default: private client repo and filename never leak.
+        expect(text).not.toContain('acme-secret-client');
+        expect(text).not.toContain('ledger.ts');
+        for (const p of drawn) {
+          expect(p.x).toBeGreaterThanOrEqual(0);
+          expect(p.x + p.text.length * p.size * 0.5).toBeLessThanOrEqual(W + 2);
+          expect(p.y).toBeGreaterThan(0);
+          expect(p.y).toBeLessThanOrEqual(H);
+        }
       }
     }
   });
 
-  // The bug the first render shipped with: the stack was taller than the card,
-  // so the year strip ran under the footer and off the bottom edge.
-  test('fits the whole stack between the chrome at both aspects', () => {
-    for (const [story, H, pad] of [
-      [false, 630, 64],
-      [true, 1920, 80],
-    ] as const) {
-      const { painted, seg } = runPage(DATA);
-      let drawn = painted;
-      if (story) {
-        const n = painted.length;
-        seg[1]!.click();
-        drawn = painted.slice(n);
-      }
-      for (const p of drawn) {
-        expect(p.y).toBeGreaterThan(pad);
-        expect(p.y).toBeLessThanOrEqual(H - pad);
-      }
-    }
+  test('Stealth Mode redacts private repo names by default and reveals on toggle', () => {
+    const secretData: WrappedData = {
+      ...DATA,
+      projects: [{ name: 'acme-secret-client', tokens: 900_000_000, costUSD: 3000, sessions: 1800, share: 0.75 }],
+    };
+    const { painted, byId } = runPage(secretData);
+    const initial = painted.map((p) => p.text).join(' ');
+    expect(initial).toContain('CLASSIFIED // NDA');
+    expect(initial).not.toContain('acme-secret-client');
+
+    const n = painted.length;
+    byId.get('wc-stealth')!.click();
+    const revealed = painted
+      .slice(n)
+      .map((p) => p.text)
+      .join(' ');
+    expect(revealed).toContain('acme-secret-client');
   });
 
   test('reroll swaps the comparison line for a different one', () => {
@@ -428,10 +511,8 @@ describe('wrapped share card', () => {
   test('the accent is pickable, not fixed to the deck rotation', () => {
     const { painted, swatches, slide } = runPage(DATA);
     const html = renderWrappedHtml(DATA);
-    // Six swatches, exactly one preselected.
     expect((html.match(/class="sw[ "]/g) ?? []).length).toBe(6);
     expect((html.match(/class="sw on"/g) ?? []).length).toBe(1);
-    // Picking one repaints the card and recolours the slide behind it.
     const n = painted.length;
     swatches[3]!.click();
     expect(painted.length).toBeGreaterThan(n);
@@ -439,23 +520,20 @@ describe('wrapped share card', () => {
     expect(swatches[3]!.classNames.has('on')).toBe(true);
   });
 
-  // The card is the one artifact that travels with none of its context: a
-  // screenshot in a timeline, with no link attached. If the domain is not
-  // painted onto the image, nothing about the image says where it came from.
-  test('prints the project site on the image, in both aspects', () => {
-    const { seg, painted } = runPage(DATA);
+  test('prints the project site on the image across aspects', () => {
+    const { aspects, painted } = runPage(DATA);
     expect(painted.map((p) => p.text).join(' | ')).toContain(SITE_HOST);
 
-    // The story aspect repaints from scratch at a different scale, so the
-    // domain has to survive the switch rather than only fit the banner.
-    const wide = painted.length;
-    seg[1]!.click();
-    expect(
-      painted
-        .slice(wide)
-        .map((p) => p.text)
-        .join(' | '),
-    ).toContain(SITE_HOST);
+    for (const idx of [1, 2, 3]) {
+      const before = painted.length;
+      aspects[idx]!.click();
+      expect(
+        painted
+          .slice(before)
+          .map((p) => p.text)
+          .join(' | '),
+      ).toContain(SITE_HOST);
+    }
   });
 
   test('an empty year has no share slide at all', () => {
@@ -463,8 +541,6 @@ describe('wrapped share card', () => {
       ...DATA,
       totals: { ...DATA.totals, sessions: 0 },
     });
-    // The painter's own lookup string lives in the inline script either way, so
-    // this has to check for the data block itself.
     expect(html).not.toContain('id="wcard-data"');
     expect(html).not.toContain('class="card sharecard"');
   });
@@ -550,7 +626,7 @@ describe('per-slide images', () => {
     expect(all).toContain('649');
     expect(all).toContain('times you cut Claude off mid-task');
     expect(all).toContain('11,609');
-    expect(all).toContain(`curl -fsSL https://${SITE_HOST}/wrapped | sh`);
+    expect(all).toContain(WRAPPED_CMD);
     for (const p of painted) {
       expect(p.x).toBeGreaterThanOrEqual(0);
       expect(p.x + p.text.length * p.size * 0.5).toBeLessThanOrEqual(1080);
@@ -567,44 +643,123 @@ describe('per-slide images', () => {
       .join(' ');
     expect(all).toContain('improvised by Claude');
   });
+
+  test('Stealth Mode redacts raw prompt quotes on the loop poster', () => {
+    const withLoop: WrappedData = {
+      ...DATA,
+      loops: {
+        count: 5,
+        medianMs: 60_000,
+        longest: {
+          durationMs: 45 * 60_000,
+          steps: 120,
+          tokens: 500_000,
+          date: '2026-07-01',
+          startClock: '2:15 AM',
+          project: 'acme-secret-client',
+          prompt: 'fix the secret customer billing endpoint',
+        },
+      },
+    };
+    const { slideButtons, slidePainted } = runPage(withLoop);
+    slideButtons.get('save:loop')!.click();
+    const all = slidePainted
+      .at(-1)!
+      .map((p) => p.text)
+      .join(' ');
+    expect(all).toContain('REDACTED IN STEALTH MODE');
+    expect(all).not.toContain('secret customer billing');
+  });
 });
 
-describe('receipt and roast', () => {
-  test('the receipt itemizes counted figures, totals the bill, and stays on the paper', () => {
-    const { canvas, seg, painted } = runPage(DATA);
+describe('autopsy and roast', () => {
+  test('the autopsy sheet itemizes exhibits, redacts repos in Stealth, totals damages, and stays on the paper', () => {
+    const secretData: WrappedData = {
+      ...DATA,
+      projects: [{ name: 'acme-secret-client', tokens: 900_000_000, costUSD: 3000, sessions: 1800, share: 0.75 }],
+    };
+    const { canvas, styles, byId, painted } = runPage(secretData);
     const n = painted.length;
-    seg[2]!.click();
+    styles[4]!.click(); // autopsy
     expect(canvas.width).toBe(1920);
     const drawn = painted.slice(n);
     const all = drawn.map((p) => p.text).join(' | ');
     expect(all).toContain('SESSIONS WRAPPED');
-    expect(all).toContain('YEAR-END RECEIPT');
-    expect(all).toContain('SERVED BY: The Nocturnal Refactorer');
+    expect(all).toContain('CAREER AUTOPSY');
+    expect(all).toContain('SUBJECT: The Nocturnal Refactorer');
     expect(all).toContain('2,903');
-    expect(all).toContain('TOTAL');
+    expect(all).toContain('DAMAGES');
     expect(all).toContain('$4,313');
-    expect(all).toContain(`curl -fsSL https://${SITE_HOST}/wrapped | sh`);
+    expect(all).toContain(WRAPPED_CMD);
+    expect(all).toContain('[REDACTED]');
+    expect(all).not.toContain('acme-secret-client');
     for (const p of drawn) {
       expect(p.x).toBeGreaterThanOrEqual(36);
       expect(p.x + p.text.length * p.size * 0.5).toBeLessThanOrEqual(960 - 36);
       expect(p.y).toBeLessThanOrEqual(canvas.height / 2);
     }
+
+    const m = painted.length;
+    byId.get('wc-stealth')!.click();
+    expect(
+      painted
+        .slice(m)
+        .map((p) => p.text)
+        .join(' '),
+    ).toContain('acme-secret-client');
   });
 
-  test('a roast line leads the card, stamped, and can be swapped back for the tagline', () => {
+  test('a roast headline + subline leads the card, cycles via wc-roast-next, appears on autopsy, and swaps back', () => {
     const roasted: WrappedData = {
       ...DATA,
-      extras: [{ headline: 'You paid $4k to hear you were right.', footnote: 'improvised by Claude from your stats' }],
+      extras: [
+        {
+          title: 'Manners',
+          headline: 'You paid $4k to hear you were right.',
+          subline: 'And still never said thank you once.',
+          footnote: 'improvised by Claude from your stats',
+        },
+        {
+          title: 'Sleep',
+          headline: 'Your circadian rhythm filed for divorce.',
+          subline: '4:59 AM on a Friday is not a sprint.',
+          footnote: 'improvised by Claude from your stats',
+        },
+      ],
     };
-    const { painted, byId } = runPage(roasted);
+    const { painted, byId, styles } = runPage(roasted);
     const first = painted.map((p) => p.text).join(' ');
     expect(first).toContain('You paid $4k to hear you were right.');
-    expect(first).toContain('— improvised by Claude from your stats');
+    expect(first).toContain('And still never said thank you once.');
+    expect(first).toContain('improvised by Claude from your stats');
     expect(first).not.toContain('best thinking');
-    const n = painted.length;
+
+    // Cycle to roast #2
+    const n1 = painted.length;
+    byId.get('wc-roast-next')!.click();
+    const second = painted
+      .slice(n1)
+      .map((p) => p.text)
+      .join(' ');
+    expect(second).toContain('Your circadian rhythm filed for divorce.');
+    expect(second).toContain('4:59 AM on a Friday is not a sprint.');
+
+    // Autopsy also carries the active roast on paper
+    const n2 = painted.length;
+    styles[4]!.click();
+    const rec = painted
+      .slice(n2)
+      .map((p) => p.text)
+      .join(' ');
+    expect(rec).toContain('Your circadian rhythm filed for divorce.');
+    expect(rec).toContain('CASE CLOSED');
+
+    // Swap back to deterministic tagline on Wanted style
+    styles[2]!.click();
+    const n3 = painted.length;
     byId.get('wc-roast')!.click();
     const after = painted
-      .slice(n)
+      .slice(n3)
       .map((p) => p.text)
       .join(' ');
     expect(after).toContain('best thinking');

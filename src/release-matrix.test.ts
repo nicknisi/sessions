@@ -1,6 +1,14 @@
 import { describe, test, expect } from 'bun:test';
 import { join } from 'node:path';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import {
+  buildPlatformManifest,
+  buildRootManifest,
+  NPM_PLATFORMS,
+  stageNpmPackages,
+} from '../scripts/stage-npm-packages.ts';
+import { isOneOffNpxRun, resolveNativeBinary } from '../npm/bin/sessions.mjs';
 
 // Guards the release build matrix so a target or artifact name can never
 // silently drop or drift. mise's `github:` backend selects an asset by the
@@ -14,7 +22,10 @@ const EXPECTED: ReadonlyArray<readonly [string, string]> = [
   ['bun-darwin-x64', 'sessions-darwin-x86_64'],
   ['bun-linux-x64', 'sessions-linux-x86_64'],
   ['bun-linux-arm64', 'sessions-linux-arm64'],
+  ['bun-windows-x64', 'sessions-windows-x86_64'],
 ];
+
+const POSIX_EXPECTED = EXPECTED.filter(([t]) => !t.includes('windows'));
 
 describe('release matrix', () => {
   for (const [target, artifact] of EXPECTED) {
@@ -42,7 +53,7 @@ describe('release matrix', () => {
 // exactly once so a missing tap branch (e.g. the coordinated Linux ARM64
 // branch) fails the release instead of silently publishing a stale checksum.
 describe('homebrew formula update', () => {
-  const TARBALLS = EXPECTED.map(([, a]) => `${a}.tar.gz`);
+  const TARBALLS = POSIX_EXPECTED.map(([, a]) => `${a}.tar.gz`);
 
   test('computes a sha256 for every published artifact', () => {
     for (const tarball of TARBALLS) {
@@ -82,12 +93,99 @@ describe('curl one-liner', () => {
     const oses = [...script.matchAll(/\bos=(\w+)/g)].map((m) => m[1]);
     const arches = [...script.matchAll(/\barch=(\w+)/g)].map((m) => m[1]);
     const names = new Set(oses.flatMap((os) => arches.map((arch) => `sessions-${os}-${arch}`)));
-    expect([...names].sort()).toEqual(EXPECTED.map(([, a]) => a).sort());
+    expect([...names].sort()).toEqual(POSIX_EXPECTED.map(([, a]) => a).sort());
   });
 
   test('the release attaches checksums.txt for every tarball', () => {
     expect(workflow).toContain('sha256sum *.tar.gz > checksums.txt');
     expect(workflow).toMatch(/files: \|\n\s+\*\.tar\.gz\n\s+checksums\.txt/);
     expect(script).toContain('$base/checksums.txt');
+  });
+});
+
+describe('npm packaging (@nicknisi/sessions)', () => {
+  test('workflow stages and publishes @nicknisi/sessions with provenance', () => {
+    expect(workflow).toContain('publish-npm:');
+    expect(workflow).toContain('bun scripts/stage-npm-packages.ts');
+    expect(workflow).toContain('--provenance --tag platform');
+    expect(workflow).toContain('npm publish dist-npm/root --access public --provenance');
+  });
+
+  test('root manifest uses zero-postinstall optionalDependencies aliases for all 5 platforms', () => {
+    const root = buildRootManifest('1.35.0');
+    expect(root.name).toBe('@nicknisi/sessions');
+    expect(root.bin).toEqual({ sessions: 'bin/sessions.mjs' });
+    expect('scripts' in root).toBe(false);
+    expect(Object.keys(root.optionalDependencies).sort()).toEqual([
+      '@nicknisi/sessions-darwin-arm64',
+      '@nicknisi/sessions-darwin-x64',
+      '@nicknisi/sessions-linux-arm64',
+      '@nicknisi/sessions-linux-x64',
+      '@nicknisi/sessions-win32-x64',
+    ]);
+    expect(root.optionalDependencies['@nicknisi/sessions-win32-x64']).toBe('npm:@nicknisi/sessions@1.35.0-win32-x64');
+  });
+
+  test('platform manifests carry os/cpu constraints and matching binary path', () => {
+    for (const spec of NPM_PLATFORMS) {
+      const m = buildPlatformManifest('1.35.0', spec);
+      expect(m.os).toEqual([spec.os]);
+      expect(m.cpu).toEqual([spec.cpu]);
+      expect(m.files).toEqual([`bin/${spec.binary}`]);
+      expect(m.version).toBe(`1.35.0-${spec.id}`);
+    }
+  });
+
+  test('stageNpmPackages unpacks all 5 platform tarballs and copies the launcher shim', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'sessions-npm-stage-'));
+    try {
+      const art = join(tmp, 'art');
+      const raw = join(tmp, 'raw');
+      const out = join(tmp, 'out');
+      mkdirSync(art, { recursive: true });
+      mkdirSync(raw, { recursive: true });
+      for (const spec of NPM_PLATFORMS) {
+        const binPath = join(raw, spec.binary);
+        writeFileSync(binPath, `fake-${spec.id}`);
+        const res = Bun.spawnSync(['tar', '-czf', join(art, spec.tarball), '-C', raw, spec.binary]);
+        expect(res.exitCode).toBe(0);
+      }
+      const { rootDir, stagedPlatforms } = stageNpmPackages({
+        version: 'v1.35.0',
+        artifactsDir: art,
+        outDir: out,
+        repoRoot: join(import.meta.dir, '..'),
+      });
+      expect(stagedPlatforms).toHaveLength(5);
+      const stagedPkg = JSON.parse(readFileSync(join(rootDir, 'package.json'), 'utf8'));
+      expect(stagedPkg.version).toBe('1.35.0');
+      const winBin = readFileSync(join(out, 'platform-win32-x64', 'bin', 'sessions.exe'), 'utf8');
+      expect(winBin).toBe('fake-win32-x64');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('launcher resolves platform binary and prints curl fallback when optionalDependency is missing', () => {
+    const ok = resolveNativeBinary({
+      platform: 'darwin',
+      arch: 'arm64',
+      resolvePath: () => '/fake/node_modules/@nicknisi/sessions-darwin-arm64/package.json',
+      fileExists: () => true,
+    });
+    expect(ok).toEqual({ binaryPath: '/fake/node_modules/@nicknisi/sessions-darwin-arm64/bin/sessions' });
+
+    const missing = resolveNativeBinary({
+      platform: 'linux',
+      arch: 'x64',
+      resolvePath: () => {
+        throw new Error('MODULE_NOT_FOUND');
+      },
+    });
+    expect('error' in missing && missing.error).toContain('curl -fsSL https://sessions.engineering/wrapped | sh');
+    expect('error' in missing && missing.error).toContain('--omit=optional');
+
+    expect(isOneOffNpxRun('/Users/x/.npm/_npx/123/node_modules/@nicknisi/sessions/bin', ['wrapped'])).toBe(true);
+    expect(isOneOffNpxRun('/usr/local/lib/node_modules/@nicknisi/sessions/bin', ['wrapped'])).toBe(false);
   });
 });

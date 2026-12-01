@@ -76,7 +76,7 @@ main() {
     trap 'rm -rf "$tmp"' EXIT
     trap 'exit 130' INT TERM
     base="https://github.com/$REPO/releases/download/$tag"
-    # Checksums first: a few bytes, and no point fetching 26 MB we would refuse to run.
+    # Checksums first: a few bytes, and no point fetching ~40-50 MB we would refuse to run.
     curl -fsL -o "$tmp/checksums.txt" "$base/checksums.txt" ||
       die "release $tag has no checksums.txt, so a download cannot be verified. Try SESSIONS_VERSION with a newer release."
     want=$(awk -v f="$asset" '$2 == f || $2 == "*" f { print $1 }' "$tmp/checksums.txt")
@@ -91,7 +91,7 @@ main() {
     mv "$tmp/sessions" "$bin"
     rm -rf "$tmp"
     trap - EXIT INT TERM
-    # Each binary is ~65 MB; keep only the version just installed. Only folders this
+    # Each binary is ~85-105 MB; keep only the version just installed. Only folders this
     # script made (a version name holding a sessions binary) are ever removed.
     for old in "$bindir"/v[0-9]*; do
       [ "$old" != "$bindir/$tag" ] && [ -f "$old/sessions" ] && rm -rf "$old"

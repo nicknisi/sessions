@@ -15,6 +15,7 @@
 /** Substring the cwd must NOT contain. */
 const JUNK_SUBSTRINGS = [
   '/var/folders/', // macOS temp root — eval harnesses run under $TMPDIR/eval-*
+  '/.pi/agent/subagent-worktrees/', // Pi automated subagent worktrees, not human sessions
 ];
 
 /** Prefix the cwd must NOT start with. */

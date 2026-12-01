@@ -431,35 +431,43 @@ Cost is estimated from [LiteLLM](https://github.com/BerriAI/litellm) pricing dat
 
 ## Wrapped
 
-`sessions wrapped` turns your year of AI pairing into a Spotify-Wrapped-style scroll-through story and opens it in your browser: tokens with a human-scale equivalence, the API-rate receipt, streaks, a rhythm heatmap, top projects and models, your most significant session — and a set of fun stats mined from what you and your agents actually said to each other (the interrupt census, the two-sided apology scoreboard, how many times Claude told you "you're absolutely right", your word of the year). It ends with a coding-personality reveal built from three behavioral axes, with the evidence printed on the card, followed by a shareable image you can download or copy straight to the clipboard — at 1200 × 630 for timelines, 1080 × 1920 for stories, or as an itemized **receipt** (counted figures as line items, the list-price bill as the total, the year as the barcode), in whichever of six accents you like. The fun slides, the word of the year, the token total, the loop, and any roast slides each have their own **copy image / save image** buttons too, which render that one slide as a 1080 × 1350 poster. Every image carries the `curl` one-liner, so anyone who sees it can run their own.
+`sessions wrapped` turns your year of AI coding into a scroll-through story and opens it in your browser: hidden `<thinking>` confessions behind your back, your beg-to-thank ratio and Irish goodbye rate, 15-minute rebounds between rival agents, caveman one-word commands vs wall-of-text manifestos, tokens, estimated API-rate spend, streaks, rhythm, and your coding personality. On the share slide, flip between **5 procedural Canvas card styles** (**Roast Poster**, **HR PIP**, **Wanted**, **Black Box**, and **Autopsy**) at uncropped **4:5 Feed** (`1080×1350`, default), **16:9 X**, **1.91:1 LinkedIn**, or **9:16 Story** sizes, in six OKLCH accents, and cycle through all generated AI roasts on any card style. **Stealth Mode** is ON by default for exported PNGs and captions (hiding private repo and file names behind NDA redaction bars with a 1-click reveal toggle). Every image carries `npx @nicknisi/sessions wrapped` so anyone who sees it can run their own.
 
-No install needed — this downloads the binary for your machine, checks it against the release's `checksums.txt`, caches it in `~/.cache/sessions/bin`, and runs `sessions wrapped`. A one-off run builds the search index in `~/.cache/sessions` (so a re-run is fast) but skips the transcript archive, and tells you how to delete what it cached:
+No install needed (macOS, Linux, and Windows):
+
+```sh
+npx @nicknisi/sessions wrapped
+npx @nicknisi/sessions wrapped --year 2025
+```
+
+No Node.js? Use the checksum-verified shell fallback (macOS / Linux):
 
 ```sh
 curl -fsSL https://sessions.engineering/wrapped | sh
 curl -fsSL https://sessions.engineering/wrapped | sh -s -- --year 2025   # pass options after --
 ```
 
-The script is plain text at that URL, so you can read it before piping it. With `sessions` installed:
+With `sessions` installed:
 
 ```sh
-sessions wrapped                     # this year, opens in your browser
+sessions wrapped                     # this year, fast AI verdict on by default (<=25s, fails open)
+sessions wrapped --no-roast          # purely offline deterministic slides
+sessions wrapped --no-stealth        # include real repo/file names on share cards and roast digest
 sessions wrapped --full              # open on every slide instead of the short reel
 sessions wrapped --year 2025         # a past calendar year
-sessions wrapped --roast             # let an agent CLI improvise roast slides
 sessions wrapped --stdout            # the underlying JSON, for piping
 sessions wrapped --extras roast.json # inject your own extra slides
 ```
 
-Before the browser opens, a screenshot-sized summary card prints in the terminal: the persona, the four headline numbers, the year as a sparkline, and your most notable fun stat. The page then opens as a **short reel** of about seven slides — the cover, your token total, your two most notable fun stats, the word of the year, the persona, and the share card — that you tap, click, scroll, or arrow through like stories. The rest of the deck is one button away on the share slide ("the full cut"), or open on it with `--full`.
+Before the browser opens, a screenshot-sized summary card prints in the terminal right away (~3s on a warm cache). The page then opens as a **short reel** of the best slides that you tap, click, scroll, or arrow through like stories. The rest of the deck is one button away on the share slide ("the full cut"), or open on it with `--full`.
 
 The fun slides are **dynamically selected**: every candidate stat is scored for how notable it is in _your_ data, and only the top ones render — a daylight coder never sees a 3 AM slide. Everything is computed locally (event logs + the search index); nothing leaves your machine. Because AI tools prune old transcripts, the page discloses when its data starts if that's later than January 1. Token and cost math match `sessions report` exactly.
 
-### Roast mode
+### Fast AI verdict (default on, fails open)
 
-`--roast` hands your computed stats to an agent CLI you already have installed (`claude`, then `codex`, then `pi` — override with `--roast-with <tool>`) and asks it to improvise a few edgy, bespoke roast slides, which are appended to the story. It rides your existing subscription — no API key, no setup. Only the **stats** are sent (counts, project names, the numbers already on the page), never raw transcript text, and every roast slide is stamped "improvised by \<tool\>" so a generated line can never pass for a counted one. When a roast ran, its first line also stands in for the persona tagline on the share card — stamped the same way, and one click swaps the tagline back. It's opt-in and fails open: no CLI, a timeout, or unparseable output just drops the roast and the deterministic page renders as normal. Expect it to add 15–90s.
+By default on interactive runs, `sessions wrapped` hands a compact, **stats-only** digest (with private repo and file names redacted unless `--no-stealth` is set, and never raw transcript prose) to an agent CLI you already have installed (`claude`, then `codex`, then `pi` — override with `--roast-with <tool>`). It runs with stripped, ephemeral, low-latency flags (no tools, no MCP, no persisted session, low effort / fast model) under a **25-second hard timeout** while your terminal summary card is already on screen. Every model-written line is stamped `"improvised by <tool> from your stats"`, and one click swaps back to the deterministic tagline. It fails open cleanly when no CLI is installed, offline (`--offline`), or opted out (`--no-roast`).
 
-`--extras <path>` is the manual version: a JSON array of up to six slides (`[{"headline": "...", "title"?, "subline"?, "footnote"?}]`) injected into the story. `--roast` is the same seam, filled by a model instead of by hand.
+`--extras <path>` is the manual version: a JSON array of up to six slides (`[{"headline": "...", "title"?, "subline"?, "footnote"?}]`) injected into the story.
 
 ## How it works
 

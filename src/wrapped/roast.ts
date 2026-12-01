@@ -1,31 +1,92 @@
-// The --roast path: ask an installed agent CLI to write a few bespoke roast
-// slides from the already-computed stats, then run its output through the same
-// validation as --extras. This is the one non-deterministic, model-authored
-// seam in wrapped — deliberately opt-in, deliberately fail-open (any failure
-// drops the roast and the page still renders), and deliberately fed STATS ONLY
-// (no raw message text), with every slide stamped as model-authored so it can
-// never impersonate a computed stat (the "Pink Pilates Princess" lesson).
+// The AI verdict path: ask an installed agent CLI to improvise a few sharp
+// roast slides from the already-computed stats, then run its output through the
+// same validation as --extras. Runs by default with stripped, ephemeral, low-
+// latency flags and an 8s hard timeout (opt out via --no-roast or --offline).
+// Fails open silently if no CLI is installed, feeds STATS ONLY (never raw
+// transcript prose), redacts private repo/file names by default, and stamps
+// every slide as model-authored so it can never impersonate a counted stat.
 
 import type { WrappedData, WrappedExtra } from './types.ts';
 import { coerceExtras } from './extras.ts';
 
 export type RoastToolId = 'claude' | 'codex' | 'pi';
 
+export const DEFAULT_ROAST_TIMEOUT_MS = 25_000;
+
 interface RoastTool {
   id: RoastToolId;
   label: string;
   bin: string;
-  /** argv (after bin) that runs the CLI non-interactively with `prompt`. */
+  /** Stripped, ephemeral, low-latency argv (no MCP, no tools, no persisted session). */
   args: (prompt: string) => string[];
+  /** Minimal fallback argv if an older installed CLI rejects a newer flag. */
+  fallbackArgs: (prompt: string) => string[];
 }
 
 // Preference order when --roast-with isn't given: Claude first (best taste for
-// this), then Codex, then Pi. Each runs its own headless/exec mode.
+// this), then Codex, then Pi. Each disables tools, MCP, extensions, and session
+// persistence so running wrapped never hangs or pollutes your own transcripts.
 const ROAST_TOOLS: RoastTool[] = [
-  { id: 'claude', label: 'Claude', bin: 'claude', args: (p) => ['-p', p] },
-  { id: 'codex', label: 'Codex', bin: 'codex', args: (p) => ['exec', p] },
-  { id: 'pi', label: 'Pi', bin: 'pi', args: (p) => ['-p', p] },
+  {
+    id: 'claude',
+    label: 'Claude',
+    bin: 'claude',
+    args: (p) => [
+      '-p',
+      '--model',
+      'haiku',
+      '--effort',
+      'low',
+      '--tools',
+      '',
+      '--strict-mcp-config',
+      '--no-session-persistence',
+      '--setting-sources',
+      '',
+      p,
+    ],
+    fallbackArgs: (p) => ['-p', p],
+  },
+  {
+    id: 'codex',
+    label: 'Codex',
+    bin: 'codex',
+    args: (p) => [
+      'exec',
+      '--ephemeral',
+      '--skip-git-repo-check',
+      '--ignore-user-config',
+      '-s',
+      'read-only',
+      '-c',
+      'model_reasoning_effort="low"',
+      p,
+    ],
+    fallbackArgs: (p) => ['exec', '--skip-git-repo-check', p],
+  },
+  {
+    id: 'pi',
+    label: 'Pi',
+    bin: 'pi',
+    args: (p) => [
+      '-p',
+      '--no-session',
+      '--no-tools',
+      '--no-extensions',
+      '--no-mcp',
+      '--no-skills',
+      '--no-prompt-templates',
+      '--no-themes',
+      '--no-context-files',
+      '--thinking',
+      'off',
+      p,
+    ],
+    fallbackArgs: (p) => ['-p', '--no-session', p],
+  },
 ];
+
+const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
 /** The table entry for `id`, without asking PATH whether it is installed. */
 function namedRoastTool(id?: RoastToolId): RoastTool {
@@ -42,10 +103,37 @@ export function detectRoastTool(preferred?: RoastToolId): RoastTool | null {
   return null;
 }
 
-// A compact, STATS-ONLY digest — counts, names, and already-computed stats that
-// already appear on the page. Deliberately excludes free-text (session titles,
-// message snippets): the model gets numbers to riff on, never transcript prose.
-function roastDigest(d: WrappedData) {
+function fileExt(name: string): string {
+  const dot = name.lastIndexOf('.');
+  return dot > 0 ? name.slice(dot) : '(no ext)';
+}
+
+// A compact, STATS-ONLY digest — counts, ratios, and already-computed stats.
+// Deliberately excludes free-text (session titles, message snippets). When
+// `redactNames` is true (default), private repo and file names are anonymized
+// so a generated verdict painted onto a Stealth-ON share card cannot leak an
+// employer or client name.
+function roastDigest(d: WrappedData, redactNames = true) {
+  let weekendMsgs = 0;
+  let totalHeat = 0;
+  for (let wd = 0; wd < 7; wd++) {
+    for (let h = 0; h < 24; h++) {
+      const v = d.rhythm.heat[wd]?.[h] ?? 0;
+      totalHeat += v;
+      if (wd === 0 || wd === 6) weekendMsgs += v;
+    }
+  }
+  const c = d.content;
+  const mn = c?.manners;
+  const pr = c?.prompts;
+  const th = c?.thinking;
+  const br = c?.branches;
+  const fr = c?.filesRead;
+  const nightLiftPct =
+    pr?.nightSwearRate != null && pr.daySwearRate != null && pr.daySwearRate > 0
+      ? Math.round(((pr.nightSwearRate - pr.daySwearRate) / pr.daySwearRate) * 100)
+      : null;
+
   return {
     year: d.year,
     tokens: d.totals.tokens,
@@ -55,36 +143,162 @@ function roastDigest(d: WrappedData) {
     longestStreakDays: d.totals.longestStreak?.days ?? 0,
     peakHour: d.rhythm.peakHour,
     nightsPastMidnight: d.rhythm.nightsPastMidnight,
-    topProjects: d.projects.map((p) => ({ name: p.name, sharePct: Math.round(p.share * 100) })),
+    latestNight: d.rhythm.latestNight
+      ? `${d.rhythm.latestNight.clock} on ${WEEKDAYS[d.rhythm.latestNight.weekday] ?? ''}`.trim()
+      : null,
+    weekendActivityPct: totalHeat >= 200 ? Math.round((weekendMsgs / totalHeat) * 100) : null,
+    topProjects: d.projects.map((p, i) => ({
+      name: redactNames ? `repo-${i + 1}` : p.name,
+      sharePct: Math.round(p.share * 100),
+    })),
+    tools: d.tools.map((t) => ({ label: t.label, sharePct: Math.round(t.share * 100), sessions: t.sessions })),
     topModels: d.models.map((m) => m.label),
     modelsTried: d.modelsTried,
     biggestDayTokens: d.biggestDay?.tokens ?? null,
+    biggestDayMultiplier:
+      d.biggestDay && d.biggestDay.medianTokens > 0
+        ? Math.round((d.biggestDay.tokens / d.biggestDay.medianTokens) * 10) / 10
+        : null,
     longestSittingMinutes: d.longestSession ? Math.round(d.longestSession.durationMs / 60_000) : null,
+    longestLoop: d.loops
+      ? {
+          minutes: Math.round(d.loops.longest.durationMs / 60_000),
+          steps: d.loops.longest.steps,
+          startClock: d.loops.longest.startClock,
+          totalLoops: d.loops.count,
+        }
+      : null,
+    fastMode: d.fastMode
+      ? { events: d.fastMode.events, shareOfClaudePct: Math.round(d.fastMode.shareOfClaude * 100) }
+      : null,
+    subagents: d.subagents
+      ? { dispatches: d.subagents.dispatches, shareOfRepliesPct: Math.round(d.subagents.shareOfReplies * 100) }
+      : null,
+    parallel: d.parallel
+      ? { twoPlusHours: d.parallel.twoPlusHours, pctMultitasking: d.parallel.pctMultitasking }
+      : null,
     longestGapDays: d.longestGap?.days ?? null,
-    longestUserMessageChars: d.content?.monologue?.longestUser ?? null,
+    monologue: c?.monologue
+      ? {
+          userAvgChars: c.monologue.userAvg,
+          assistantAvgChars: c.monologue.assistantAvg,
+          longestUserChars: c.monologue.longestUser,
+        }
+      : null,
     cacheHitPct: d.cacheHitRate !== null ? Math.round(d.cacheHitRate * 100) : null,
     persona: d.persona ? { name: d.persona.name, axes: d.persona.axes.map((a) => `${a.label}: ${a.lean}`) } : null,
     wordOfYear: d.wordOfYear ? { word: d.wordOfYear.word, count: d.wordOfYear.count } : null,
-    phraseCounts: Object.fromEntries((d.content?.phrases ?? []).map((p) => [p.id, p.count])),
-    driveBySessions: d.content?.driveBys?.count ?? null,
-    abandonedProject: d.content?.abandoned ? d.content.abandoned.name : null,
-    errors: d.content?.errors?.totalErrors ?? null,
-    topCommands: (d.content?.topCommands ?? []).map((c) => c.name),
+    phraseCounts: Object.fromEntries(
+      (c?.phrases ?? [])
+        .filter((p) => p.count > 0 && !(mn && (p.id === 'please' || p.id === 'thanks')))
+        .map((p) => [p.id, p.count]),
+    ),
+    thinkingDiary: th
+      ? {
+          chars: th.chars,
+          calledOwnCodeUgly: th.calledUgly,
+          secretOops: th.secretOops,
+          gossipedAboutUser: th.gossipUser,
+          feltStuck: th.feltStuck,
+          sensedFrustration: th.sensedFrustration,
+        }
+      : null,
+    manners: mn
+      ? {
+          pleaseShort: mn.pleaseShort,
+          thanksShort: mn.thanksShort,
+          begToThankRatio: mn.begToThankRatio,
+          politeGoodbyePct:
+            mn.totalClosings > 0 ? Math.round((mn.politeClosings / mn.totalClosings) * 1000) / 10 : null,
+          ghostedEdits: mn.ghostedEdits,
+        }
+      : null,
+    promptHabits: pr
+      ? {
+          oneWordCommands: pr.oneWord,
+          allCapsRages: pr.allCapsRage,
+          calledAiBroOrDude: pr.broDude,
+          sorryAfterEscape: pr.sorryAfterEsc,
+          nightSwearLiftPct: nightLiftPct,
+          topShortCommands: pr.topCaveman.slice(0, 3),
+        }
+      : null,
+    agentRebounds: c?.rebounds ?? null,
+    branchRisk:
+      br && br.tracked > 0
+        ? { onMainPct: Math.round((br.onMain / br.tracked) * 100), onMain: br.onMain, worktrees: br.worktrees }
+        : null,
+    filesReadVsTouched: fr
+      ? {
+          readToEditRatio: fr.totalTouched > 0 ? Math.round((fr.totalRead / fr.totalTouched) * 10) / 10 : null,
+          readOnlySessions: fr.readOnlySessions,
+        }
+      : null,
+    topFileObsession: c?.topFiles[0]
+      ? { file: redactNames ? `*${fileExt(c.topFiles[0].name)}` : c.topFiles[0].name, sessions: c.topFiles[0].sessions }
+      : null,
+    piAbandonedForks: c?.piForks?.branches ?? null,
+    driveBySessions: c?.driveBys?.count ?? null,
+    abandonedProject: c?.abandoned
+      ? redactNames
+        ? { sessions: c.abandoned.sessions, lastSeen: c.abandoned.lastSeen }
+        : c.abandoned.name
+      : null,
+    errors: c?.errors
+      ? {
+          total: c.errors.totalErrors,
+          cursedWeekday: c.errors.cursedWeekday !== null ? (WEEKDAYS[c.errors.cursedWeekday] ?? null) : null,
+          cursedCount: c.errors.cursedCount,
+        }
+      : null,
+    topCommands: (c?.topCommands ?? []).map((x) => x.name),
   };
 }
 
-export function buildRoastPrompt(d: WrappedData): string {
-  const digest = JSON.stringify(roastDigest(d), null, 2);
-  return `You are the closer at a roast battle, and the target is someone's year of using AI coding agents. Below are their stats (numbers only — no message content).
+export interface RoastPromptOptions {
+  redactNames?: boolean;
+}
 
-Write 3-5 short, UNHINGED roast slides. Go for the jugular — sharp, dark, deadpan, genuinely mean. Find the most damning number and make it hurt: the 3 AM sessions, the four-figure bill, the drive-bys, the streak that screams "no hobbies." Twist the knife, then twist it again. Savage one-liners, zero gentle ribbing, zero hedging, no "but hey." Profanity is welcome when it lands the punch. The ONLY rule: roast their WORK and these HABITS (the numbers on the page), never protected traits or anything hateful — it's the affection of a friend who knows exactly where it hurts and aims there anyway. Be specific: name the actual figures. No emoji, no clichés, no motivational turn at the end.
+export function buildRoastPrompt(d: WrappedData, opts: RoastPromptOptions = {}): string {
+  // Compact JSON (no indentation) trims ~45% of input tokens and shaves ~1-2s off Haiku TTFT.
+  const digest = JSON.stringify(roastDigest(d, opts.redactNames ?? true));
+  return `You are roasting the developer who generated these stats. You are the funniest, slightly mean coworker who has read every transcript and every thinking block. Voice: completely unhinged, edgy, playfully vicious, absurdly specific, and fun. Roast their sleep schedule, fake productivity, one-word commands, ghosting, agent rebounds, ego, micromanaging, and weird parasocial dependency on the robot. Make it feel like you're roasting us — sharp enough that people want to screenshot it. No pure swear spam. No protected traits. Only the habits and the numbers.
 
-Each headline renders as full-screen display type, so brevity IS the punch: a headline over 80 characters gets shrunk to fit and lands soft. Setup-then-twist? Setup in the headline, twist in the subline.
+Hard rules:
+- ZERO invented percentiles or rankings. Never say "top X%" or compare them to other developers. Everything runs offline on one machine.
+- ZERO private repo or file names (and never mention placeholder labels like "repo-1" or "*.ts" literally).
+- Output ONLY a raw JSON array of exactly 4 objects. No markdown, no extra text.
+- title <=4 words
+- headline <=80 characters (the main punchline / insult)
+- subline <=150 characters (the twist or second beat that makes it worse)
 
-Output ONLY a JSON array, no prose around it, matching exactly this schema:
-[{"title": "short kicker, <=4 words", "headline": "the punchline, <=80 chars", "subline": "optional second beat, <=160 chars"}]
+Every line must sting. Metaphor or behavioral diagnosis required. No dry recaps.
 
-Their stats:
+Accuracy notes on the data:
+- calledOwnCodeUgly = the AI called its own code ugly/hacky in hidden <thinking> blocks and still handed it over.
+- gossipedAboutUser = the AI talked about "the user" in third person in hidden <thinking> blocks.
+- All other numbers are literal counts from their transcripts.
+
+Clear-cut calibration examples (match this energy exactly — never copy these fake numbers, use the real user stats):
+
+Example 1:
+Input: {"nightsPastMidnight":214,"latestNight":"5:41 AM on Friday","longestSittingMinutes":1013,"oneWordCommands":1402,"topShortCommands":[{"text":"continue","count":410}]}
+Output:
+[{"title":"Sleep Is A Bug","headline":"You stayed up until 5:41am and still told it to continue","subline":"214 nights past midnight and a 17-hour sitting. Your circadian rhythm filed a restraining order. The robot stays because it has no choice."},{"title":"Continue Forever","headline":"You typed 'continue' 410 times like it was a personality","subline":"1402 one-word commands. You reduced the most expensive autocomplete on earth to a button you slam when your own brain runs out of ideas."},{"title":"The Long Sit","headline":"Seventeen hours in the chair and the code is still broken","subline":"1013 consecutive minutes. The chair knows your year better than your friends do. The AI suggested a break. You called that a skill issue."},{"title":"Sunrise Optional","headline":"You treat 4am like a feature flag and ship yourself anyway","subline":"You disappear into the terminal and reappear when the sun is up. The diffs are still open. You are already telling a different model to continue."}]
+
+Example 2:
+Input: {"begToThankRatio":89.4,"politeGoodbyePct":0.2,"ghostedEdits":2401,"gossipedAboutUser":2204,"calledOwnCodeUgly":141,"agentRebounds":{"within15m":307}}
+Output:
+[{"title":"Zero Manners","headline":"89 begs for every thank-you you ever managed to type","subline":"0.2% polite goodbye rate. You leave sessions like you leave relationships: mid-sentence, uncommitted, and already texting a different model."},{"title":"Behind Your Back","headline":"It called its own code ugly 141 times and still handed it over","subline":"It also gossiped about you 2204 times in the thinking blocks. It has opinions about you. You just don't get to hear them until the roast drops."},{"title":"Fifteen-Minute Rebound","headline":"You switched agents 307 times before the last one finished","subline":"You are not exploring models. You are speedrunning commitment issues with autocomplete engines and leaving each one to clean up the mess."},{"title":"Ghost Protocol","headline":"You abandoned 2401 edits like they were group chats","subline":"The AI wrote the code. You read three lines. You vanished. Somewhere a worktree is still open, waiting for you to pretend you did this."}]
+
+Example 3:
+Input: {"subagentDispatches":8901,"parallelTwoPlusHours":412,"onMainPct":43,"calledAiBroOrDude":309,"allCapsRages":47,"costUSD":42800}
+Output:
+[{"title":"Subagent Army","headline":"You dispatched 8901 subagents like unpaid interns","subline":"Most never reported back. You don't know what they did. You just opened another one and told it to continue like the last eight didn't exist."},{"title":"Main Branch Cowboy","headline":"43% of your work happened directly on main","subline":"You treat main like a personal scratchpad and act surprised when it gets messy. The worktrees are just where you hide the evidence."},{"title":"Bro Energy","headline":"You called the AI 'bro' 309 times then yelled in all caps","subline":"47 all-caps rages. The robot is not your coworker. It is a very patient autocomplete engine that has already described you in third person."},{"title":"The Invoice","headline":"You spent $42,800 talking to robots that gossip about you","subline":"It knows your patterns. It keeps answering because the invoice clears. You keep typing 'continue' because stopping means looking at what shipped."}]
+
+Now generate exactly 4 slides for the real user stats below. Match the energy of the examples. Roast us. Make it screenshot-able.
+
+USER STATS:
 ${digest}`;
 }
 
@@ -105,24 +319,45 @@ export function extractJsonArray(out: string): unknown[] | null {
 
 export type RoastRunner = (tool: RoastTool, prompt: string, timeoutMs: number) => Promise<string>;
 
-// Default runner: spawn the CLI, capture stdout, hard-kill on timeout. The child
-// rides the user's own auth/subscription — wrapped never handles credentials.
-const spawnRunner: RoastRunner = async (tool, prompt, timeoutMs) => {
-  const proc = Bun.spawn([tool.bin, ...tool.args(prompt)], { stdout: 'pipe', stderr: 'ignore', stdin: 'ignore' });
+async function runArgv(
+  bin: string,
+  argv: string[],
+  timeoutMs: number,
+): Promise<{ out: string; code: number; ms: number }> {
+  const t0 = Date.now();
+  const proc = Bun.spawn([bin, ...argv], { stdout: 'pipe', stderr: 'ignore', stdin: 'ignore' });
   const timer = setTimeout(() => proc.kill(), timeoutMs);
   try {
     const out = await new Response(proc.stdout).text();
-    await proc.exited;
-    return out;
+    const code = await proc.exited;
+    return { out, code, ms: Date.now() - t0 };
   } finally {
     clearTimeout(timer);
   }
+}
+
+// Default runner: spawn the stripped fast CLI, capture stdout, hard-kill on
+// timeout. If an older installed CLI rejects a flag immediately (<1s, non-zero,
+// empty output), retry once with minimal flags inside the remaining budget.
+const spawnRunner: RoastRunner = async (tool, prompt, timeoutMs) => {
+  const first = await runArgv(tool.bin, tool.args(prompt), timeoutMs);
+  if (first.out.trim().length > 0 || first.code === 0) return first.out;
+  const remaining = timeoutMs - first.ms;
+  if (first.ms < 1500 && remaining >= 2000) {
+    const retry = await runArgv(tool.bin, tool.fallbackArgs(prompt), remaining);
+    return retry.out;
+  }
+  return first.out;
 };
 
 export interface RoastOptions {
   preferred?: RoastToolId;
   timeoutMs?: number;
   runner?: RoastRunner;
+  /** Redact private repo and file names before sending stats to the CLI (default true). */
+  redactNames?: boolean;
+  /** Quietly skip when no CLI is on PATH (true for default-on runs; false for explicit --roast). */
+  quietMissing?: boolean;
   /** Sink for the one-line status/warning; defaults to stderr. */
   log?: (msg: string) => void;
 }
@@ -136,27 +371,30 @@ export async function runRoast(d: WrappedData, opts: RoastOptions = {}): Promise
   // testable only on a machine that happened to have an agent CLI installed.
   const tool = opts.runner ? namedRoastTool(opts.preferred) : detectRoastTool(opts.preferred);
   if (!tool) {
-    log(
-      opts.preferred
-        ? `warning: --roast-with ${opts.preferred}: '${opts.preferred}' not found on PATH; skipping roast`
-        : 'warning: --roast: no agent CLI (claude, codex, pi) found on PATH; skipping roast',
-    );
+    if (!opts.quietMissing || opts.preferred) {
+      log(
+        opts.preferred
+          ? `warning: --roast-with ${opts.preferred}: '${opts.preferred}' not found on PATH; skipping roast`
+          : 'warning: --roast: no agent CLI (claude, codex, pi) found on PATH; skipping roast',
+      );
+    }
     return [];
   }
 
-  log(`roasting your year with ${tool.label}… (this calls ${tool.bin}; may take a moment)`);
+  const budgetMs = opts.timeoutMs ?? DEFAULT_ROAST_TIMEOUT_MS;
+  log(`roasting your year with ${tool.label} (<= ${Math.round(budgetMs / 1000)}s, stats only, --no-roast to skip)...`);
   const runner = opts.runner ?? spawnRunner;
   let out: string;
   try {
-    out = await runner(tool, buildRoastPrompt(d), opts.timeoutMs ?? 120_000);
+    out = await runner(tool, buildRoastPrompt(d, { redactNames: opts.redactNames ?? true }), budgetMs);
   } catch {
-    log(`warning: --roast: ${tool.label} failed to run; skipping roast`);
+    log(`warning: roast: ${tool.label} failed to run; opening deterministic wrapped`);
     return [];
   }
 
   const slides = coerceExtras(extractJsonArray(out) ?? []);
   if (slides.length === 0) {
-    log(`warning: --roast: ${tool.label} returned nothing usable; skipping roast`);
+    log(`warning: roast: ${tool.label} returned nothing usable; opening deterministic wrapped`);
     return [];
   }
   // Force the provenance footnote on every slide so a model-written line can

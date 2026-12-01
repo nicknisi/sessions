@@ -116,6 +116,89 @@ export interface PhraseStat {
   role: 'user' | 'assistant';
 }
 
+export interface WrappedThinkingStats {
+  sessions: number;
+  chars: number;
+  gossipUser: number;
+  feltStuck: number;
+  admittedConfused: number;
+  secretOops: number;
+  calledUgly: number;
+  caughtOverengineering: number;
+  sensedFrustration: number;
+}
+
+export interface WrappedMannersStats {
+  pleaseShort: number;
+  thanksShort: number;
+  begToThankRatio: number | null;
+  politeClosings: number;
+  totalClosings: number;
+  ghostedEdits: number;
+  endedOnError: number;
+}
+
+export interface WrappedPromptHabits {
+  totalUser: number;
+  oneWord: number;
+  cavemanUnder15: number;
+  wallOver2k: number;
+  allCapsRage: number;
+  multiQ: number;
+  broDude: number;
+  sorryAfterEsc: number;
+  swearsShort: number;
+  nightSwearRate: number | null;
+  daySwearRate: number | null;
+  topCaveman: { text: string; count: number }[];
+}
+
+export interface WrappedReboundStats {
+  /** Times the user switched to a different agent tool on the same project within 15 minutes. */
+  within15m: number;
+  /** Distinct days where 2+ agent tools were used. */
+  twoTimingDays: number;
+}
+
+export interface WrappedBranchStats {
+  tracked: number;
+  onMain: number;
+  worktrees: number;
+}
+
+export interface WrappedFilesReadStats {
+  totalRead: number;
+  totalTouched: number;
+  readOnlySessions: number;
+}
+
+export interface WrappedPiForkStats {
+  sessions: number;
+  branches: number;
+  maxInSession: number;
+}
+
+export interface WrappedFastModeStats {
+  events: number;
+  tokens: number;
+  shareOfClaude: number;
+}
+
+export interface WrappedSubagentStats {
+  dispatches: number;
+  replies: number;
+  shareOfReplies: number;
+  topTypes: { type: string; dispatches: number }[];
+}
+
+export interface WrappedParallelStats {
+  activeHours: number;
+  twoPlusHours: number;
+  threePlusHours: number;
+  pctMultitasking: number;
+  peakConcurrent: number;
+}
+
 export interface WrappedContentStats {
   indexedSessions: number;
   phrases: PhraseStat[];
@@ -130,6 +213,13 @@ export interface WrappedContentStats {
   words: { word: string; count: number; sessions: number }[];
   /** Median raw message_count per engaged session (drive-bys excluded) — the persona depth axis. */
   depthMedian: number | null;
+  thinking?: WrappedThinkingStats | null;
+  manners?: WrappedMannersStats | null;
+  prompts?: WrappedPromptHabits | null;
+  rebounds?: WrappedReboundStats | null;
+  branches?: WrappedBranchStats | null;
+  filesRead?: WrappedFilesReadStats | null;
+  piForks?: WrappedPiForkStats | null;
 }
 
 export interface FunStat {
@@ -196,6 +286,9 @@ export interface WrappedData {
   cacheHitRate: number | null;
   longestSession: WrappedLongestSession | null;
   loops: WrappedLoops | null;
+  fastMode?: WrappedFastModeStats | null;
+  subagents?: WrappedSubagentStats | null;
+  parallel?: WrappedParallelStats | null;
   sessionOfYear: WrappedSessionOfYear | null;
   content: WrappedContentStats | null;
   fun: FunCard[];

@@ -10,11 +10,22 @@ import { resolveProject } from '../report/project.ts';
 import { isRealModel, canonicalModel } from './model-name.ts';
 import { isJunkCwd } from './exclude.ts';
 import type { UserTurn } from './loops.ts';
-import type { WrappedLongestSession, WrappedLoops, WrappedRhythm } from './types.ts';
+import type {
+  WrappedFastModeStats,
+  WrappedLongestSession,
+  WrappedLoops,
+  WrappedParallelStats,
+  WrappedRhythm,
+  WrappedSubagentStats,
+} from './types.ts';
 
 /** One threshold for "still the same stretch of work" — sittings and loops
  *  must agree on it or the two cards contradict each other. */
 export const SITTING_GAP_MS = 30 * 60_000;
+
+/** Active burst gap for parallel-session overlap — shorter than SITTING_GAP_MS
+ *  so idle open terminals never count as multitasking. */
+const ACTIVE_BURST_GAP_MS = 5 * 60_000;
 
 export interface ModelFirsts {
   firstSeen: string;
@@ -40,6 +51,9 @@ export interface WrappedEventStats {
   /** Share of assistant replies in local hours 22:00–05:59 (22, 23, and 0–5) —
    *  the persona "clock" axis. Broader than nightsPastMidnight's deep-night 0–4. */
   nightShare: number;
+  fastMode?: WrappedFastModeStats | null;
+  subagents?: WrappedSubagentStats | null;
+  parallel?: WrappedParallelStats | null;
 }
 
 /** Weekday (0=Sun) of a local YYYY-MM-DD without tz drift. */
@@ -86,6 +100,13 @@ export function computeEventStats(events: UsageEvent[], tz: string): WrappedEven
   const dayModel = new Map<string, Map<string, number>>();
   const modelFirsts = new Map<string, ModelFirsts>();
   let nightMsgs = 0;
+  let claudeEvents = 0;
+  let fastEvents = 0;
+  let fastTokens = 0;
+  let subagentReplies = 0;
+  const subagentDispatches = new Set<string>();
+  const subagentTypes = new Map<string, number>();
+  const mainSessionTs = new Map<string, number[]>();
 
   for (const e of events) {
     const date = localDate(e.timestamp, tz);
@@ -93,6 +114,31 @@ export function computeEventStats(events: UsageEvent[], tz: string): WrappedEven
     const wd = weekdayOf(date);
     heat[wd]![hour] = heat[wd]![hour]! + 1;
     if (hour >= 22 || hour <= 5) nightMsgs++;
+
+    if (e.tool === 'claude-code') claudeEvents++;
+    if (e.speed === 'fast') {
+      fastEvents++;
+      fastTokens += e.tokens.input + e.tokens.output + e.tokens.cacheWrite;
+    }
+    if (e.agent) {
+      subagentReplies++;
+      const dk = `${e.tool}|${e.sessionId}|${e.agent.id}`;
+      if (!subagentDispatches.has(dk)) {
+        subagentDispatches.add(dk);
+        subagentTypes.set(e.agent.type, (subagentTypes.get(e.agent.type) ?? 0) + 1);
+      }
+    } else if (!isJunkCwd(e.projectPath)) {
+      const tsMs = Date.parse(e.timestamp);
+      if (!Number.isNaN(tsMs)) {
+        const skMain = `${e.tool}|${e.sessionId}`;
+        let arr = mainSessionTs.get(skMain);
+        if (!arr) {
+          arr = [];
+          mainSessionTs.set(skMain, arr);
+        }
+        arr.push(tsMs);
+      }
+    }
 
     if (hour <= 4) {
       nightDates.add(date);
@@ -203,6 +249,72 @@ export function computeEventStats(events: UsageEvent[], tz: string): WrappedEven
     sessionsByProject.set(proj, (sessionsByProject.get(proj) ?? 0) + 1);
   }
 
+  // Parallel active bursts: sweep-line over 5-minute active windows of main sessions.
+  const sweep: [number, number][] = [];
+  for (const ts of mainSessionTs.values()) {
+    ts.sort((a, b) => a - b);
+    let start = ts[0]!;
+    let prev = ts[0]!;
+    for (let i = 1; i <= ts.length; i++) {
+      if (i === ts.length || ts[i]! - prev > ACTIVE_BURST_GAP_MS) {
+        if (prev > start) sweep.push([start, 1], [prev, -1]);
+        if (i < ts.length) {
+          start = ts[i]!;
+          prev = ts[i]!;
+        }
+      } else {
+        prev = ts[i]!;
+      }
+    }
+  }
+  sweep.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let conc = 0;
+  let peakConcurrent = 0;
+  let activeMs = 0;
+  let twoPlusMs = 0;
+  let threePlusMs = 0;
+  let lastT = 0;
+  for (const [t, delta] of sweep) {
+    if (lastT > 0) {
+      const span = t - lastT;
+      if (conc >= 1) activeMs += span;
+      if (conc >= 2) twoPlusMs += span;
+      if (conc >= 3) threePlusMs += span;
+    }
+    conc += delta;
+    if (conc > peakConcurrent) peakConcurrent = conc;
+    lastT = t;
+  }
+
+  const fastMode: WrappedFastModeStats | null =
+    fastEvents > 0
+      ? { events: fastEvents, tokens: fastTokens, shareOfClaude: claudeEvents > 0 ? fastEvents / claudeEvents : 0 }
+      : null;
+
+  const subagents: WrappedSubagentStats | null =
+    subagentDispatches.size > 0
+      ? {
+          dispatches: subagentDispatches.size,
+          replies: subagentReplies,
+          shareOfReplies: events.length > 0 ? subagentReplies / events.length : 0,
+          topTypes: [...subagentTypes.entries()]
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 6)
+            .map(([type, dispatches]) => ({ type, dispatches })),
+        }
+      : null;
+
+  const parallel: WrappedParallelStats | null =
+    activeMs > 0
+      ? {
+          activeHours: Math.round((activeMs / 3_600_000) * 10) / 10,
+          twoPlusHours: Math.round((twoPlusMs / 3_600_000) * 10) / 10,
+          threePlusHours: Math.round((threePlusMs / 3_600_000) * 10) / 10,
+          pctMultitasking: Math.round((twoPlusMs / activeMs) * 1000) / 10,
+          peakConcurrent,
+        }
+      : null;
+
   return {
     distinctSessions: sessions.size,
     rhythm: {
@@ -222,6 +334,9 @@ export function computeEventStats(events: UsageEvent[], tz: string): WrappedEven
     sessionsByProject,
     modelFirsts,
     nightShare: events.length > 0 ? nightMsgs / events.length : 0,
+    fastMode,
+    subagents,
+    parallel,
   };
 }
 

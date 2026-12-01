@@ -62,8 +62,9 @@ const REPORT_FLAGS = [
 
 const WRAPPED_FLAGS = [
   ['--year <YYYY>', 'Wrap a past calendar year. Default: this year.'],
-  ['--roast', 'Let an agent CLI improvise extra roast slides. Opt-in, fails open.'],
+  ['--roast / --no-roast', 'Fast AI roast on stats only (on by default when claude/codex/pi is installed; 25s cap, fails open).'],
   ['--roast-with <tool>', 'Choose the CLI. Default order: claude, then codex, then pi.'],
+  ['--stealth / --no-stealth', 'Redact private repo and file names on share cards and the roast digest (default: on).'],
   ['--extras <path>', 'Inject up to six slides of your own from a JSON array.'],
   ['--stdout', 'Print the underlying JSON instead of opening the page.'],
   ['--out <path>', 'Write the HTML somewhere instead of opening it.'],

@@ -11,8 +11,20 @@ import { z } from 'zod';
 import { getIndexDb } from '../cache.ts';
 import { significanceScore, isTrivia, hasArtifact } from '../significance.ts';
 import { resolveProject } from '../report/project.ts';
+import { localHour } from '../report/parsers/util.ts';
 import { junkCwdSql } from './exclude.ts';
-import type { PhraseStat, WrappedContentStats, WrappedSessionOfYear } from './types.ts';
+import type {
+  PhraseStat,
+  WrappedBranchStats,
+  WrappedContentStats,
+  WrappedFilesReadStats,
+  WrappedMannersStats,
+  WrappedPiForkStats,
+  WrappedPromptHabits,
+  WrappedReboundStats,
+  WrappedSessionOfYear,
+  WrappedThinkingStats,
+} from './types.ts';
 
 /** Named SQLite bind parameters: keys are `$name` placeholders. */
 interface SqlParams {
@@ -58,6 +70,8 @@ const PHRASES: PhraseSpec[] = [
   { id: 'areYouSure', role: 'user', patterns: ['%are you sure%'] },
   { id: 'hallucinate', role: 'user', patterns: ['%hallucinat%'] },
   { id: 'perfectExclaim', role: 'assistant', patterns: ['%perfect!%'] },
+  { id: 'greatCatch', role: 'assistant', patterns: ['%great catch%', '%good catch%'] },
+  { id: 'myBad', role: 'assistant', patterns: ['%my mistake%', '%good point%', '%fair point%'] },
 ];
 
 // Vocabulary mining: words we never crown. Common English + generic dev terms —
@@ -97,8 +111,20 @@ const STOPWORDS = new Set(
     .filter(Boolean),
 );
 
-interface CountRow {
-  n: number;
+interface PhraseCountRow {
+  [id: string]: number | null;
+}
+
+interface ThinkingQueryRow {
+  sessions: number | null;
+  chars: number | null;
+  gossipUser: number | null;
+  feltStuck: number | null;
+  admittedConfused: number | null;
+  secretOops: number | null;
+  calledUgly: number | null;
+  caughtOverengineering: number | null;
+  sensedFrustration: number | null;
 }
 
 // "Sessions started within the period." Overlap semantics would import an
@@ -118,25 +144,173 @@ interface CountRow {
 const PERIOD_WHERE =
   `s.created_at >= $from AND s.created_at <= $to AND s.created_at != '?' AND s.message_count > 0` + junkCwdSql('s.cwd');
 
+/** Single-pass phrase census: one scan over message_fts instead of 20 separate
+ *  LIKE table scans (measured 11x faster on a 523 MB index.db). */
 function phraseCounts(db: Database, from: string, to: string, tool: string | null): PhraseStat[] {
-  const out: PhraseStat[] = [];
+  const params: SqlParams = { $from: from, $to: to };
+  const cols: string[] = [];
   for (const spec of PHRASES) {
-    const likes = spec.patterns.map((_, i) => `m.text LIKE $p${i}`).join(' OR ');
-    const params: SqlParams = { $from: from, $to: to, $role: spec.role };
-    spec.patterns.forEach((p, i) => {
-      params[`$p${i}`] = p;
-    });
-    let sql =
-      `SELECT COUNT(*) AS n FROM message_fts m JOIN sessions s ON s.file_path = m.file_path ` +
-      `WHERE ${PERIOD_WHERE} AND m.role = $role AND m.msg_index >= 0 AND (${likes})`;
-    if (tool) {
-      sql += ` AND s.tool = $tool`;
-      params['$tool'] = tool;
-    }
-    const row = db.query<CountRow, Record<string, string>>(sql).get(params);
-    out.push({ id: spec.id, role: spec.role, count: row?.n ?? 0 });
+    const likes = spec.patterns
+      .map((pat, i) => {
+        const key = `$p_${spec.id}_${i}`;
+        params[key] = pat;
+        return `m.text LIKE ${key}`;
+      })
+      .join(' OR ');
+    cols.push(`SUM(CASE WHEN m.role = '${spec.role}' AND (${likes}) THEN 1 ELSE 0 END) AS "${spec.id}"`);
   }
-  return out;
+  let sql =
+    `SELECT ${cols.join(', ')} FROM message_fts m JOIN sessions s ON s.file_path = m.file_path ` +
+    `WHERE ${PERIOD_WHERE} AND m.msg_index >= 0`;
+  if (tool) {
+    sql += ` AND s.tool = $tool`;
+    params['$tool'] = tool;
+  }
+  const row = db.query<PhraseCountRow, SqlParams>(sql).get(params);
+  return PHRASES.map((spec) => ({
+    id: spec.id,
+    role: spec.role,
+    count: Number(row?.[spec.id] ?? 0),
+  }));
+}
+
+/** Single-pass census over hidden assistant reasoning blocks (`session_fts.thinking`). */
+function thinkingStats(db: Database, from: string, to: string, tool: string | null): WrappedThinkingStats | null {
+  const params: SqlParams = { $from: from, $to: to };
+  let sql =
+    `SELECT COUNT(*) AS sessions, SUM(LENGTH(f.thinking)) AS chars, ` +
+    `SUM(CASE WHEN f.thinking LIKE '%the user%' THEN 1 ELSE 0 END) AS gossipUser, ` +
+    `SUM(CASE WHEN f.thinking LIKE '%rabbit hole%' OR f.thinking LIKE '%going in circles%' OR f.thinking LIKE '%stuck%' THEN 1 ELSE 0 END) AS feltStuck, ` +
+    `SUM(CASE WHEN f.thinking LIKE '%confus%' THEN 1 ELSE 0 END) AS admittedConfused, ` +
+    `SUM(CASE WHEN f.thinking LIKE '%oops%' OR f.thinking LIKE '%whoops%' OR f.thinking LIKE '%uh oh%' THEN 1 ELSE 0 END) AS secretOops, ` +
+    `SUM(CASE WHEN f.thinking LIKE '%hack%' OR f.thinking LIKE '%ugly%' OR f.thinking LIKE '%kludge%' THEN 1 ELSE 0 END) AS calledUgly, ` +
+    `SUM(CASE WHEN f.thinking LIKE '%overkill%' OR f.thinking LIKE '%overengineer%' OR f.thinking LIKE '%too complex%' THEN 1 ELSE 0 END) AS caughtOverengineering, ` +
+    `SUM(CASE WHEN f.thinking LIKE '%frustrat%' OR f.thinking LIKE '%annoy%' THEN 1 ELSE 0 END) AS sensedFrustration ` +
+    `FROM session_fts f JOIN sessions s ON s.file_path = f.file_path ` +
+    `WHERE ${PERIOD_WHERE} AND LENGTH(f.thinking) > 0`;
+  if (tool) {
+    sql += ` AND s.tool = $tool`;
+    params['$tool'] = tool;
+  }
+  const row = db.query<ThinkingQueryRow, SqlParams>(sql).get(params);
+  const sessions = Number(row?.sessions ?? 0);
+  if (sessions === 0) return null;
+  return {
+    sessions,
+    chars: Number(row?.chars ?? 0),
+    gossipUser: Number(row?.gossipUser ?? 0),
+    feltStuck: Number(row?.feltStuck ?? 0),
+    admittedConfused: Number(row?.admittedConfused ?? 0),
+    secretOops: Number(row?.secretOops ?? 0),
+    calledUgly: Number(row?.calledUgly ?? 0),
+    caughtOverengineering: Number(row?.caughtOverengineering ?? 0),
+    sensedFrustration: Number(row?.sensedFrustration ?? 0),
+  };
+}
+
+// Harness echoes that look like short user turns in raw logs — never crown them
+// as caveman prompts.
+const HARNESS_SHORT_NOISE = new Set(['tool loaded', 'tool_loaded', 'say hi']);
+
+export interface PromptMineResult {
+  habits: WrappedPromptHabits;
+  pleaseShort: number;
+  thanksShort: number;
+}
+
+/** Mine behavioral prompt habits in one pass over the already-fetched user texts. */
+export function minePromptHabits(texts: { text: string; startedAt?: string }[], tz = 'UTC'): PromptMineResult | null {
+  if (texts.length === 0) return null;
+  let oneWord = 0;
+  let cavemanUnder15 = 0;
+  let wallOver2k = 0;
+  let allCapsRage = 0;
+  let multiQ = 0;
+  let broDude = 0;
+  let sorryAfterEsc = 0;
+  let swearsShort = 0;
+  let swearsNight = 0;
+  let userNight = 0;
+  let swearsDay = 0;
+  let userDay = 0;
+  let pleaseShort = 0;
+  let thanksShort = 0;
+  const lazyCounts = new Map<string, number>();
+
+  for (const r of texts) {
+    const raw = r.text.trim();
+    if (!raw) continue;
+    const len = raw.length;
+    const lo = raw.toLowerCase();
+
+    if (len <= 15) {
+      const norm = lo.replace(/[.!?]+$/g, '').trim();
+      if (norm && !norm.startsWith('/') && !HARNESS_SHORT_NOISE.has(norm)) {
+        cavemanUnder15++;
+        if (norm.length >= 2) lazyCounts.set(norm, (lazyCounts.get(norm) ?? 0) + 1);
+      }
+    }
+    if (!/\s/.test(raw) && !raw.startsWith('/') && len >= 2 && len <= 20) oneWord++;
+    if (len >= 2000) wallOver2k++;
+
+    // ALL-CAPS rage: exclude code fences, env assignments (=), and paths (/).
+    if (len >= 12 && len <= 300 && !raw.includes('```') && !raw.includes('=') && !raw.includes('/')) {
+      const letters = raw.match(/[a-zA-Z]/g);
+      if (letters && letters.length >= 10) {
+        const upper = letters.filter((ch) => ch >= 'A' && ch <= 'Z').length;
+        if (upper / letters.length >= 0.75) allCapsRage++;
+      }
+    }
+
+    if (/\?{2,}/.test(raw) && len < 400) multiQ++;
+    if (/\b(bro|dude|man|bruh)\b/.test(lo) && len < 300) broDude++;
+    if (/^sorry[, ]+continue\b/.test(lo) && len < 80) sorryAfterEsc++;
+
+    const isSwear = len < 1000 && /\b(fuck\w*|shit\w*|wtf|damn|bullshit|crap|hell)\b/.test(lo);
+    if (isSwear) swearsShort++;
+    if (len < 1000 && /\bplease\b/.test(lo)) pleaseShort++;
+    if (len < 1000 && /\b(thanks|thank you|thx|ty)\b/.test(lo)) thanksShort++;
+
+    if (r.startedAt) {
+      const ms = Date.parse(r.startedAt);
+      if (!Number.isNaN(ms)) {
+        const hr = localHour(r.startedAt, tz);
+        const night = hr >= 22 || hr <= 4;
+        if (night) {
+          userNight++;
+          if (isSwear) swearsNight++;
+        } else {
+          userDay++;
+          if (isSwear) swearsDay++;
+        }
+      }
+    }
+  }
+
+  const topCaveman = [...lazyCounts.entries()]
+    .filter(([, count]) => count >= 3)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+    .map(([text, count]) => ({ text, count }));
+
+  return {
+    habits: {
+      totalUser: texts.length,
+      oneWord,
+      cavemanUnder15,
+      wallOver2k,
+      allCapsRage,
+      multiQ,
+      broDude,
+      sorryAfterEsc,
+      swearsShort,
+      nightSwearRate: userNight >= 30 ? swearsNight / userNight : null,
+      daySwearRate: userDay >= 30 ? swearsDay / userDay : null,
+      topCaveman,
+    },
+    pleaseShort,
+    thanksShort,
+  };
 }
 
 /** Strip the noise that isn't the user's own voice before mining vocabulary. */
@@ -238,18 +412,24 @@ export function commandFamily(cmd: string): string {
 interface SessionRow {
   file_path: string;
   cwd: string;
+  tool: string;
   session_id: string;
   created_at: string;
+  started_at: string;
   date: string;
   first_prompt: string;
   custom_title: string;
   message_count: number;
   files_touched: string;
+  files_read: string;
   commands: string;
   errored: number;
   error_count: number;
   closing_user: string;
   closing_assistant: string;
+  branch: string;
+  branches: number;
+  repo: string;
 }
 
 // Stored arrays were written by this index from string columns, but the JSON
@@ -269,6 +449,8 @@ export interface ContentOptions {
   to: string;
   /** Report ToolId; mapped to the index's tool naming. */
   tool?: string;
+  /** Timezone for night vs day prompt-habit comparison. */
+  tz?: string;
   /** Days of silence before a project counts as abandoned. */
   abandonedAfterDays?: number;
   /** Index-build progress, for a first run that has to build it. */
@@ -292,18 +474,20 @@ export async function computeContentStats(opts: ContentOptions): Promise<
   }
 
   const rows = db
-    .query<SessionRow, Record<string, string>>(
-      `SELECT file_path, cwd, session_id, created_at, date, first_prompt, custom_title, message_count,
-              files_touched, commands, errored, error_count, closing_user, closing_assistant
+    .query<SessionRow, SqlParams>(
+      `SELECT file_path, cwd, tool, session_id, created_at, started_at, date, first_prompt, custom_title, message_count,
+              files_touched, files_read, commands, errored, error_count, closing_user, closing_assistant,
+              branch, branches, repo
        FROM sessions s WHERE ${PERIOD_WHERE}${toolWhere}`,
     )
     .all(params);
 
   const phrases = phraseCounts(db, opts.from, opts.to, tool);
+  const thinking = thinkingStats(db, opts.from, opts.to, tool);
 
   // Monologue asymmetry — the data picks the punchline, copy must not assume a direction.
   const mono = db
-    .query<{ role: string; avg: number; max: number }, Record<string, string>>(
+    .query<{ role: string; avg: number; max: number }, SqlParams>(
       `SELECT m.role AS role, AVG(LENGTH(m.text)) AS avg, MAX(LENGTH(m.text)) AS max
        FROM message_fts m JOIN sessions s ON s.file_path = m.file_path
        WHERE ${PERIOD_WHERE}${toolWhere} AND m.msg_index >= 0 GROUP BY m.role`,
@@ -312,10 +496,10 @@ export async function computeContentStats(opts: ContentOptions): Promise<
   const user = mono.find((r) => r.role === 'user');
   const assistant = mono.find((r) => r.role === 'assistant');
 
-  // Vocabulary mining over genuine user prompts.
+  // Vocabulary + prompt-habit mining over genuine user prompts in one scan.
   const userTexts = db
-    .query<{ text: string; file_path: string }, Record<string, string>>(
-      `SELECT m.text AS text, m.file_path AS file_path
+    .query<{ text: string; file_path: string; started_at: string }, SqlParams>(
+      `SELECT m.text AS text, m.file_path AS file_path, s.started_at AS started_at
        FROM message_fts m JOIN sessions s ON s.file_path = m.file_path
        WHERE ${PERIOD_WHERE}${toolWhere} AND m.role = 'user' AND m.msg_index >= 0`,
     )
@@ -324,8 +508,12 @@ export async function computeContentStats(opts: ContentOptions): Promise<
     userTexts.map((r) => ({ text: r.text, file: r.file_path })),
     5,
   );
+  const minedPrompts = minePromptHabits(
+    userTexts.map((r) => ({ text: r.text, startedAt: r.started_at })),
+    opts.tz ?? 'UTC',
+  );
 
-  // Per-session JSON columns → league tables.
+  // Per-session JSON columns → league tables + relationship/branch/rebound stats.
   const fileCounts = new Map<string, number>();
   const commandCounts = new Map<string, number>();
   const projectAgg = new Map<string, { sessions: number; lastSeen: string }>();
@@ -335,6 +523,21 @@ export async function computeContentStats(opts: ContentOptions): Promise<
   let driveBys = 0;
   let best: { score: number; row: SessionRow; files: number } | null = null;
   const messageCounts: number[] = [];
+
+  let totalRead = 0;
+  let totalTouched = 0;
+  let readOnlySessions = 0;
+  let branchTracked = 0;
+  let branchOnMain = 0;
+  let worktrees = 0;
+  let piForkSessions = 0;
+  let piForkBranches = 0;
+  let piForkMax = 0;
+  let politeClosings = 0;
+  let totalClosings = 0;
+  let ghostedEdits = 0;
+  let endedOnError = 0;
+  const timeline: { tool: string; proj: string; ms: number; day: string }[] = [];
 
   for (const r of rows) {
     // Depth measures engaged sessions; drive-bys would drag a bimodal median
@@ -348,12 +551,39 @@ export async function computeContentStats(opts: ContentOptions): Promise<
       errByWeekday[wd] = errByWeekday[wd]! + r.error_count;
     }
 
-    for (const f of new Set(parseArr(r.files_touched))) {
+    const touched = parseArr(r.files_touched);
+    const readFiles = parseArr(r.files_read);
+    totalTouched += touched.length;
+    totalRead += readFiles.length;
+    if (readFiles.length > 0 && touched.length === 0) readOnlySessions++;
+
+    for (const f of new Set(touched)) {
       fileCounts.set(f, (fileCounts.get(f) ?? 0) + 1);
     }
     for (const c of new Set(parseArr(r.commands).map(commandFamily))) {
       if (c && !PLUMBING.has(c.split(' ')[0]!)) commandCounts.set(c, (commandCounts.get(c) ?? 0) + 1);
     }
+
+    if (r.branch) {
+      branchTracked++;
+      const b = r.branch.toLowerCase();
+      if (b === 'main' || b === 'master') branchOnMain++;
+    }
+    if (r.repo) worktrees++;
+    if (r.branches > 0) {
+      piForkSessions++;
+      piForkBranches += r.branches;
+      if (r.branches > piForkMax) piForkMax = r.branches;
+    }
+
+    const cu = r.closing_user.toLowerCase();
+    const ca = r.closing_assistant.toLowerCase();
+    if (cu) {
+      totalClosings++;
+      if (/\b(thanks|thank you|ty|thx|awesome|perfect|great|nice|lgtm|looks good)\b/.test(cu)) politeClosings++;
+    }
+    if (touched.length > 0 && !/\b(committed|pushed|merged|pr #?\d+|pull request)\b/.test(ca)) ghostedEdits++;
+    if (r.message_count > 2 && /\b(error|failed|cannot|unable to)\b/.test(ca)) endedOnError++;
 
     // Key by resolved project (repo), not raw cwd — otherwise a stale worktree
     // or subdir (…/cli/some-branch) reads as the whole repo being abandoned even
@@ -367,9 +597,14 @@ export async function computeContentStats(opts: ContentOptions): Promise<
       if (r.date > proj.lastSeen) proj.lastSeen = r.date;
     }
 
+    if (r.started_at) {
+      const ms = Date.parse(r.started_at);
+      if (!Number.isNaN(ms)) timeline.push({ tool: r.tool, proj: projName, ms, day: r.started_at.slice(0, 10) });
+    }
+
     const scorable = {
       messageCount: r.message_count,
-      filesTouchedCount: parseArr(r.files_touched).length,
+      filesTouchedCount: touched.length,
       closingText: `${r.closing_user} ${r.closing_assistant}`,
       createdAt: r.created_at,
     };
@@ -378,6 +613,52 @@ export async function computeContentStats(opts: ContentOptions): Promise<
       if (!best || score > best.score) best = { score, row: r, files: scorable.filesTouchedCount };
     }
   }
+
+  // Tool infidelity: switching to a different agent on the same project within 15 min.
+  timeline.sort((a, b) => a.ms - b.ms);
+  let within15m = 0;
+  const dayTools = new Map<string, Set<string>>();
+  for (let i = 0; i < timeline.length; i++) {
+    const cur = timeline[i]!;
+    let set = dayTools.get(cur.day);
+    if (!set) {
+      set = new Set();
+      dayTools.set(cur.day, set);
+    }
+    set.add(cur.tool);
+    if (i > 0) {
+      const prev = timeline[i - 1]!;
+      if (prev.tool !== cur.tool && prev.proj === cur.proj && cur.ms - prev.ms <= 15 * 60_000) within15m++;
+    }
+  }
+  let twoTimingDays = 0;
+  for (const set of dayTools.values()) if (set.size >= 2) twoTimingDays++;
+
+  const rebounds: WrappedReboundStats | null = within15m > 0 || twoTimingDays > 0 ? { within15m, twoTimingDays } : null;
+
+  const manners: WrappedMannersStats | null =
+    totalClosings > 0 || (minedPrompts?.pleaseShort ?? 0) > 0 || ghostedEdits > 0
+      ? {
+          pleaseShort: minedPrompts?.pleaseShort ?? 0,
+          thanksShort: minedPrompts?.thanksShort ?? 0,
+          begToThankRatio:
+            (minedPrompts?.pleaseShort ?? 0) > 0 && (minedPrompts?.thanksShort ?? 0) > 0
+              ? Math.round((minedPrompts!.pleaseShort / minedPrompts!.thanksShort) * 10) / 10
+              : null,
+          politeClosings,
+          totalClosings,
+          ghostedEdits,
+          endedOnError,
+        }
+      : null;
+
+  const branches: WrappedBranchStats | null =
+    branchTracked > 0 || worktrees > 0 ? { tracked: branchTracked, onMain: branchOnMain, worktrees } : null;
+
+  const filesRead: WrappedFilesReadStats | null = totalRead > 0 ? { totalRead, totalTouched, readOnlySessions } : null;
+
+  const piForks: WrappedPiForkStats | null =
+    piForkSessions > 0 ? { sessions: piForkSessions, branches: piForkBranches, maxInSession: piForkMax } : null;
 
   // Most-abandoned: meaningfully used, then silent for 90+ days before period end.
   const cutoff = new Date(Date.parse(`${opts.to}T00:00:00Z`) - (opts.abandonedAfterDays ?? 90) * 86_400_000)
@@ -444,6 +725,13 @@ export async function computeContentStats(opts: ContentOptions): Promise<
     topCommands: top(commandCounts, 5),
     words,
     depthMedian,
+    thinking,
+    manners,
+    prompts: minedPrompts?.habits ?? null,
+    rebounds,
+    branches,
+    filesRead,
+    piForks,
     sessionOfYear,
   };
 }

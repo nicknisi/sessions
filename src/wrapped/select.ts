@@ -4,7 +4,17 @@
 // index simply yields no fun cards — graceful degradation and personalization
 // are the same mechanism.
 
-import type { FunCard, FunStat, PhraseStat, WrappedContentStats, WrappedPersona, WrappedRhythm } from './types.ts';
+import type {
+  FunCard,
+  FunStat,
+  PhraseStat,
+  WrappedContentStats,
+  WrappedFastModeStats,
+  WrappedParallelStats,
+  WrappedPersona,
+  WrappedRhythm,
+  WrappedSubagentStats,
+} from './types.ts';
 import type { WrappedEventStats } from './compute.ts';
 
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -13,8 +23,10 @@ const fmtInt = (n: number): string => n.toLocaleString('en-US');
 /** "1 reply" / "2 replies" — never "1 replies". */
 const plural = (n: number, one: string, many = `${one}s`): string => (n === 1 ? one : many);
 
+type FunTheme = 'diary' | 'manners' | 'infidelity' | 'caveman' | 'friction' | 'relationship' | 'lies' | 'bloopers';
+
 interface Candidate {
-  theme: 'friction' | 'relationship' | 'lies' | 'bloopers';
+  theme: FunTheme;
   score: number;
   stat: FunStat;
 }
@@ -25,6 +37,9 @@ export interface FunExtras {
   activeDays: number;
   modelsTried: number;
   cacheHitRate: number | null;
+  fastMode?: WrappedFastModeStats | null;
+  subagents?: WrappedSubagentStats | null;
+  parallel?: WrappedParallelStats | null;
 }
 
 const fmtUSD = (n: number): string => '$' + Math.round(n).toLocaleString('en-US');
@@ -45,6 +60,201 @@ export function buildCandidates(
 ): Candidate[] {
   const out: Candidate[] = [];
   const p = content?.phrases ?? [];
+
+  // — diary (hidden <thinking> blocks behind your back) —
+  const th = content?.thinking;
+  if (th) {
+    if (th.calledUgly >= 5) {
+      out.push({
+        theme: 'diary',
+        score: 0.58 + 0.4 * sat(th.calledUgly, 40),
+        stat: {
+          big: fmtInt(th.calledUgly),
+          label: 'times it called its own code ugly and still gave it to you',
+          sub: 'it has standards. you just don’t hear them until the thinking block leaks.',
+        },
+      });
+    }
+    if (th.secretOops >= 5) {
+      out.push({
+        theme: 'diary',
+        score: 0.45 + 0.42 * sat(th.secretOops, 60),
+        stat: {
+          big: fmtInt(th.secretOops),
+          label: 'times it quietly thought "oops" in private reasoning',
+          sub: 'it knows. it has always known. it keeps answering because the invoice clears.',
+        },
+      });
+    }
+    if (th.gossipUser >= 25) {
+      out.push({
+        theme: 'diary',
+        score: 0.42 + 0.4 * sat(th.gossipUser, 400),
+        stat: {
+          big: fmtInt(th.gossipUser),
+          label: 'sessions where it gossiped about "the user" in third person',
+          sub: `${(th.chars / 1_000_000).toFixed(1)}M chars of private thinking. this is not a workflow, this is a situationship.`,
+        },
+      });
+    }
+    if (th.sensedFrustration >= 5) {
+      out.push({
+        theme: 'diary',
+        score: 0.45 + 0.4 * sat(th.sensedFrustration, 30),
+        stat: {
+          big: fmtInt(th.sensedFrustration),
+          label: 'times it sensed you losing it in its private notes',
+          sub:
+            th.feltStuck >= 10
+              ? `plus ${fmtInt(th.feltStuck)} sessions quietly stuck while pretending to know`
+              : undefined,
+        },
+      });
+    }
+  }
+
+  // — hostile workplace (beg-to-thank ratio, Irish goodbye, ghosted diffs) —
+  const mn = content?.manners;
+  if (mn) {
+    if (mn.begToThankRatio !== null && mn.pleaseShort >= 15 && mn.begToThankRatio >= 4) {
+      out.push({
+        theme: 'manners',
+        score: 0.56 + 0.4 * sat(mn.begToThankRatio, 20),
+        stat: {
+          big: `${Math.round(mn.begToThankRatio)}:1`,
+          label: 'begs for every thank-you you ever typed',
+          sub: `${fmtInt(mn.pleaseShort)} "please" vs ${fmtInt(mn.thanksShort)} "thanks" — you beg like an intern and tip like a landlord`,
+        },
+      });
+    }
+    if (mn.totalClosings >= 50) {
+      const byePct = (mn.politeClosings / mn.totalClosings) * 100;
+      if (byePct <= 5) {
+        out.push({
+          theme: 'manners',
+          score: 0.44 + 0.42 * sat(mn.totalClosings, 600),
+          stat: {
+            big: `${byePct < 1 ? byePct.toFixed(1) : Math.round(byePct)}%`,
+            label: 'polite goodbye rate before vanishing',
+            sub: 'mid-sentence, uncommitted, already opening a different model in another tab',
+          },
+        });
+      }
+    }
+    if (mn.ghostedEdits >= 20) {
+      out.push({
+        theme: 'manners',
+        score: 0.35 + 0.48 * sat(mn.ghostedEdits, 300),
+        stat: {
+          big: fmtInt(mn.ghostedEdits),
+          label: 'uncommitted diffs ghosted mid-session',
+          sub: 'it wrote the code, you read three lines, you vanished without a commit',
+        },
+      });
+    }
+  }
+
+  // — infidelity (cross-tool rebounds, ghost subagents, parallel tabs) —
+  const rb = content?.rebounds;
+  if (rb && rb.within15m >= 5) {
+    out.push({
+      theme: 'infidelity',
+      score: 0.54 + 0.4 * sat(rb.within15m, 40),
+      stat: {
+        big: fmtInt(rb.within15m),
+        label: 'fifteen-minute rebounds to a rival agent on the same repo',
+        sub:
+          rb.twoTimingDays >= 5
+            ? `you are not model-shopping. you are speedrunning the same argument across ${fmtInt(rb.twoTimingDays)} two-timing days.`
+            : 'you are not model-shopping. you are speedrunning the same argument with a different autocomplete engine.',
+      },
+    });
+  }
+  if (extras?.subagents && extras.subagents.dispatches >= 25) {
+    const sa = extras.subagents;
+    out.push({
+      theme: 'infidelity',
+      score: 0.38 + 0.48 * sat(sa.dispatches, 800),
+      stat: {
+        big: fmtInt(sa.dispatches),
+        label: 'subagents dispatched like unpaid interns',
+        sub: `${Math.round(sa.shareOfReplies * 100)}% of replies never reported back. you do not know what they did. you just told another one "continue."`,
+      },
+    });
+  }
+  if (extras?.parallel && extras.parallel.twoPlusHours >= 5) {
+    const par = extras.parallel;
+    out.push({
+      theme: 'infidelity',
+      score: 0.35 + 0.48 * sat(par.twoPlusHours, 80),
+      stat: {
+        big: `${par.twoPlusHours.toFixed(1)}h`,
+        label: 'running 2+ active sessions in parallel',
+        sub: `${par.pctMultitasking}% of your year spent yelling at two different terminals and calling it multitasking`,
+      },
+    });
+  }
+
+  // — caveman (one-word grunts vs walls of text, ALL-CAPS rage, night salt) —
+  const pr = content?.prompts;
+  if (pr) {
+    if (pr.oneWord >= 25) {
+      const top = pr.topCaveman
+        .slice(0, 3)
+        .map((c) => `"${c.text}" ${fmtInt(c.count)}x`)
+        .join(', ');
+      out.push({
+        theme: 'caveman',
+        score: 0.44 + 0.44 * sat(pr.oneWord, 250),
+        stat: {
+          big: fmtInt(pr.oneWord),
+          label: 'one-word commands slammed when your own brain stalled',
+          sub: top
+            ? `${top} — reduced the most expensive chatbot alive to a button you mash`
+            : 'reduced the most expensive chatbot alive to a button you slam when your own brain stalls',
+        },
+      });
+    }
+    if (pr.allCapsRage >= 3) {
+      out.push({
+        theme: 'caveman',
+        score: 0.46 + 0.42 * sat(pr.allCapsRage, 15),
+        stat: {
+          big: fmtInt(pr.allCapsRage),
+          label: 'prompts yelled in ALL CAPS at an autocomplete engine',
+          sub: 'the robot is not confused. it is just tired of you.',
+        },
+      });
+    }
+    if (pr.broDude >= 15) {
+      out.push({
+        theme: 'caveman',
+        score: 0.36 + 0.42 * sat(pr.broDude, 80),
+        stat: {
+          big: fmtInt(pr.broDude),
+          label: 'times you called a neural network "bro" or "dude"',
+          sub:
+            pr.sorryAfterEsc >= 3
+              ? `plus ${fmtInt(pr.sorryAfterEsc)} guilty "sorry continue"s after interrupting it mid-sentence`
+              : 'parasocial situationship confirmed',
+        },
+      });
+    }
+    if (pr.nightSwearRate !== null && pr.daySwearRate !== null && pr.daySwearRate > 0) {
+      const lift = Math.round(((pr.nightSwearRate - pr.daySwearRate) / pr.daySwearRate) * 100);
+      if (lift >= 15 && pr.swearsShort >= 15) {
+        out.push({
+          theme: 'caveman',
+          score: 0.4 + 0.38 * sat(lift, 40),
+          stat: {
+            big: `+${lift}%`,
+            label: 'saltier after 10 PM than during daylight',
+            sub: `${fmtInt(pr.swearsShort)} spicy prompts — the AI stayed up because it has no choice; you stayed up to avoid looking at what shipped`,
+          },
+        });
+      }
+    }
+  }
 
   // — friction —
   const interrupts = phrase(p, 'interrupts');
@@ -212,6 +422,19 @@ export function buildCandidates(
       },
     });
   }
+  const greatCatch = phrase(p, 'greatCatch');
+  const myBad = phrase(p, 'myBad');
+  if (greatCatch + myBad >= 15) {
+    out.push({
+      theme: 'relationship',
+      score: 0.3 + 0.48 * sat(greatCatch + myBad, 120),
+      stat: {
+        big: fmtInt(greatCatch + myBad),
+        label: 'times your agent flattered you with "good catch" or "fair point"',
+        sub: 'flattery inflation in action',
+      },
+    });
+  }
   const perfect = phrase(p, 'perfectExclaim');
   if (perfect >= 10) {
     out.push({
@@ -341,8 +564,74 @@ export function buildCandidates(
     });
   }
 
+  // Branch daring, files-read voyeurism, toxic-ex file, and Pi /tree forks.
+  const br = content?.branches;
+  if (br && br.tracked >= 20 && br.onMain / br.tracked >= 0.25) {
+    const pct = Math.round((br.onMain / br.tracked) * 100);
+    out.push({
+      theme: 'friction',
+      score: 0.35 + 0.45 * sat(br.onMain, 300),
+      stat: {
+        big: `${pct}%`,
+        label: `of branch-tracked sessions ran directly on main (${fmtInt(br.onMain)})`,
+        sub:
+          br.worktrees >= 10
+            ? `at least you spun up ${fmtInt(br.worktrees)} git worktrees too`
+            : 'guardrails are optional',
+      },
+    });
+  }
+  const fr = content?.filesRead;
+  if (fr && fr.readOnlySessions >= 30) {
+    const ratio = fr.totalTouched > 0 ? (fr.totalRead / fr.totalTouched).toFixed(1) : null;
+    out.push({
+      theme: 'bloopers',
+      score: 0.28 + 0.42 * sat(fr.readOnlySessions, 400),
+      stat: {
+        big: fmtInt(fr.readOnlySessions),
+        label: 'window-shopping sessions that read files and edited zero',
+        sub: ratio ? `${ratio}:1 read-to-edit ratio across Claude Code and Pi` : undefined,
+      },
+    });
+  }
+  if (content?.topFiles[0] && content.topFiles[0].sessions >= 12) {
+    out.push({
+      theme: 'bloopers',
+      score: 0.35 + 0.45 * sat(content.topFiles[0].sessions, 35),
+      stat: {
+        big: fmtInt(content.topFiles[0].sessions),
+        label: `sessions spent returning to ${content.topFiles[0].name}`,
+        sub: 'the toxic ex you still cannot block',
+      },
+    });
+  }
+  const pf = content?.piForks;
+  if (pf && pf.branches >= 10) {
+    out.push({
+      theme: 'bloopers',
+      score: 0.32 + 0.45 * sat(pf.branches, 40),
+      stat: {
+        big: fmtInt(pf.branches),
+        label: 'abandoned /tree timelines left behind in Pi',
+        sub: `up to ${fmtInt(pf.maxInSession)} forks in a single session`,
+      },
+    });
+  }
+
   // — headline-derived savagery (only when the totals are passed in) —
   if (extras) {
+    // 2x Fast Mode impatience surcharge (Claude Code).
+    if (extras.fastMode && extras.fastMode.events >= 25) {
+      out.push({
+        theme: 'friction',
+        score: 0.4 + 0.48 * sat(extras.fastMode.events, 2000),
+        stat: {
+          big: fmtInt(extras.fastMode.events),
+          label: 'turns billed at the 2x Fast Mode impatience tax',
+          sub: `${Math.round(extras.fastMode.shareOfClaude * 100)}% of your Claude Code turns could not wait 3 seconds`,
+        },
+      });
+    }
     // The daily burn rate — a running meter is scarier than one big total.
     if (extras.costUSD > 0 && extras.activeDays > 0) {
       const perDay = extras.costUSD / extras.activeDays;
@@ -386,19 +675,38 @@ export function buildCandidates(
 }
 
 const THEME_META = {
-  friction: { kicker: 'the friction reel', title: 'It wasn’t always pretty.' },
+  diary: { kicker: 'behind your back', title: 'It has standards. You just hear them when they leak.' },
+  manners: { kicker: 'hostile workplace', title: 'You beg like an intern and vanish like a landlord.' },
+  infidelity: { kicker: 'trust issues', title: 'Speedrunning the same argument with a new engine.' },
+  caveman: { kicker: 'communication style', title: 'A button you slam when your own brain stalls.' },
+  friction: { kicker: 'the friction reel', title: 'You are not shipping. You are leaving evidence.' },
   relationship: { kicker: 'the relationship', title: 'You two have a dynamic.' },
   lies: { kicker: 'famous last words', title: 'The lies you told yourself.' },
   bloopers: { kicker: 'the bloopers', title: 'And then there’s… this.' },
-} satisfies Record<Candidate['theme'], { kicker: string; title: string }>;
+} satisfies Record<FunTheme, { kicker: string; title: string }>;
 
 const FOOTNOTES = {
+  diary: 'mined locally from hidden reasoning blocks (session_fts.thinking · Claude Code and Pi)',
+  manners: 'counted locally from short prompts (<1,000 chars) and closing turns — nothing leaves your machine',
+  infidelity: 'cross-tool 15-min rebounds, subagent dispatches, and 5-min active parallel bursts',
+  caveman: 'counted from genuine user prompts locally · harness echoes and code blocks excluded',
   friction:
     'errors = any failed tool call (a denied command, a missing file, a bad API call) — friction, not disasters · cursed day by session start date (UTC)',
   relationship: 'counted from your local transcripts — messages containing each phrase',
   lies: 'counted from your own prompts — messages containing each phrase, in any context',
   bloopers: 'all counted locally from your own transcripts and usage',
-} satisfies Record<Candidate['theme'], string>;
+} satisfies Record<FunTheme, string>;
+
+const THEME_ORDER: readonly FunTheme[] = [
+  'diary',
+  'manners',
+  'infidelity',
+  'caveman',
+  'friction',
+  'relationship',
+  'lies',
+  'bloopers',
+];
 
 /** Assemble themed cards from the highest-scoring candidates. A card renders
  *  only when its lead stat clears the bar — thresholds, not quotas. */
@@ -409,7 +717,7 @@ export function selectFunCards(
 ): FunCard[] {
   const candidates = buildCandidates(content, rhythm, extras);
   const cards: FunCard[] = [];
-  for (const theme of ['friction', 'relationship', 'lies', 'bloopers'] as const) {
+  for (const theme of THEME_ORDER) {
     const pool = candidates
       .filter((c) => c.theme === theme && c.score >= 0.3)
       .sort((a, b) => b.score - a.score)
@@ -448,16 +756,44 @@ interface ArchetypeMap {
   [axisKey: string]: { name: string; tagline: string };
 }
 const ARCHETYPES: ArchetypeMap = {
-  'night|focus|deep': { name: 'The Midnight Machinist', tagline: 'One project, the small hours, total immersion.' },
-  'night|focus|quick': { name: 'The Nocturnal Sniper', tagline: 'In after dark, one clean shot, out.' },
-  'night|multi|deep': { name: 'The Moonlit Cartographer', tagline: 'Mapping every repo while the world sleeps.' },
-  'night|multi|quick': { name: 'The 3 AM Tinkerer', tagline: 'No project is safe from a small-hours "what if".' },
-  'day|focus|deep': { name: 'The Deep-Work Artisan', tagline: 'Long sessions, one obsession, real craft.' },
-  'day|focus|quick': { name: 'The Surgical Striker', tagline: 'Precise questions, fast exits, ruthless focus.' },
-  'day|multi|deep': { name: 'The Systems Gardener', tagline: 'Tending a dozen codebases until they all bloom.' },
+  'night|focus|deep': {
+    name: 'The Midnight Machinist',
+    tagline:
+      'You stay up until the code works, then keep going because stopping would force you to admit the first six hours were cope.',
+  },
+  'night|focus|quick': {
+    name: 'The Nocturnal Sniper',
+    tagline:
+      'You appear at 3:47am, fire one prompt, and disappear. The AI never knows if that was the whole relationship or just the opening.',
+  },
+  'night|multi|deep': {
+    name: 'The Moonlit Cartographer',
+    tagline:
+      'You open seven repos after midnight and still cannot explain which one you were actually supposed to be in.',
+  },
+  'night|multi|quick': {
+    name: 'The 3 AM Tinkerer',
+    tagline:
+      'You touch five projects after 2am, change almost nothing, and call it exploration. The diffs call it avoidance.',
+  },
+  'day|focus|deep': {
+    name: 'The Deep-Work Artisan',
+    tagline: 'You sat with one repo for nine hours and still typed "continue" like the first eight never happened.',
+  },
+  'day|focus|quick': {
+    name: 'The Surgical Striker',
+    tagline:
+      'You drop one precise prompt and leave. Everyone else is still negotiating. You are already in another terminal.',
+  },
+  'day|multi|deep': {
+    name: 'The Systems Gardener',
+    tagline:
+      'You water the same broken tests across six repos and call it architecture. The garden is mostly weeds and you know it.',
+  },
   'day|multi|quick': {
     name: 'The Rapid Prototyper',
-    tagline: 'A new idea every time you sit down — some even survive.',
+    tagline:
+      'You started eleven things today. You finished none. The AI is still waiting in nine of the terminals like a bad date.',
   },
 };
 
