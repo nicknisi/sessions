@@ -2,6 +2,7 @@ import { describe, test, expect, beforeEach, afterAll, spyOn } from 'bun:test';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { closeMemoryDb } from './memory/store';
 import type { RepoInfo } from './repo';
 import type { ContextPrimer } from './types';
 
@@ -12,6 +13,7 @@ const claudeDir = join(fixtureRoot, 'claude');
 const piDir = join(fixtureRoot, 'pi');
 const codexDir = join(fixtureRoot, 'codex');
 const cacheDir = join(fixtureRoot, 'cache');
+const dataDir = join(fixtureRoot, 'data'); // getContextPrimer reads memory.db; keep off real ~/.local/share
 const archiveDir = join(fixtureRoot, 'archive'); // hermetic vault; keep off the real ~/.local/share
 const opencodeDb = join(fixtureRoot, 'opencode.db'); // absent → no OpenCode sessions leak in
 for (const d of [claudeDir, piDir, codexDir, cacheDir]) mkdirSync(d, { recursive: true });
@@ -22,6 +24,7 @@ delete process.env.SESSIONS_PI_EXTRA_DIRS; // a developer's own extra Pi folders
 process.env.SESSIONS_OLLAMA_URL = 'http://127.0.0.1:1'; // dead port: keep the semantic lane off a local Ollama
 process.env.SESSIONS_CODEX_DIR = codexDir;
 process.env.SESSIONS_CACHE_DIR = cacheDir;
+process.env.SESSIONS_DATA_DIR = dataDir;
 process.env.SESSIONS_OPENCODE_DB = opencodeDb;
 process.env.SESSIONS_ARCHIVE_DIR = archiveDir;
 
@@ -37,13 +40,16 @@ beforeEach(() => {
   process.env.SESSIONS_OLLAMA_URL = 'http://127.0.0.1:1'; // dead port: keep the semantic lane off a local Ollama
   process.env.SESSIONS_CODEX_DIR = codexDir;
   process.env.SESSIONS_CACHE_DIR = cacheDir;
+  process.env.SESSIONS_DATA_DIR = dataDir;
   process.env.SESSIONS_OPENCODE_DB = opencodeDb;
   process.env.SESSIONS_ARCHIVE_DIR = archiveDir;
   cache.closeDb();
+  closeMemoryDb();
 });
 
 afterAll(() => {
   cache.closeDb(); // release the handle before deleting the fixture dir
+  closeMemoryDb();
   rmSync(fixtureRoot, { recursive: true, force: true });
 });
 
