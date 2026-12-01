@@ -256,6 +256,53 @@ export function buildCandidates(
     }
   }
 
+  // — conversational tics ("just" delusion, trust interrogation, git concierge) —
+  const tics = content?.tics;
+  if (tics) {
+    if (tics.famousJust >= 40) {
+      out.push({
+        theme: 'lies',
+        score: 0.56 + 0.36 * sat(tics.famousJust, 350),
+        stat: {
+          big: fmtInt(tics.famousJust),
+          label: 'times you started a 40-minute detour with the word "just"',
+          sub:
+            tics.guardrails >= 50
+              ? `plus ${fmtInt(tics.guardrails)} "don't / never" guardrails trying to stop it from freelancing`
+              : 'nothing was ever "just" anything',
+        },
+      });
+    }
+    if (tics.trustCheck >= 20) {
+      out.push({
+        theme: 'infidelity',
+        score: 0.48 + 0.36 * sat(tics.trustCheck, 120),
+        stat: {
+          big: fmtInt(tics.trustCheck),
+          label: 'times you interrogated it ("are you sure / verify / double check")',
+          sub:
+            tics.hardNo >= 20
+              ? `plus ${fmtInt(tics.hardNo)} flat "No." replies — you don't delegate, you cross-examine`
+              : 'you do not delegate. you interrogate.',
+        },
+      });
+    }
+    if (tics.commitOrders >= 40) {
+      out.push({
+        theme: 'friction',
+        score: 0.45 + 0.36 * sat(tics.commitOrders, 400),
+        stat: {
+          big: fmtInt(tics.commitOrders),
+          label: 'times you told the robot to commit instead of typing git yourself',
+          sub:
+            tics.shipOrders >= 20
+              ? `plus ${fmtInt(tics.shipOrders)} "pr this" / "ship it" orders like a manager with a headset`
+              : 'treating git like a hotel concierge',
+        },
+      });
+    }
+  }
+
   // — friction —
   const interrupts = phrase(p, 'interrupts');
   if (interrupts > 0) {

@@ -7,10 +7,11 @@
 import type { UsageEvent } from '../report/parsers/types.ts';
 import { localDate, localHour } from '../report/parsers/util.ts';
 import { resolveProject } from '../report/project.ts';
-import { isRealModel, canonicalModel } from './model-name.ts';
+import { isRealModel, canonicalModel, prettyModel } from './model-name.ts';
 import { isJunkCwd } from './exclude.ts';
 import type { UserTurn } from './loops.ts';
 import type {
+  WrappedEra,
   WrappedFastModeStats,
   WrappedLongestSession,
   WrappedLoops,
@@ -338,6 +339,108 @@ export function computeEventStats(events: UsageEvent[], tz: string): WrappedEven
     subagents,
     parallel,
   };
+}
+
+const SEASON_FOR_MONTH = [
+  'WINTER',
+  'WINTER',
+  'SPRING',
+  'SPRING',
+  'SPRING',
+  'SUMMER',
+  'SUMMER',
+  'SUMMER',
+  'AUTUMN',
+  'AUTUMN',
+  'AUTUMN',
+  'WINTER',
+];
+
+/** Slice the user's active year into 3 chronological Coding Eras named from
+ *  each chapter's real signature (model shift, night owls, subagent boom, fast mode). */
+export function computeCodingEras(events: UsageEvent[], tz: string): WrappedEra[] {
+  if (events.length < 30) return [];
+  const stamped: { ms: number; date: string; hr: number; ev: UsageEvent }[] = [];
+  const distinctDays = new Set<string>();
+  for (const ev of events) {
+    const ms = Date.parse(ev.timestamp);
+    if (Number.isNaN(ms)) continue;
+    const date = localDate(ev.timestamp, tz);
+    distinctDays.add(date);
+    stamped.push({ ms, date, hr: localHour(ev.timestamp, tz), ev });
+  }
+  if (distinctDays.size < 18) return [];
+  stamped.sort((a, b) => a.ms - b.ms);
+
+  const daysSorted = [...distinctDays].sort();
+  const third = Math.max(1, Math.floor(daysSorted.length / 3));
+  const cut1 = daysSorted[third]!;
+  const cut2 = daysSorted[Math.min(daysSorted.length - 1, third * 2)]!;
+  const buckets = [
+    stamped.filter((x) => x.date < cut1),
+    stamped.filter((x) => x.date >= cut1 && x.date < cut2),
+    stamped.filter((x) => x.date >= cut2),
+  ];
+
+  const usedTitles = new Set<string>();
+  const eras: WrappedEra[] = [];
+  for (let i = 0; i < 3; i++) {
+    const b = buckets[i]!;
+    if (b.length === 0) continue;
+    const midDate = b[Math.floor(b.length / 2)]!.date;
+    const mo = Math.max(0, Math.min(11, Number(midDate.slice(5, 7)) - 1));
+    const phase = `ERA 0${i + 1} · ${SEASON_FOR_MONTH[mo] ?? `ACT ${i + 1}`}`;
+
+    const models = new Map<string, number>();
+    const tools = new Set<string>();
+    const sess = new Set<string>();
+    let night = 0;
+    let sub = 0;
+    let fast = 0;
+    for (const x of b) {
+      sess.add(`${x.ev.tool}\0${x.ev.sessionId}`);
+      tools.add(x.ev.tool);
+      if (isRealModel(x.ev.model)) {
+        const k = canonicalModel(x.ev.model);
+        models.set(k, (models.get(k) ?? 0) + 1);
+      }
+      if (x.hr >= 22 || x.hr <= 4) night++;
+      if (x.ev.agent) sub++;
+      if (x.ev.speed === 'fast') fast++;
+    }
+    const topModelId = [...models.entries()].sort((a, b2) => b2[1] - a[1])[0]?.[0];
+    const topModel = topModelId ? prettyModel(topModelId) : 'Your AI';
+    const nightShare = night / b.length;
+    const subShare = sub / b.length;
+    const fastShare = fast / b.length;
+
+    let title = `The ${topModel} Chapter`;
+    let summary = `${topModel} ran the show across ${sess.size.toLocaleString('en-US')} sessions while you settled into a groove.`;
+
+    if (nightShare >= 0.22 && !usedTitles.has('night')) {
+      usedTitles.add('night');
+      title = `The 3 AM ${topModel} Spiral`;
+      summary = `${Math.round(nightShare * 100)}% of your turns landed after dark with ${topModel} keeping the lights on across ${sess.size.toLocaleString('en-US')} sessions.`;
+    } else if (subShare >= 0.08 && !usedTitles.has('sub')) {
+      usedTitles.add('sub');
+      title = 'The Haunted Call Center';
+      summary = `Subagents took over ${Math.round(subShare * 100)}% of your replies while ${topModel} juggled parallel terminals you barely read.`;
+    } else if (fastShare >= 0.12 && !usedTitles.has('fast')) {
+      usedTitles.add('fast');
+      title = 'The 2x Impatience Era';
+      summary = `You paid the Fast-mode tax on ${Math.round(fastShare * 100)}% of turns because waiting four seconds felt like a personal insult.`;
+    } else if (tools.size >= 3 && !usedTitles.has('multi')) {
+      usedTitles.add('multi');
+      title = 'The Multi-Agent Shopping Spree';
+      summary = `You bounced between ${tools.size} different coding tools across ${sess.size.toLocaleString('en-US')} sessions, testing every engine that promised less friction.`;
+    } else if (!usedTitles.has('sprint')) {
+      usedTitles.add('sprint');
+      title = i === 2 ? `The ${topModel} Endgame` : `The ${topModel} Deep Dive`;
+      summary = `${sess.size.toLocaleString('en-US')} sessions deep with ${topModel} leading the way, shipping faster than anyone was reviewing.`;
+    }
+    eras.push({ phase, title, summary });
+  }
+  return eras;
 }
 
 /** Raw prompts arrive as markdown pasted at 2 AM; a quote on a slide shouldn't.

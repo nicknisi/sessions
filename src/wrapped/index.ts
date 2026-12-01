@@ -14,7 +14,7 @@ import { drainPricingWarnings, resetPricingWarnings, mergeRuntimePricing } from 
 import { loadRuntimePricing } from '../report/pricing-cache.ts';
 import { localDate } from '../report/parsers/util.ts';
 import { writeStdoutFully } from '../stdout.ts';
-import { computeEventStats, computeLoops, longestGapRange, longestStreakRange } from './compute.ts';
+import { computeCodingEras, computeEventStats, computeLoops, longestGapRange, longestStreakRange } from './compute.ts';
 import { collectClaudeUserTurns, groupUserTurns } from './loops.ts';
 import { computeContentStats } from './content.ts';
 import { selectFunCards, selectPersona, selectWordOfYear } from './select.ts';
@@ -437,6 +437,7 @@ export async function runWrapped(opts: WrappedOptions): Promise<WrappedResult> {
 
   const dataBegins = activeDaily[0]?.date ?? null;
 
+  const eras = computeCodingEras(inRange, tz);
   const data: WrappedData = {
     generator: 'sessions',
     version: 1,
@@ -475,6 +476,7 @@ export async function runWrapped(opts: WrappedOptions): Promise<WrappedResult> {
     content,
     fun,
     wordOfYear,
+    eras,
     persona,
     extras,
   };

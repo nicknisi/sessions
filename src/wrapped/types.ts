@@ -199,6 +199,22 @@ export interface WrappedParallelStats {
   peakConcurrent: number;
 }
 
+export interface WrappedConversationalTics {
+  famousJust: number;
+  againLoop: number;
+  guardrails: number;
+  trustCheck: number;
+  hardNo: number;
+  commitOrders: number;
+  shipOrders: number;
+}
+
+export interface WrappedEra {
+  phase: string;
+  title: string;
+  summary: string;
+}
+
 export interface WrappedContentStats {
   indexedSessions: number;
   phrases: PhraseStat[];
@@ -220,6 +236,11 @@ export interface WrappedContentStats {
   branches?: WrappedBranchStats | null;
   filesRead?: WrappedFilesReadStats | null;
   piForks?: WrappedPiForkStats | null;
+  tics?: WrappedConversationalTics | null;
+  /** Clean, punchy verbatim human prompts mined locally for the Tape Monitor card (never sent to AI). */
+  verbatimQuotes?: string[];
+  /** Clean, anonymized verbatim sentences mined locally from hidden <thinking> blocks (never sent to AI). */
+  leakedThoughts?: string[];
 }
 
 export interface FunStat {
@@ -293,6 +314,7 @@ export interface WrappedData {
   content: WrappedContentStats | null;
   fun: FunCard[];
   wordOfYear: { word: string; count: number; sessions: number; runnersUp: string[] } | null;
+  eras?: WrappedEra[];
   persona: WrappedPersona | null;
   extras: WrappedExtra[];
 }

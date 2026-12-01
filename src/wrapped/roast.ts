@@ -320,6 +320,7 @@ function roastDigest(d: WrappedData, redactNames = true) {
         }
       : null,
     topCommands: (c?.topCommands ?? []).map((x) => x.name),
+    conversationalTics: c?.tics ?? null,
   };
 }
 
@@ -336,10 +337,10 @@ Hard rules:
 - ZERO invented percentiles or rankings. Never say "top X%" or compare them to other developers. Everything runs offline on one machine.
 - ZERO private repo or file names (and never mention placeholder labels like "repo-1" or "*.ts" literally).
 - Output ONLY a raw JSON array of exactly 4 objects. No markdown, no extra text.
-- Slide 1 "title" MUST be an absurd, specific fake corporate promotion title (<=5 words, e.g. "VP of 4am Main Commits", "Chief Officer of Unpaid Interns").
-- Slide 2 "title" MUST be "Partner in Crime" — roast their year alongside their #1 model/tool from topModels/tools.
-- Slides 3 & 4 "title": <=4 words.
-- headline <=80 characters (the main punchline / insult)
+- Slide 1 "title" MUST be an absurd, specific fake corporate promotion title (<=5 words, e.g. "Chief Officer of 5am Hotfixes", "VP of Clicking Continue"). Its headline + subline explain why HR refused to sign it.
+- Slide 2 "title" MUST be "Your Year As A Movie". Its "headline" MUST be an ALL-CAPS funny film title inspired by their habits (<=50 chars, e.g. "EVERYTHING EVERYWHERE ALL ON MAIN"), and its "subline" is a witty A24 critic pull-quote & cast blurb (<=150 chars).
+- Slides 3 & 4: two bespoke yearbook superlative awards invented specifically for their weirdest outliers ("title" <=5 words, e.g. "The Unverified Trust Paradox", "Most Likely to Ghost a Worktree").
+- headline <=80 characters (the main punchline / movie title)
 - subline <=150 characters (the twist or second beat that makes it worse)
 
 Every line must sting. Metaphor or behavioral diagnosis required. No dry recaps.

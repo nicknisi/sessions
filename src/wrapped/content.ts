@@ -17,6 +17,7 @@ import type {
   PhraseStat,
   WrappedBranchStats,
   WrappedContentStats,
+  WrappedConversationalTics,
   WrappedFilesReadStats,
   WrappedMannersStats,
   WrappedPiForkStats,
@@ -208,17 +209,61 @@ function thinkingStats(db: Database, from: string, to: string, tool: string | nu
   };
 }
 
-// Harness echoes that look like short user turns in raw logs — never crown them
-// as caveman prompts.
-const HARNESS_SHORT_NOISE = new Set(['tool loaded', 'tool_loaded', 'say hi']);
+// Harness echoes and automated benchmark prompts that look like short user
+// turns in raw logs — never crown them as the user's own catchphrases.
+const HARNESS_SHORT_NOISE = new Set([
+  'tool loaded',
+  'tool_loaded',
+  'say hi',
+  'say ok',
+  'ping',
+  'begin',
+  'begin the task',
+  'begin the long task',
+  'begin a short task',
+  'try to keep working',
+  'also remember to mention x',
+  'do the first part',
+  'do the second part',
+  'do a little work',
+  'establish a safe point',
+  'continue from where you left off',
+]);
+
+const VERBATIM_BAD =
+  /[\n\r`{}[\]<>\\/]|https?:|@|\$|^[a-z0-9_-]+:|command-name|tool_loaded|local-command|interrupt|\.(ts|tsx|js|jsx|mjs|cjs|json|md|py|rs|go|sh|yaml|yml|toml|sql|css|html)\b|[0-9a-f]{12,}/i;
+
+function scoreVerbatimQuote(t: string): number {
+  if (t.length < 28 || t.length > 110) return -1;
+  if (!/^[A-Za-z"']/.test(t)) return -1;
+  if (VERBATIM_BAD.test(t)) return -1;
+  const lo = t.toLowerCase();
+  if (HARNESS_SHORT_NOISE.has(lo.replace(/[.!?]+$/g, '').trim())) return -1;
+  if (/^(begin|do the |also remember to mention|establish a safe point|try to keep working)\b/.test(lo)) return -1;
+  const words = t.split(/\s+/);
+  if (words.length < 5 || words.length > 22) return -1;
+  let s = 1;
+  if (
+    /\b(guessing|unslop|lame|stupid|insane|trust|cut off|confident|why|actually|honestly|embarrass|lazy|broken|weird|hate|love|stop)\b/i.test(
+      lo,
+    )
+  )
+    s += 4;
+  if (t.endsWith('?') || t.endsWith('!')) s += 2;
+  if (/^[A-Z]/.test(t)) s += 1;
+  if (t.length >= 36 && t.length <= 82) s += 2;
+  return s;
+}
 
 export interface PromptMineResult {
   habits: WrappedPromptHabits;
+  tics: WrappedConversationalTics;
+  verbatimQuotes: string[];
   pleaseShort: number;
   thanksShort: number;
 }
 
-/** Mine behavioral prompt habits in one pass over the already-fetched user texts. */
+/** Mine behavioral prompt habits, conversational tics, and clean verbatim quotes in one pass. */
 export function minePromptHabits(texts: { text: string; startedAt?: string }[], tz = 'UTC'): PromptMineResult | null {
   if (texts.length === 0) return null;
   let oneWord = 0;
@@ -235,7 +280,15 @@ export function minePromptHabits(texts: { text: string; startedAt?: string }[], 
   let userDay = 0;
   let pleaseShort = 0;
   let thanksShort = 0;
+  let famousJust = 0;
+  let againLoop = 0;
+  let guardrails = 0;
+  let trustCheck = 0;
+  let hardNo = 0;
+  let commitOrders = 0;
+  let shipOrders = 0;
   const lazyCounts = new Map<string, number>();
+  const quotePool = new Map<string, { text: string; score: number }>();
 
   for (const r of texts) {
     const raw = r.text.trim();
@@ -243,7 +296,7 @@ export function minePromptHabits(texts: { text: string; startedAt?: string }[], 
     const len = raw.length;
     const lo = raw.toLowerCase();
 
-    const normShort = len <= 20 ? lo.replace(/[.!?]+$/g, '').trim() : '';
+    const normShort = len <= 36 ? lo.replace(/[.!?]+$/g, '').trim() : '';
     const isShortNoise =
       !normShort || normShort.startsWith('/') || HARNESS_SHORT_NOISE.has(normShort) || raw.includes('```');
     if (len <= 15 && !isShortNoise) {
@@ -252,6 +305,25 @@ export function minePromptHabits(texts: { text: string; startedAt?: string }[], 
     }
     if (!/\s/.test(raw) && !isShortNoise && len >= 2 && len <= 20) oneWord++;
     if (len >= 2000) wallOver2k++;
+
+    // Conversational tics on genuine human-length prompts (<400 chars).
+    if (len < 400 && !isShortNoise) {
+      if (len < 120 && /\bjust\b/.test(lo)) famousJust++;
+      if (len < 120 && /\bagain\b/.test(lo)) againLoop++;
+      if (/\b(don['’]?t|do not|never)\b/.test(lo)) guardrails++;
+      if (/\b(is that true|are you sure|double check|verify)\b/.test(lo)) trustCheck++;
+      if (/^no([,!.\s]|$)/.test(lo)) hardNo++;
+      if (len < 100 && /\bcommit\b/.test(lo)) commitOrders++;
+      if (/\b(ship it|lgtm|pr it|pr this)\b/.test(lo)) shipOrders++;
+    }
+
+    // Mine clean, punchy verbatim quotes (local only — never sent to AI).
+    const qScore = scoreVerbatimQuote(raw);
+    if (qScore >= 4) {
+      const key = lo.replace(/[^a-z0-9]+/g, ' ').trim();
+      const prev = quotePool.get(key);
+      if (!prev || qScore > prev.score) quotePool.set(key, { text: raw, score: qScore });
+    }
 
     // ALL-CAPS rage: exclude code fences, env assignments (=), and paths (/).
     if (len >= 12 && len <= 300 && !raw.includes('```') && !raw.includes('=') && !raw.includes('/')) {
@@ -293,6 +365,11 @@ export function minePromptHabits(texts: { text: string; startedAt?: string }[], 
     .slice(0, 6)
     .map(([text, count]) => ({ text, count }));
 
+  const verbatimQuotes = [...quotePool.values()]
+    .sort((a, b) => b.score - a.score || a.text.length - b.text.length)
+    .slice(0, 8)
+    .map((q) => q.text);
+
   return {
     habits: {
       totalUser: texts.length,
@@ -308,9 +385,63 @@ export function minePromptHabits(texts: { text: string; startedAt?: string }[], 
       daySwearRate: userDay >= 30 ? swearsDay / userDay : null,
       topCaveman,
     },
+    tics: {
+      famousJust,
+      againLoop,
+      guardrails,
+      trustCheck,
+      hardNo,
+      commitOrders,
+      shipOrders,
+    },
+    verbatimQuotes,
     pleaseShort,
     thanksShort,
   };
+}
+
+/** Pull up to 6 clean, expressive verbatim sentences from hidden <thinking> blocks.
+ *  Strictly local (never sent off-device) and scrubbed of code/paths/URLs. */
+function mineLeakedThoughts(db: Database, from: string, to: string, tool?: string): string[] {
+  const toolWhere = tool ? ' AND s.tool = $tool' : '';
+  const params: SqlParams = tool ? { $from: from, $to: to, $tool: tool } : { $from: from, $to: to };
+  const rows = db
+    .query<{ thinking: string }, SqlParams>(
+      `SELECT sf.thinking AS thinking
+       FROM session_fts sf JOIN sessions s ON s.file_path = sf.file_path
+       WHERE ${PERIOD_WHERE}${toolWhere}
+         AND (LOWER(sf.thinking) LIKE '%the user%' OR LOWER(sf.thinking) LIKE '%oops%'
+              OR LOWER(sf.thinking) LIKE '%ugly%' OR LOWER(sf.thinking) LIKE '%hacky%'
+              OR LOWER(sf.thinking) LIKE '%frustrated%')
+       ORDER BY s.started_at DESC LIMIT 80`,
+    )
+    .all(params);
+  const scored: { text: string; score: number }[] = [];
+  const seen = new Set<string>();
+  for (const r of rows) {
+    const sents = r.thinking.split(/(?<=[.!?])\s+/);
+    for (const s of sents) {
+      const t = s.trim();
+      if (t.length < 32 || t.length > 118) continue;
+      if (!/^[A-Z]/.test(t) || VERBATIM_BAD.test(t)) continue;
+      const lo = t.toLowerCase();
+      if (!/\b(the user|frustrated|oops|ugly|hacky|my mistake)\b/.test(lo)) continue;
+      if (/\b(let me|i need to|i should|i will|i'll|next i'm|going to)\b/.test(lo)) continue;
+      const key = lo.replace(/[^a-z0-9]+/g, ' ').trim();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      let sc = 1;
+      if (/\b(frustrated|oops|ugly|hacky|nothing preceding|confusion|confused|annoyed|mad)\b/.test(lo)) sc += 3;
+      if (lo.startsWith('the user ')) sc += 2;
+      if (t.length <= 86) sc += 1;
+      scored.push({ text: t, score: sc });
+      break;
+    }
+  }
+  return scored
+    .sort((a, b) => b.score - a.score || a.text.length - b.text.length)
+    .slice(0, 6)
+    .map((x) => x.text);
 }
 
 /** Strip the noise that isn't the user's own voice before mining vocabulary. */
@@ -484,6 +615,7 @@ export async function computeContentStats(opts: ContentOptions): Promise<
 
   const phrases = phraseCounts(db, opts.from, opts.to, tool);
   const thinking = thinkingStats(db, opts.from, opts.to, tool);
+  const leakedThoughts = thinking ? mineLeakedThoughts(db, opts.from, opts.to, tool ?? undefined) : [];
 
   // Monologue asymmetry — the data picks the punchline, copy must not assume a direction.
   const mono = db
@@ -736,6 +868,9 @@ export async function computeContentStats(opts: ContentOptions): Promise<
     branches,
     filesRead,
     piForks,
+    tics: minedPrompts?.tics ?? null,
+    verbatimQuotes: minedPrompts?.verbatimQuotes ?? [],
+    leakedThoughts,
     sessionOfYear,
   };
 }
