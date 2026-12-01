@@ -110,7 +110,7 @@ describe('npm packaging (@nicknisi/sessions)', () => {
     expect(workflow).toContain("HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}");
     expect(workflow).toContain("if: ${{ env.HAS_NPM_TOKEN == 'true' }}");
     expect(workflow).toContain('--provenance --tag platform');
-    expect(workflow).toContain('npm publish dist-npm/root --access public --provenance');
+    expect(workflow).toContain('npm publish ./dist-npm/root --access public --provenance');
   });
 
   test('root manifest uses zero-postinstall optionalDependencies aliases for all 5 platforms', () => {

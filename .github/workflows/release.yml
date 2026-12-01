@@ -190,6 +190,6 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           for dir in dist-npm/platform-*; do
-            npm publish "$dir" --access public --provenance --tag platform
+            npm publish "./$dir" --access public --provenance --tag platform
           done
-          npm publish dist-npm/root --access public --provenance
+          npm publish ./dist-npm/root --access public --provenance

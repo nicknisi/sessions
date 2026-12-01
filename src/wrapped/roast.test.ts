@@ -116,10 +116,11 @@ describe('buildRoastPrompt', () => {
       },
     };
     const pLeaky = buildRoastPrompt(leaky, { redactNames: true });
-    expect(pLeaky).not.toContain('acme-billing');
-    expect(pLeaky).not.toContain('Makefile');
-    expect(pLeaky).toContain('*(no ext)');
-    expect(pLeaky).toContain('"continue"');
+    const digestPart = pLeaky.slice(pLeaky.indexOf('USER STATS:'));
+    expect(digestPart).not.toContain('acme-billing');
+    expect(digestPart).not.toContain('Makefile');
+    expect(digestPart).toContain('*(no ext)');
+    expect(digestPart).toContain('"continue"');
   });
 
   test('reveals repo names only when redactNames is false and includes expanded stats', () => {

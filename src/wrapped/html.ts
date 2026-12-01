@@ -139,7 +139,7 @@ interface SlideShare {
   rows: [string, string][];
   rowsRedacted?: [string, string][];
   /** Optional 4-key mechanical keycap set for the Keyboard slide. */
-  keys?: { legend: string; sub: string; hi?: boolean }[];
+  keys?: { legend: string; legendRedacted?: string; sub: string; hi?: boolean }[];
   /** Optional 3-act eras for the Coding Eras slide. */
   eras?: { phase: string; title: string; summary: string }[];
   /** Optional censor badge label when Stealth Mode masks a private entity. */
@@ -242,12 +242,16 @@ function redactFileLabel(name: string): string {
   return dot > 0 ? `████████${base.slice(dot)}` : '████████';
 }
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function redactText(text: string, secrets: string[]): string {
   let out = text;
-  // Match longer secrets before shorter overlapping substrings so full paths
-  // redact completely before partial labels.
+  // Match longer secrets before shorter overlapping substrings, case-insensitively,
+  // so full paths and mixed-case variants redact cleanly.
   const ordered = [...new Set(secrets.filter((s) => s.length >= 2))].sort((a, b) => b.length - a.length);
-  for (const s of ordered) out = out.split(s).join('[REDACTED]');
+  for (const s of ordered) out = out.replace(new RegExp(escapeRegExp(s), 'gi'), '[REDACTED]');
   return out;
 }
 
@@ -283,14 +287,14 @@ function funCard(card: FunCard, secrets: string[]): Card {
   };
 }
 
-function extraCard(x: WrappedExtra, i: number, secrets: string[]): Card {
+function extraCard(x: WrappedExtra, i: number, secrets: string[], isFirstAiJobTitle = false): Card {
   const kickerTxt = x.title ?? 'guest appearance';
   const redTitle = x.title ? redactText(x.title, secrets) : undefined;
   const redHero = redactText(x.headline, secrets);
   const redLede = x.subline ? redactText(x.subline, secrets) : undefined;
   const isAi = Boolean(x.footnote?.startsWith('improvised by'));
   const isMovie = isAi && /movie|film/i.test(kickerTxt);
-  const isJobTitle = isAi && i === 0 && !isMovie;
+  const isJobTitle = isAi && isFirstAiJobTitle && !isMovie;
   const kind: SlideKind = isMovie ? 'movie' : isJobTitle ? 'title' : 'award';
   const cls = isMovie ? 'movie-card' : isJobTitle ? 'title-card' : 'award-card';
   return {
@@ -380,6 +384,7 @@ type FinishId = 'bone' | 'slate' | 'signal';
 
 interface KeySwitch {
   legend: string;
+  legendRedacted?: string;
   count: string;
   sub: string;
   hi?: boolean;
@@ -451,7 +456,9 @@ interface ShareCard {
   movie: {
     director: string;
     title: string;
+    aiTitle: string | null;
     quote: string;
+    aiQuote: string | null;
     cast: string;
     rating: string;
     stamp: string | null;
@@ -461,7 +468,6 @@ interface ShareCard {
     headline: string;
     sub: string;
     reports: string;
-    stamp: string | null;
   };
   buddy: {
     name: string;
@@ -473,7 +479,7 @@ interface ShareCard {
 }
 
 /** Build the 4 physical mechanical keycaps from genuine local commands + interrupts. */
-function buildKeycaps(d: WrappedData): KeySwitch[] {
+function buildKeycaps(d: WrappedData, secrets: string[] = []): KeySwitch[] {
   const keys: KeySwitch[] = [];
   const pCount = (id: string): number => d.content?.phrases.find((x) => x.id === id)?.count ?? 0;
   const escCount = pCount('interrupts');
@@ -485,8 +491,11 @@ function buildKeycaps(d: WrappedData): KeySwitch[] {
   for (let i = 0; i < cavs.length && keys.length < 4; i++) {
     const c = cavs[i]!;
     const lbl = c.text.toUpperCase().slice(0, 14);
+    const redRaw = redactText(c.text, secrets);
+    const lblRed = redRaw !== c.text ? redRaw.toUpperCase().slice(0, 14) : undefined;
     keys.push({
       legend: lbl,
+      legendRedacted: lblRed,
       count: `${fmtInt(c.count)}x`,
       sub: `${verbs[i % verbs.length]} ${fmtInt(c.count)}x`,
       hi: keys.length === 0,
@@ -609,7 +618,7 @@ function shareCardData(d: WrappedData, accentStart: number, stealthStart: boolea
     ? `${d.rhythm.latestNight.clock.toUpperCase()} ${WEEKDAYS[d.rhythm.latestNight.weekday]?.slice(0, 3).toUpperCase() ?? ''}`.trim()
     : hourLabel(d.rhythm.peakHour);
 
-  const keys = buildKeycaps(d);
+  const keys = buildKeycaps(d, secrets);
   const rawQuotes = c?.verbatimQuotes ?? [];
   const quotes = rawQuotes.length > 0 ? rawQuotes : [];
   const quotesRedacted = quotes.map((q) => redactText(q, secrets));
@@ -618,13 +627,12 @@ function shareCardData(d: WrappedData, accentStart: number, stealthStart: boolea
   const leaksRedacted = leaks.map((l) => redactText(l, secrets));
 
   const movieRoast = roasts.find((r) => /movie|film/i.test(r.title));
-  const titleRoast = roasts.find((r) => !/movie|film/i.test(r.title));
   const fallbackPromo = hasPersona ? d.persona!.name : hero;
 
   const spec = {
     bigVal: hasPersona ? fmtInt(t.sessions) : hero,
     bigLabel: hasPersona ? '01 / TOTAL SESSIONS' : `01 / ${kickerText.toUpperCase()}`,
-    title: titleRoast?.title && titleRoast.title !== 'THE VERDICT' ? titleRoast.title : fallbackPromo,
+    title: fallbackPromo,
     meta1:
       t.costUSD > 0
         ? `${fmtUSD(t.costUSD)} API VALUE · ${fmtTokens(t.tokens)} TOKENS${d.cacheHitRate !== null ? ` · ${Math.round(d.cacheHitRate * 100)}% CACHE` : ''}`
@@ -645,33 +653,31 @@ function shareCardData(d: WrappedData, accentStart: number, stealthStart: boolea
   const topTool = d.tools[0];
   const buddyName = topModel?.label ?? topTool?.label ?? (hasPersona ? d.persona!.name : 'Your AI');
   const interrupts = pCount('interrupts');
+  const detMovieTitle =
+    br && br.onMain >= 30
+      ? 'EVERYTHING EVERYWHERE ALL ON MAIN'
+      : d.rhythm.nightsPastMidnight >= 20
+        ? 'NO COUNTRY FOR SLEEPING DEVS'
+        : `THE ${d.year} TERMINAL CHRONICLES`;
+  const detMovieQuote = `“One developer, ${fmtInt(t.sessions)} sessions, ${d.subagents ? `${fmtInt(d.subagents.dispatches)} unpaid subagents, ` : ''}and a terminal that refused to close.”`;
   const movie = {
     director: `A ${d.year} TERMINAL PRODUCTION · DIRECTED BY ${d.rhythm.latestNight ? d.rhythm.latestNight.clock.toUpperCase() : 'LATE-NIGHT'} YOU`,
-    title: movieRoast
-      ? movieRoast.line.toUpperCase()
-      : br && br.onMain >= 30
-        ? 'EVERYTHING EVERYWHERE ALL ON MAIN'
-        : d.rhythm.nightsPastMidnight >= 20
-          ? 'NO COUNTRY FOR SLEEPING DEVS'
-          : `THE ${d.year} TERMINAL CHRONICLES`,
-    quote: movieRoast
-      ? movieRoast.subline || movieRoast.line
-      : `“One developer, ${fmtInt(t.sessions)} sessions, ${d.subagents ? `${fmtInt(d.subagents.dispatches)} unpaid subagents, ` : ''}and a terminal that refused to close.”`,
+    title: detMovieTitle,
+    aiTitle: movieRoast ? movieRoast.line.toUpperCase() : null,
+    quote: detMovieQuote,
+    aiQuote: movieRoast ? movieRoast.subline || movieRoast.line : null,
     cast: `STARRING: ${buddyName.toUpperCase()}${interrupts >= 20 ? ' · THE ESCAPE KEY' : ''}${br && br.worktrees >= 10 ? ` · ${fmtInt(br.worktrees)} WORKTREES` : ''}`,
     rating: `RATED R FOR ${br && br.onMain >= 30 ? 'RECKLESS GIT CONDUCT' : 'UNSUPERVISED PROMPTING'}${d.longestSession ? ` · RUNTIME: ${fmtDurationShort(d.longestSession.durationMs).toUpperCase()}` : ''}`,
     stamp: movieRoast ? movieRoast.stamp : null,
   };
 
   const jobTitle = {
-    title: titleRoast?.title && titleRoast.title !== 'THE VERDICT' ? titleRoast.title : fallbackPromo,
-    headline: titleRoast ? titleRoast.line : lede,
-    sub: titleRoast
-      ? titleRoast.subline
-      : hasRichDiary
-        ? `Shipped code the AI called ugly in ${fmtInt(th!.calledUgly)} sessions while burning ${fmtInt(t.sessions)} sessions across ${fmtInt(t.activeDays)} active days.`
-        : `${fmtInt(t.sessions)} sessions logged across ${fmtInt(t.activeDays)} active days.`,
+    title: fallbackPromo,
+    headline: lede,
+    sub: hasRichDiary
+      ? `Shipped code the AI called ugly in ${fmtInt(th!.calledUgly)} sessions while burning ${fmtInt(t.sessions)} sessions across ${fmtInt(t.activeDays)} active days.`
+      : `${fmtInt(t.sessions)} sessions logged across ${fmtInt(t.activeDays)} active days.`,
     reports: `REPORTS TO: NOBODY · DIRECT REPORTS: ${d.subagents ? `${fmtInt(d.subagents.dispatches)} SUBAGENTS` : `${fmtInt(d.modelsTried)} MODELS`}`,
-    stamp: titleRoast ? titleRoast.stamp : null,
   };
 
   const buddyShare = topModel ? Math.round(topModel.share * 100) : topTool ? Math.round(topTool.share * 100) : null;
@@ -857,6 +863,10 @@ export function renderWrappedHtml(d: WrappedData, opts: RenderOptions = {}): str
   const stealthDefault = opts.stealth !== false;
   const secrets = [
     ...d.projects.map((p) => p.name),
+    ...(d.content?.allProjects ?? []),
+    ...(d.longestSession ? [d.longestSession.project] : []),
+    ...(d.loops ? [d.loops.longest.project] : []),
+    ...(d.sessionOfYear ? [d.sessionOfYear.project] : []),
     ...(d.content?.abandoned ? [d.content.abandoned.name] : []),
     ...(d.content?.topFiles.map((f) => f.name) ?? []),
   ].filter((s) => s.length >= 2);
@@ -880,7 +890,7 @@ ${empty ? `<p class="lede">A quiet year — no sessions found. The mystery of yo
 
   if (!empty) {
     // --- FUN STORY CARDS FIRST (zero spreadsheet soup, every card shareable) ---
-    const keycaps = buildKeycaps(d);
+    const keycaps = buildKeycaps(d, secrets);
     const hasRealKeys =
       (d.content?.prompts?.topCaveman?.length ?? 0) >= 2 ||
       (d.content?.phrases.find((x) => x.id === 'interrupts')?.count ?? 0) >= 10;
@@ -894,7 +904,7 @@ ${empty ? `<p class="lede">A quiet year — no sessions found. The mystery of yo
           title: 'You turned frontier AI into a four-button soundboard.',
           hero: keycaps[0]!.legend,
           lede: 'Every other key on your laptop was strictly decorative.',
-          keys: keycaps.map((k) => ({ legend: k.legend, sub: k.sub, hi: k.hi })),
+          keys: keycaps.map((k) => ({ legend: k.legend, legendRedacted: k.legendRedacted, sub: k.sub, hi: k.hi })),
           rows: [],
         },
         body: `<div class="panel">${kicker('your 4-key keyboard')}<h2>You turned frontier AI into a four-button soundboard.</h2>
@@ -914,9 +924,9 @@ ${empty ? `<p class="lede">A quiet year — no sessions found. The mystery of yo
     const vQuotes = d.content?.verbatimQuotes ?? [];
     const lThoughts = d.content?.leakedThoughts ?? [];
     if (vQuotes.length > 0 || lThoughts.length > 0) {
-      const q0 = vQuotes[0] ?? 'continue';
+      const q0 = vQuotes[0] ?? null;
       const t0 = lThoughts[0] ?? null;
-      const q0Red = redactText(q0, secrets);
+      const q0Red = q0 ? redactText(q0, secrets) : undefined;
       const t0Red = t0 ? redactText(t0, secrets) : undefined;
       cards.push({
         id: 'tape',
@@ -924,15 +934,15 @@ ${empty ? `<p class="lede">A quiet year — no sessions found. The mystery of yo
         share: {
           kind: 'tape',
           kicker: 'caught on tape · verbatim',
-          hero: q0,
-          heroRedacted: q0Red !== q0 ? q0Red : undefined,
+          hero: q0 ?? '',
+          heroRedacted: q0 && q0Red !== q0 ? q0Red : undefined,
           lede: t0 ?? undefined,
-          ledeRedacted: t0Red && t0Red !== t0 ? t0Red : undefined,
+          ledeRedacted: t0 && t0Red !== t0 ? t0Red : undefined,
           rows: [],
         },
         body: `<div class="panel">${kicker('caught on tape · verbatim')}
 <div class="tape-deck"><span class="reel" aria-hidden="true"></span><span class="tape-stat">● PLAYBACK · VERBATIM</span><span class="reel" aria-hidden="true"></span></div>
-<div class="quote-rail"><span class="q-lbl">ACTUALLY TYPED BY YOU</span><p class="q-big" id="tape-q-txt">“${esc(q0)}”</p></div>
+${q0 ? `<div class="quote-rail"><span class="q-lbl">ACTUALLY TYPED BY YOU</span><p class="q-big" id="tape-q-txt">“${esc(q0)}”</p></div>` : ''}
 ${t0 ? `<div class="leak-block"><span class="q-lbl">OVERHEARD IN HIDDEN &lt;THINKING&gt;</span><p class="q-leak" id="tape-t-txt">“${esc(t0)}”</p></div>` : ''}
 <div class="actions">
 ${vQuotes.length > 1 ? `<button type="button" id="tape-q-next">↻ Next real quote (1/${vQuotes.length})</button>` : ''}
@@ -1076,7 +1086,7 @@ ${foot('derived locally from how your models, hours, and tools shifted across th
           kind: 'metric',
           kicker: 'the damage',
           title: 'No price tag this year.',
-          hero: '$0',
+          hero: 'UNPRICED',
           lede: `cost couldn’t be estimated — ${d.warnings.length} model(s) had no list price`,
           rows: [],
         },
@@ -1323,7 +1333,10 @@ ${heatmap(d.rhythm.heat, d.rhythm.peakHour, d.rhythm.peakWeekday)}
       });
     }
 
-    for (const [i, x] of d.extras.entries()) cards.push(extraCard(x, i, secrets));
+    const firstAiJobIdx = d.extras.findIndex(
+      (x) => Boolean(x.footnote?.startsWith('improvised by')) && !/movie|film/i.test(x.title ?? ''),
+    );
+    for (const [i, x] of d.extras.entries()) cards.push(extraCard(x, i, secrets, i === firstAiJobIdx));
 
     if (d.persona) {
       const pa = d.persona;
@@ -1354,7 +1367,12 @@ ${foot('a description of how you worked this year, not who you are · the next s
 
   // Extras render even on an empty year — an agent-authored roast of a quiet
   // year is still a slide, and --stdout already includes them unconditionally.
-  if (empty) for (const [i, x] of d.extras.entries()) cards.push(extraCard(x, i, secrets));
+  if (empty) {
+    const firstAiJobIdx = d.extras.findIndex(
+      (x) => Boolean(x.footnote?.startsWith('improvised by')) && !/movie|film/i.test(x.title ?? ''),
+    );
+    for (const [i, x] of d.extras.entries()) cards.push(extraCard(x, i, secrets, i === firstAiJobIdx));
+  }
 
   // The share slide sits after the payoff and before the credits, and adopts
   // the accent its position in the rotation would have given it, so the image
@@ -1364,9 +1382,9 @@ ${foot('a description of how you worked this year, not who you are · the next s
   const fullLength = cards.length + (shareCard ? 1 : 0) + 1;
   const reel = reelIds(d, [...cards.map((c) => c.id), 'share']);
   // Full deck by default so nothing is hidden behind a button; pass `{ full: false }`
-  // (or `--reel`) to open on the short reel with a "full cut" expand button.
+  // (or `--reel`) to open on the short reel with a "full cut" expand button (skipped on empty years).
   const openReel = opts.full === false;
-  const useReel = openReel && fullLength - reel.size >= 3;
+  const useReel = !empty && openReel && fullLength - reel.size >= 3;
   if (shareCard) cards.push(shareCardSlide(shareCard, useReel ? fullLength : null));
 
   const creditRows: [string, string][] = [];
@@ -1524,8 +1542,8 @@ h2{font-size:clamp(1.6rem,4vw,2.35rem);font-weight:900;letter-spacing:-.025em;li
 .keycap .ksub{position:relative;z-index:1;display:block;font-family:var(--mono);font-size:11px;font-weight:800;color:var(--sig);padding:0 12px 10px;}
 .keycap.hi .ksub{color:rgba(250,248,243,.86);}
 .tape-deck{background:var(--screen);border-radius:10px;padding:18px 24px;display:flex;align-items:center;justify-content:space-between;margin:6px 0 20px;border:1.5px solid var(--rule);}
-.reel{width:46px;height:46px;border-radius:50%;border:3px solid #FF6A2B;position:relative;display:inline-block;}
-.reel::after{content:'';position:absolute;inset:12px;border-radius:50%;background:#FF6A2B;}
+.tape-deck .reel{width:46px;height:46px;border-radius:50%;border:3px solid #FF6A2B;position:relative;display:inline-block;}
+.tape-deck .reel::after{content:'';position:absolute;inset:12px;border-radius:50%;background:#FF6A2B;}
 .tape-stat{font-family:var(--mono);font-size:12px;font-weight:800;letter-spacing:.08em;color:#4ADE80;}
 .quote-rail{border-left:6px solid var(--sig);padding:4px 0 4px 18px;text-align:left;margin:0 0 18px;}
 .q-lbl{display:block;font-family:var(--mono);font-size:11px;font-weight:800;letter-spacing:.09em;color:var(--muted);margin-bottom:6px;}
@@ -1680,7 +1698,7 @@ else{c.moveTo(x,y);c.lineTo(x+w,y);c.lineTo(x+w,y+h);c.lineTo(x,y+h);c.closePath
 function joinBeat(a,b){if(!b)return a;return /[.!?]$/.test(a)?a+' '+b:a+'. '+b;}
 
 // Shared live state across the scroll deck, share studio, and per-slide exports.
-var STEALTH=true,FINISH='bone',ACC_HEX='#FF4500',ACC_DARK='#FF5A1F',QUOTE_IDX=0,LEAK_IDX=0;
+var STEALTH=true,FINISH='bone',ACC_HEX='#FF4500',ACC_DARK='#FF5A1F',QUOTE_IDX=0,LEAK_IDX=0,REDRAW_STUDIO=null;
 
 function hwTheme(fin,accL,accD){
 var aL=accL||ACC_HEX||'#FF4500',aD=accD||ACC_DARK||'#FF5A1F';
@@ -1813,9 +1831,10 @@ if(r)return {title:r.title,line:r.line,sub:r.subline||'',stamp:r.stamp,isAi:true
 return {title:'',line:fbLine,sub:fbSub||'',stamp:'COUNTED LOCALLY · '+WCD.footer[0],isAi:false};}
 function activeQuote(){var arr=STEALTH?WCD.quotesRedacted:WCD.quotes;
 if(arr&&arr.length)return arr[QUOTE_IDX%arr.length];
-return WCD.keys[1]?WCD.keys[1].legend.toLowerCase():WCD.lede;}
+return '';}
 function activeLeak(){var arr=STEALTH?WCD.leaksRedacted:WCD.leaks;
 if(arr&&arr.length)return arr[LEAK_IDX%arr.length];return '';}
+function keyLeg(ky){return STEALTH&&ky.legendRedacted?ky.legendRedacted:ky.legend;}
 var DIMS={feed:{w:1080,h:1350},x:{w:1600,h:900},wide:{w:1200,h:628},story:{w:1080,h:1920}};
 
 // Style 1: SPEC SHEET — Braun Swiss grid + 24h dial + 44w LED meter + 4 physical keycaps + OLED verdict
@@ -1845,7 +1864,7 @@ c.strokeStyle=T.rule;c.lineWidth=2;c.beginPath();c.moveTo(F.m,r2B);c.lineTo(W-F.
 c.font=mono(800,17);c.fillStyle=T.muted;c.fillText('02 / MOST-PRESSED COMMAND SWITCHES',F.padX,r1B+36);
 var kw=(F.w-20)/2,kh=Math.round((r2B-r1B-84)/2);
 for(var k=0;k<4;k++){var ky=WCD.keys[k]||WCD.keys[0];
-drawKeycap(c,F.padX+(k%2)*(kw+20),r1B+54+Math.floor(k/2)*(kh+14),kw,kh,ky.legend,ky.count,!!ky.hi,T,1);}
+drawKeycap(c,F.padX+(k%2)*(kw+20),r1B+54+Math.floor(k/2)*(kh+14),kw,kh,keyLeg(ky),ky.count,!!ky.hi,T,1);}
 // Row 3: Recessed OLED Verdict Screen + Stealth Censor Bar when topRepo exists
 var oY=r2B+24,oH=F.bot-oY-24;
 c.fillStyle=T.screen;rrect(c,F.padX,oY,F.w,oH,12);c.fill();
@@ -1869,13 +1888,16 @@ var m1s=fitLine(c,SP.meta1,lw2,Math.round(15*S),700,Math.round(11*S),'mono');c.f
 drawWeekMeter(c,F.padX,F.top+Math.round(230*S),lw2,Math.round(24*S),WCD.weeks,T);
 var oY2=F.top+Math.round(268*S),oH2=F.bot-oY2-Math.round(16*S);
 c.fillStyle=T.screen;rrect(c,F.padX,oY2,lw2,oH2,10);c.fill();
-var hl2Sz=fit(c,rp.line,lw2-32*S,Math.round(24*S),800,Math.round(15*S),2,'sans');c.font=sans(800,hl2Sz);c.fillStyle=T.screenInk;
-var hl2=wrap(c,rp.line,lw2-32*S);for(var i2=0;i2<hl2.length;i2++)c.fillText(hl2[i2],F.padX+16*S,oY2+Math.round(34*S)+i2*hl2Sz*1.18);
-var st2=fitLine(c,rp.stamp,lw2-32*S,Math.round(14*S),700,Math.round(11*S),'mono');c.font=mono(700,st2);c.fillStyle=T.screenHi;c.fillText(rp.stamp,F.padX+16*S,oY2+oH2-Math.round(14*S));
+var hl2Sz=fit(c,rp.line,lw2-32*S,Math.round(22*S),800,Math.round(14*S),2,'sans');c.font=sans(800,hl2Sz);c.fillStyle=T.screenInk;
+var hl2=wrap(c,rp.line,lw2-32*S);for(var i2=0;i2<hl2.length;i2++)c.fillText(hl2[i2],F.padX+16*S,oY2+Math.round(30*S)+i2*hl2Sz*1.16);
+if(rp.sub){var subY2=oY2+Math.round(34*S)+hl2.length*hl2Sz*1.16,subLimit=oY2+oH2-Math.round(34*S);
+if(subY2+14*S<subLimit){var s2Sz=fit(c,rp.sub,lw2-32*S,Math.round(15*S),500,Math.round(11*S),2,'mono');c.font=mono(500,s2Sz);c.fillStyle=T.screenMuted;
+var sl2=wrap(c,rp.sub,lw2-32*S);for(var j2=0;j2<sl2.length;j2++)if(subY2+j2*s2Sz*1.24<subLimit)c.fillText(sl2[j2],F.padX+16*S,subY2+j2*s2Sz*1.24);}}
+var st2=fitLine(c,rp.stamp,lw2-32*S,Math.round(14*S),700,Math.round(11*S),'mono');c.font=mono(700,st2);c.fillStyle=T.screenHi;c.fillText(rp.stamp,F.padX+16*S,oY2+oH2-Math.round(12*S));
 c.font=mono(800,Math.round(16*S));c.fillStyle=T.muted;c.fillText('02 / TOP 4 COMMAND SWITCHES',rx,F.top+Math.round(30*S));
 var kw2=(rw-Math.round(14*S))/2,kh2=Math.round((F.bot-F.top-Math.round(72*S))/2);
 for(var k2=0;k2<4;k2++){var ky2=WCD.keys[k2]||WCD.keys[0];
-drawKeycap(c,rx+(k2%2)*(kw2+Math.round(14*S)),F.top+Math.round(46*S)+Math.floor(k2/2)*(kh2+Math.round(12*S)),kw2,kh2,ky2.legend,ky2.count,!!ky2.hi,T,S*0.85);}}}
+drawKeycap(c,rx+(k2%2)*(kw2+Math.round(14*S)),F.top+Math.round(46*S)+Math.floor(k2/2)*(kh2+Math.round(12*S)),kw2,kh2,keyLeg(ky2),ky2.count,!!ky2.hi,T,S*0.85);}}}
 
 // Style 2: 4-KEY PAD — Teenage Engineering OP-4 hardware macro pad
 function drawKeyboard(c,W,H,T){
@@ -1893,7 +1915,7 @@ c.fillStyle=T.ink;c.beginPath();c.arc(F.padX+F.w-54,trayY+48,28,0,Math.PI*2);c.f
 c.strokeStyle=T.accent;c.lineWidth=4;c.beginPath();c.moveTo(F.padX+F.w-54,trayY+48);c.lineTo(F.padX+F.w-36,trayY+32);c.stroke();
 var kw=(F.w-76)/2,kh=Math.round((trayH-128)/2);
 for(var k=0;k<4;k++){var ky=WCD.keys[k]||WCD.keys[0];
-drawKeycap(c,F.padX+28+(k%2)*(kw+20),trayY+92+Math.floor(k/2)*(kh+18),kw,kh,ky.legend,ky.sub,!!ky.hi,T,1.15);}
+drawKeycap(c,F.padX+28+(k%2)*(kw+20),trayY+92+Math.floor(k/2)*(kh+18),kw,kh,keyLeg(ky),ky.sub,!!ky.hi,T,1.15);}
 var cap='Every other key on your laptop was strictly decorative.';
 var cSz=fitLine(c,cap,F.w,30,400,18,'serif');c.font=serif(400,cSz);c.fillStyle=T.muted;c.fillText(cap,F.padX,F.bot-38);
 }else{
@@ -1907,7 +1929,7 @@ var tH=F.bot-F.top-Math.round(32*S);
 c.fillStyle=T.panel;rrect(c,rx,F.top+Math.round(16*S),rw,tH,16);c.fill();c.strokeStyle=T.rule;c.lineWidth=2;c.stroke();
 var kw2=(rw-Math.round(52*S))/2,kh2=Math.round((tH-Math.round(62*S))/2);
 for(var k2=0;k2<4;k2++){var ky2=WCD.keys[k2]||WCD.keys[0];
-drawKeycap(c,rx+Math.round(18*S)+(k2%2)*(kw2+Math.round(16*S)),F.top+Math.round(36*S)+Math.floor(k2/2)*(kh2+Math.round(14*S)),kw2,kh2,ky2.legend,ky2.sub,!!ky2.hi,T,S*0.9);}}}
+drawKeycap(c,rx+Math.round(18*S)+(k2%2)*(kw2+Math.round(16*S)),F.top+Math.round(36*S)+Math.floor(k2/2)*(kh2+Math.round(14*S)),kw2,kh2,keyLeg(ky2),ky2.sub,!!ky2.hi,T,S*0.9);}}}
 
 // Style 3: CAUGHT ON TAPE — 100% REAL verbatim user quote + REAL leaked <thinking>
 function drawTape(c,W,H,T){
@@ -1917,9 +1939,9 @@ if(!isWide){
 drawTapeReels(c,F.padX,F.top+24,F.w,H>1500?250:196,T,1);
 var qTop=F.top+(H>1500?312:256),qH=lTxt?330:520;
 c.fillStyle=T.accent;c.fillRect(F.padX,qTop,12,qH);
-c.font=mono(800,18);c.fillStyle=T.muted;c.fillText('ACTUALLY TYPED BY YOU:',F.padX+32,qTop+24);
-var qDisp='\u201c'+qTxt+'\u201d',qSz=fit(c,qDisp,F.w-44,70,900,32,4,'sans');
-c.font=sans(900,qSz);c.fillStyle=T.ink;
+c.font=mono(800,18);c.fillStyle=T.muted;c.fillText(qTxt?'ACTUALLY TYPED BY YOU:':'NO QUOTE CAPTURED:',F.padX+32,qTop+24);
+var qDisp=qTxt?'\u201c'+qTxt+'\u201d':'No verbatim prompt captured this year.',qSz=fit(c,qDisp,F.w-44,qTxt?70:44,qTxt?900:600,28,4,'sans');
+c.font=sans(qTxt?900:600,qSz);c.fillStyle=qTxt?T.ink:T.muted;
 var ql=wrap(c,qDisp,F.w-44);for(var i=0;i<ql.length;i++)c.fillText(ql[i],F.padX+32,qTop+80+i*qSz*1.14);
 if(lTxt){var lTop=qTop+qH+44;
 c.strokeStyle=T.rule;c.lineWidth=2;c.beginPath();c.moveTo(F.padX,lTop);c.lineTo(W-F.padX,lTop);c.stroke();
@@ -1936,36 +1958,37 @@ var lD='\u201c'+lTxt+'\u201d',lS=fit(c,lD,lw,Math.round(24*S),400,Math.round(15*
 c.font=serif(400,lS);c.fillStyle=T.ink;var ll2=wrap(c,lD,lw);
 for(var j2=0;j2<ll2.length;j2++)c.fillText(ll2[j2],F.padX,F.top+Math.round((F.bot-F.top)*0.69)+j2*lS*1.24);}
 c.fillStyle=T.accent;c.fillRect(rx,F.top+Math.round(22*S),Math.round(10*S),F.bot-F.top-Math.round(44*S));
-c.font=mono(800,Math.round(16*S));c.fillStyle=T.muted;c.fillText('ACTUALLY TYPED BY YOU:',rx+Math.round(26*S),F.top+Math.round(44*S));
-var qD2='\u201c'+qTxt+'\u201d',qS2=fit(c,qD2,rw-Math.round(30*S),Math.round(52*S),900,Math.round(24*S),4,'sans');
-c.font=sans(900,qS2);c.fillStyle=T.ink;var ql2=wrap(c,qD2,rw-Math.round(30*S));
+c.font=mono(800,Math.round(16*S));c.fillStyle=T.muted;c.fillText(qTxt?'ACTUALLY TYPED BY YOU:':'NO QUOTE CAPTURED:',rx+Math.round(26*S),F.top+Math.round(44*S));
+var qD2=qTxt?'\u201c'+qTxt+'\u201d':'No verbatim prompt captured this year.',qS2=fit(c,qD2,rw-Math.round(30*S),Math.round((qTxt?52:34)*S),qTxt?900:600,Math.round(20*S),4,'sans');
+c.font=sans(qTxt?900:600,qS2);c.fillStyle=qTxt?T.ink:T.muted;var ql2=wrap(c,qD2,rw-Math.round(30*S));
 for(var i2=0;i2<ql2.length;i2++)c.fillText(ql2[i2],rx+Math.round(26*S),F.top+Math.round(98*S)+i2*qS2*1.15);}}
 
-// Style 4: MOVIE POSTER — Full-bleed Signal Invert A24 / sci-fi film poster
+// Style 4: MOVIE POSTER — Respects selected finish (Bone / Slate / Signal) & roast toggle
 function drawMovie(c,W,H,T){
 var isWide=W>H,S=isWide?W/1200:1,MV=WCD.movie;
-var mT=FINISH==='bone'?hwTheme('signal',PAL().accent,PAL().accentDark):T;
-var rTag=useRoast&&MV.stamp?MV.stamp.replace(/^—\\s*/,'').toUpperCase():'COUNTED LOCALLY · '+WCD.year;
-var F=drawHwFrame(c,W,H,mT,'ON THE FLY // YEAR AS A FILM',rTag,'STATS ONLY · ZERO TRANSCRIPT PROSE SENT',WCD.footer[1],WCD.host,S);
+var useAiMv=useRoast&&MV.aiTitle;
+var rTag=useAiMv&&MV.stamp?MV.stamp.replace(/^—\\s*/,'').toUpperCase():'COUNTED LOCALLY · '+WCD.year;
+var F=drawHwFrame(c,W,H,T,'ON THE FLY // YEAR AS A FILM',rTag,'STATS ONLY · ZERO TRANSCRIPT PROSE SENT',WCD.footer[1],WCD.host,S);
 var dSz=fitLine(c,MV.director,F.w,Math.round((isWide?17:20)*S),800,Math.round(12*S),'mono');
-c.font=mono(800,dSz);c.fillStyle=mT.ink;c.fillText(MV.director,F.padX,F.top+Math.round((isWide?36:52)*S));
-var titleTxt=useRoast&&MV.stamp?MV.title:MV.title;
+c.font=mono(800,dSz);c.fillStyle=T.ink;c.fillText(MV.director,F.padX,F.top+Math.round((isWide?36:52)*S));
+var titleTxt=useAiMv?MV.aiTitle:MV.title;
+var quoteTxt=useAiMv&&MV.aiQuote?MV.aiQuote:MV.quote;
 var tSz=fit(c,titleTxt,F.w,Math.round((isWide?66:H>1500?112:96)*S),900,Math.round((isWide?32:44)*S),isWide?2:4,'sans');
-c.font=sans(900,tSz);c.fillStyle=mT.ink;
+c.font=sans(900,tSz);c.fillStyle=T.ink;
 var tl=wrap(c,titleTxt,F.w),y=F.top+Math.round((isWide?108:158)*S);
 for(var i=0;i<tl.length;i++){c.fillText(tl[i],F.padX,y);y+=tSz*1.04;}
 var boxY=Math.max(y+Math.round(14*S),F.bot-Math.round((isWide?196:390)*S)),boxH=Math.round((isWide?126:226)*S);
-c.fillStyle=mT.screen;rrect(c,F.padX,boxY,F.w,boxH,14);c.fill();
-c.font=mono(800,Math.round((isWide?16:19)*S));c.fillStyle=mT.screenHi;
+c.fillStyle=T.screen;rrect(c,F.padX,boxY,F.w,boxH,14);c.fill();
+c.font=mono(800,Math.round((isWide?16:19)*S));c.fillStyle=T.screenHi;
 c.fillText('\u2605\u2605\u2605\u2605\u2605  \u201cUNSUPERVISED MASTERPIECE\u201d',F.padX+Math.round(28*S),boxY+Math.round((isWide?36:48)*S));
-var qSz=fit(c,MV.quote,F.w-Math.round(56*S),Math.round((isWide?24:34)*S),400,Math.round((isWide?15:20)*S),3,'serif');
-c.font=serif(400,qSz);c.fillStyle=mT.screenInk;
-var ql=wrap(c,MV.quote,F.w-Math.round(56*S));
+var qSz=fit(c,quoteTxt,F.w-Math.round(56*S),Math.round((isWide?24:34)*S),400,Math.round((isWide?15:20)*S),3,'serif');
+c.font=serif(400,qSz);c.fillStyle=T.screenInk;
+var ql=wrap(c,quoteTxt,F.w-Math.round(56*S));
 for(var j=0;j<ql.length;j++)c.fillText(ql[j],F.padX+Math.round(28*S),boxY+Math.round((isWide?74:102)*S)+j*qSz*1.28);
 var c1Sz=fitLine(c,MV.cast,F.w,Math.round((isWide?15:18)*S),800,Math.round(11*S),'mono');
-c.font=mono(800,c1Sz);c.fillStyle=mT.ink;c.fillText(MV.cast,F.padX,F.bot-Math.round((isWide?42:68)*S));
+c.font=mono(800,c1Sz);c.fillStyle=T.ink;c.fillText(MV.cast,F.padX,F.bot-Math.round((isWide?42:68)*S));
 var c2Sz=fitLine(c,MV.rating,F.w,c1Sz,700,Math.round(11*S),'mono');
-c.font=mono(700,c2Sz);c.fillStyle=mT.muted;c.fillText(MV.rating,F.padX,F.bot-Math.round((isWide?16:34)*S));}
+c.font=mono(700,c2Sz);c.fillStyle=T.muted;c.fillText(MV.rating,F.padX,F.bot-Math.round((isWide?16:34)*S));}
 
 // Style 5: JOB TITLE — Badge-notched Personnel Card + OLED "HR REFUSED TO SIGN"
 function drawJobTitle(c,W,H,T){
@@ -1973,24 +1996,26 @@ var isWide=W>H,S=isWide?W/1200:1,JT=WCD.jobTitle;
 var rp=roastPair(JT.headline,JT.sub);
 var titleTxt=rp.isAi&&rp.title&&!/movie|film/i.test(rp.title)?rp.title:JT.title;
 var F=drawHwFrame(c,W,H,T,'SESSIONS // PERSONNEL FILE','UNOFFICIAL PROMOTION',rp.stamp.toUpperCase(),WCD.footer[1],WCD.host,S);
-// Lanyard slot notch
 var sW=Math.round(130*S),sH=Math.round(22*S);
 c.fillStyle=T.panel;rrect(c,(W-sW)/2,F.top+Math.round(22*S),sW,sH,11);c.fill();c.strokeStyle=T.rule;c.lineWidth=2;c.stroke();
 var kY=F.top+Math.round((isWide?76:106)*S);
 c.font=mono(800,Math.round((isWide?17:20)*S));c.fillStyle=T.accent;c.fillText('EFFECTIVE IMMEDIATELY · NEW TITLE',F.padX,kY);
-var tSz=fit(c,titleTxt,F.w,Math.round((isWide?66:H>1500?106:92)*S),900,Math.round((isWide?32:42)*S),isWide?2:3,'sans');
+var tSz=fit(c,titleTxt,F.w,Math.round((isWide?58:H>1500?98:84)*S),900,Math.round((isWide?28:38)*S),isWide?2:3,'sans');
 c.font=sans(900,tSz);c.fillStyle=T.ink;
-var tl=wrap(c,titleTxt,F.w),y=kY+Math.round((isWide?62:96)*S);
+var tl=wrap(c,titleTxt,F.w),y=kY+Math.round((isWide?56:88)*S);
 for(var i=0;i<tl.length;i++){c.fillText(tl[i],F.padX,y);y+=tSz*1.06;}
-var oY=Math.max(y+Math.round(16*S),F.bot-Math.round((isWide?200:410)*S)),oH=F.bot-oY-Math.round((isWide?52:90)*S);
+var repReserve=Math.round((isWide?50:84)*S);
+var oY=Math.min(Math.max(y+Math.round(12*S),F.bot-Math.round((isWide?196:388)*S)),F.bot-repReserve-Math.round((isWide?110:190)*S));
+var oH=Math.max(Math.round((isWide?96:176)*S),F.bot-oY-repReserve);
 c.fillStyle=T.screen;rrect(c,F.padX,oY,F.w,oH,14);c.fill();
 c.font=mono(800,Math.round((isWide?15:18)*S));c.fillStyle=T.screenHi;
-c.fillText('ROLE SUMMARY // HR REFUSED TO SIGN',F.padX+Math.round(28*S),oY+Math.round((isWide?34:44)*S));
+c.fillText('ROLE SUMMARY // HR REFUSED TO SIGN',F.padX+Math.round(28*S),oY+Math.round((isWide?32:42)*S));
 var comb=joinBeat(rp.line,rp.sub);
-var dSz=fit(c,comb,F.w-Math.round(56*S),Math.round((isWide?22:32)*S),600,Math.round((isWide?14:19)*S),isWide?3:5,'sans');
+var maxLines=Math.max(2,Math.floor((oH-Math.round((isWide?54:84)*S))/Math.round((isWide?24:36)*S)));
+var dSz=fit(c,comb,F.w-Math.round(56*S),Math.round((isWide?21:30)*S),600,Math.round((isWide?13:17)*S),maxLines,'sans');
 c.font=sans(600,dSz);c.fillStyle=T.screenInk;
-var dl=wrap(c,comb,F.w-Math.round(56*S));
-for(var j=0;j<dl.length;j++)c.fillText(dl[j],F.padX+Math.round(28*S),oY+Math.round((isWide?68:96)*S)+j*dSz*1.32);
+var dl=wrap(c,comb,F.w-Math.round(56*S)),dStart=oY+Math.round((isWide?62:88)*S);
+for(var j=0;j<dl.length;j++)if(dStart+j*dSz*1.28<oY+oH-Math.round(14*S))c.fillText(dl[j],F.padX+Math.round(28*S),dStart+j*dSz*1.28);
 var repSz=fitLine(c,JT.reports,F.w,Math.round((isWide?15:18)*S),700,Math.round(11*S),'mono');
 c.font=mono(700,repSz);c.fillStyle=T.muted;c.fillText(JT.reports,F.padX,F.bot-Math.round((isWide?18:34)*S));}
 
@@ -2052,6 +2077,8 @@ on('wc-roast-next',function(){if(!WCD.roasts||WCD.roasts.length<2)return;useRoas
 var b=document.getElementById('wc-roast-next');if(b)b.textContent='\u21bb Another award ('+(roastIdx+1)+'/'+WCD.roasts.length+')';
 var t=document.getElementById('wc-roast');if(t)t.textContent='\u21bb Tagline instead of roast';draw();flash('Swapped award.');});
 on('wc-quote-next',function(){if(!WCD.quotes||WCD.quotes.length<2)return;QUOTE_IDX=(QUOTE_IDX+1)%WCD.quotes.length;
+var qTxt=WCD.quotes[QUOTE_IDX];var tEl=document.getElementById('tape-q-txt');if(tEl)tEl.textContent='\u201c'+qTxt+'\u201d';
+var tBtn=document.getElementById('tape-q-next');if(tBtn)tBtn.textContent='\u21bb Next real quote ('+(QUOTE_IDX+1)+'/'+WCD.quotes.length+')';
 var b=document.getElementById('wc-quote-next');if(b)b.textContent='\u21bb Next real quote ('+(QUOTE_IDX+1)+'/'+WCD.quotes.length+')';
 draw();flash('Swapped real quote.');});
 on('wc-stealth',function(){STEALTH=!STEALTH;var b=document.getElementById('wc-stealth');
@@ -2082,6 +2109,7 @@ var isSlate=document.body.classList.toggle('slate');
 FINISH=isSlate?'slate':'bone';dtBtn.textContent=isSlate?'Finish: Slate':'Finish: Bone';
 document.querySelectorAll('.finishes button').forEach(function(o){o.classList.toggle('on',o.getAttribute('data-finish')===FINISH);});
 draw();});
+REDRAW_STUDIO=draw;
 draw();
 if(document.fonts&&document.fonts.ready)document.fonts.ready.then(draw);})();}
 else{
@@ -2095,16 +2123,19 @@ var SS=null;
 try{var sj=document.getElementById('slide-shares');if(sj)SS=JSON.parse(sj.textContent);}catch(e){}
 if(SS&&!WCD)STEALTH=SS.meta.stealthStart!==false;
 
-// Live cycle buttons right on the Caught On Tape slide
+// Live cycle buttons right on the Caught On Tape slide (synced with Share Studio)
 var tqBtn=document.getElementById('tape-q-next'),ttBtn=document.getElementById('tape-t-next');
 if(tqBtn&&SS&&SS.meta.quotes&&SS.meta.quotes.length>1){tqBtn.addEventListener('click',function(){
 QUOTE_IDX=(QUOTE_IDX+1)%SS.meta.quotes.length;
 var el=document.getElementById('tape-q-txt');if(el)el.textContent='\u201c'+SS.meta.quotes[QUOTE_IDX]+'\u201d';
-tqBtn.textContent='\u21bb Next real quote ('+(QUOTE_IDX+1)+'/'+SS.meta.quotes.length+')';});}
+tqBtn.textContent='\u21bb Next real quote ('+(QUOTE_IDX+1)+'/'+SS.meta.quotes.length+')';
+var wb=document.getElementById('wc-quote-next');if(wb)wb.textContent='\u21bb Next real quote ('+(QUOTE_IDX+1)+'/'+SS.meta.quotes.length+')';
+if(REDRAW_STUDIO)REDRAW_STUDIO();});}
 if(ttBtn&&SS&&SS.meta.leaks&&SS.meta.leaks.length>1){ttBtn.addEventListener('click',function(){
 LEAK_IDX=(LEAK_IDX+1)%SS.meta.leaks.length;
 var el=document.getElementById('tape-t-txt');if(el)el.textContent='\u201c'+SS.meta.leaks[LEAK_IDX]+'\u201d';
-ttBtn.textContent='\u21bb Next leaked thought ('+(LEAK_IDX+1)+'/'+SS.meta.leaks.length+')';});}
+ttBtn.textContent='\u21bb Next leaked thought ('+(LEAK_IDX+1)+'/'+SS.meta.leaks.length+')';
+if(REDRAW_STUDIO)REDRAW_STUDIO();});}
 
 function slideCanvas(id){
 var sh=SS&&SS.slides[id];if(!sh)return null;var M=SS.meta;
@@ -2112,7 +2143,7 @@ var W=1080,H=1350,DPR=2,cv=document.createElement('canvas');
 cv.width=W*DPR;cv.height=H*DPR;var c=cv.getContext('2d');if(!c)return null;
 c.setTransform(DPR,0,0,DPR,0,0);c.textBaseline='alphabetic';
 var kind=sh.kind||'metric';
-var T=hwTheme(kind==='movie'&&FINISH==='bone'?'signal':FINISH,ACC_HEX,ACC_DARK);
+var T=hwTheme(FINISH,ACC_HEX,ACC_DARK);
 var kickerTxt=(STEALTH&&sh.titleRedacted?sh.titleRedacted:sh.kicker).toUpperCase();
 var hero=STEALTH&&sh.heroRedacted?sh.heroRedacted:sh.hero;
 var lede=STEALTH&&sh.ledeRedacted?sh.ledeRedacted:sh.lede;
@@ -2130,7 +2161,8 @@ c.font=mono(800,17);c.fillStyle=T.muted;c.fillText('MODEL: OP-4 · MACRO PAD // 
 c.fillStyle=T.ink;c.beginPath();c.arc(F.padX+F.w-54,trayY+48,28,0,Math.PI*2);c.fill();
 var kw=(F.w-76)/2,kh=Math.round((trayH-128)/2);
 for(var k=0;k<Math.min(4,sh.keys.length);k++){var ky=sh.keys[k];
-drawKeycap(c,F.padX+28+(k%2)*(kw+20),trayY+92+Math.floor(k/2)*(kh+18),kw,kh,ky.legend,ky.sub,!!ky.hi,T,1.15);}
+var kLeg=STEALTH&&ky.legendRedacted?ky.legendRedacted:ky.legend;
+drawKeycap(c,F.padX+28+(k%2)*(kw+20),trayY+92+Math.floor(k/2)*(kh+18),kw,kh,kLeg,ky.sub,!!ky.hi,T,1.15);}
 if(lede){var cSz=fitLine(c,lede,F.w,30,400,18,'serif');c.font=serif(400,cSz);c.fillStyle=T.muted;c.fillText(lede,F.padX,F.bot-38);}
 return cv;}
 
@@ -2141,8 +2173,9 @@ var lShow=(lArr&&lArr.length)?lArr[LEAK_IDX%lArr.length]:(lede||'');
 drawTapeReels(c,F.padX,F.top+24,F.w,196,T,1);
 var qTop=F.top+256,qH=lShow?330:520;
 c.fillStyle=T.accent;c.fillRect(F.padX,qTop,12,qH);
-c.font=mono(800,18);c.fillStyle=T.muted;c.fillText('ACTUALLY TYPED BY YOU:',F.padX+32,qTop+24);
-var qD='\u201c'+qShow+'\u201d',qSz=fit(c,qD,F.w-44,70,900,32,4,'sans');c.font=sans(900,qSz);c.fillStyle=T.ink;
+c.font=mono(800,18);c.fillStyle=T.muted;c.fillText(qShow?'ACTUALLY TYPED BY YOU:':'NO QUOTE CAPTURED:',F.padX+32,qTop+24);
+var qD=qShow?'\u201c'+qShow+'\u201d':'No verbatim prompt captured this year.',qSz=fit(c,qD,F.w-44,qShow?70:44,qShow?900:600,28,4,'sans');
+c.font=sans(qShow?900:600,qSz);c.fillStyle=qShow?T.ink:T.muted;
 var ql=wrap(c,qD,F.w-44);for(var qi=0;qi<ql.length;qi++)c.fillText(ql[qi],F.padX+32,qTop+80+qi*qSz*1.14);
 if(lShow){var lTop=qTop+qH+44;c.strokeStyle=T.rule;c.lineWidth=2;c.beginPath();c.moveTo(F.padX,lTop);c.lineTo(W-F.padX,lTop);c.stroke();
 c.font=mono(800,18);c.fillStyle=T.accent;c.fillText('OVERHEARD IN HIDDEN <THINKING>:',F.padX,lTop+44);

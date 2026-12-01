@@ -296,9 +296,11 @@ export function minePromptHabits(texts: { text: string; startedAt?: string }[], 
     const len = raw.length;
     const lo = raw.toLowerCase();
 
-    const normShort = len <= 36 ? lo.replace(/[.!?]+$/g, '').trim() : '';
-    const isShortNoise =
-      !normShort || normShort.startsWith('/') || HARNESS_SHORT_NOISE.has(normShort) || raw.includes('```');
+    const trimmedLo = lo.replace(/[.!?]+$/g, '').trim();
+    const isHarnessNoise =
+      !trimmedLo || trimmedLo.startsWith('/') || HARNESS_SHORT_NOISE.has(trimmedLo) || raw.includes('```');
+    const normShort = len <= 36 ? trimmedLo : '';
+    const isShortNoise = !normShort || isHarnessNoise;
     if (len <= 15 && !isShortNoise) {
       cavemanUnder15++;
       if (normShort.length >= 2) lazyCounts.set(normShort, (lazyCounts.get(normShort) ?? 0) + 1);
@@ -307,7 +309,7 @@ export function minePromptHabits(texts: { text: string; startedAt?: string }[], 
     if (len >= 2000) wallOver2k++;
 
     // Conversational tics on genuine human-length prompts (<400 chars).
-    if (len < 400 && !isShortNoise) {
+    if (len < 400 && !isHarnessNoise) {
       if (len < 120 && /\bjust\b/.test(lo)) famousJust++;
       if (len < 120 && /\bagain\b/.test(lo)) againLoop++;
       if (/\b(don['’]?t|do not|never)\b/.test(lo)) guardrails++;
@@ -871,6 +873,7 @@ export async function computeContentStats(opts: ContentOptions): Promise<
     tics: minedPrompts?.tics ?? null,
     verbatimQuotes: minedPrompts?.verbatimQuotes ?? [],
     leakedThoughts,
+    allProjects: [...projectAgg.keys()].filter((p) => p.length >= 2),
     sessionOfYear,
   };
 }

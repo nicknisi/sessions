@@ -224,10 +224,10 @@ interface StubPage {
 
 function runPage(data: WrappedData, opts?: { stealth?: boolean }): StubPage {
   const html = renderWrappedHtml(data, opts);
-  const shareIds = [...html.matchAll(/data-copy="([^"]+)"/g)].map((m) => m[1]!);
   const slideButtons = new Map<string, StubEl>();
-  for (const id of shareIds) {
-    for (const kind of ['copy', 'save']) {
+  for (const kind of ['copy', 'save']) {
+    for (const m of html.matchAll(new RegExp(`data-${kind}="([^"]+)"`, 'g'))) {
+      const id = m[1]!;
       const el = new StubEl();
       el.attrs[`data-${kind}`] = id;
       slideButtons.set(`${kind}:${id}`, el);
@@ -246,31 +246,16 @@ function runPage(data: WrappedData, opts?: { stealth?: boolean }): StubPage {
     byId.set(id, el);
     return el;
   };
-  const canvas = mk('wcard');
+  // Populate element stubs from actual ids present in the rendered HTML so missing
+  // controls cannot silently be masked by test stubs.
+  for (const m of html.matchAll(/\bid="([^"]+)"/g)) mk(m[1]!);
+  const canvas = byId.get('wcard') ?? mk('wcard');
   canvas.ctx = ctx;
-  mk('wcard-data').textContent = cardJson[1]!;
-  mk('tip');
-  mk('wc-flash');
+  (byId.get('wcard-data') ?? mk('wcard-data')).textContent = cardJson[1]!;
   const slideJson = /<script type="application\/json" id="slide-shares">([\s\S]*?)<\/script>/.exec(html);
-  if (slideJson) mk('slide-shares').textContent = slideJson[1]!;
-  for (const id of [
-    'wc-png',
-    'wc-img',
-    'wc-txt',
-    'wc-eq',
-    'wc-roast',
-    'wc-roast-next',
-    'wc-quote-next',
-    'wc-stealth',
-    'deck-theme',
-    'tape-q-next',
-    'tape-t-next',
-    'tape-q-txt',
-    'tape-t-txt',
-  ])
-    mk(id);
+  if (slideJson) (byId.get('slide-shares') ?? mk('slide-shares')).textContent = slideJson[1]!;
 
-  const slide = mk('share');
+  const slide = byId.get('share') ?? mk('share');
 
   const styles = ['spec', 'keyboard', 'tape', 'movie', 'title', 'buddy'].map((s) => {
     const el = new StubEl();
@@ -641,17 +626,21 @@ describe('per-slide images', () => {
 
   test('every content slide gets copy and save buttons', () => {
     const { slideButtons } = runPage(RICH);
-    const ids = [...new Set([...slideButtons.keys()].map((k) => k.split(':')[1]))].sort();
-    expect(ids).toContain('tokens');
-    expect(ids).toContain('cost');
-    expect(ids).toContain('showedup');
-    expect(ids).toContain('rhythm');
-    expect(ids).toContain('projects');
-    expect(ids).toContain('bigday');
-    expect(ids).toContain('fun-friction');
-    expect(ids).toContain('word');
-    expect(ids).toContain('extra-0');
-    expect(ids).toContain('persona');
+    for (const id of [
+      'tokens',
+      'cost',
+      'showedup',
+      'rhythm',
+      'projects',
+      'bigday',
+      'fun-friction',
+      'word',
+      'extra-0',
+      'persona',
+    ]) {
+      expect(slideButtons.has(`copy:${id}`)).toBe(true);
+      expect(slideButtons.has(`save:${id}`)).toBe(true);
+    }
   });
 
   test('save paints the slide’s words and the command, inside the poster', () => {

@@ -241,6 +241,8 @@ export interface WrappedContentStats {
   verbatimQuotes?: string[];
   /** Clean, anonymized verbatim sentences mined locally from hidden <thinking> blocks (never sent to AI). */
   leakedThoughts?: string[];
+  /** Every distinct project name seen across indexed sessions (used by Stealth redaction, never rendered directly). */
+  allProjects?: string[];
 }
 
 export interface FunStat {

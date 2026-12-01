@@ -45,7 +45,16 @@ const ROAST_TOOLS: RoastTool[] = [
       '',
       p,
     ],
-    fallbackArgs: (p) => ['-p', '--no-session-persistence', p],
+    fallbackArgs: (p) => [
+      '-p',
+      '--tools',
+      '',
+      '--strict-mcp-config',
+      '--no-session-persistence',
+      '--setting-sources',
+      '',
+      p,
+    ],
   },
   {
     id: 'codex',
@@ -62,7 +71,7 @@ const ROAST_TOOLS: RoastTool[] = [
       'model_reasoning_effort="low"',
       p,
     ],
-    fallbackArgs: (p) => ['exec', '--ephemeral', '--skip-git-repo-check', p],
+    fallbackArgs: (p) => ['exec', '--ephemeral', '--skip-git-repo-check', '-s', 'read-only', p],
   },
   {
     id: 'pi',
@@ -82,7 +91,7 @@ const ROAST_TOOLS: RoastTool[] = [
       'off',
       p,
     ],
-    fallbackArgs: (p) => ['-p', '--no-session', p],
+    fallbackArgs: (p) => ['-p', '--no-session', '--no-tools', '--no-extensions', '--no-mcp', p],
   },
 ];
 
@@ -163,6 +172,7 @@ function collectRepoNames(d: WrappedData): Set<string> {
     if (t) names.add(t);
   };
   for (const p of d.projects) add(p.name);
+  for (const p of d.content?.allProjects ?? []) add(p);
   add(d.longestSession?.project);
   add(d.loops?.longest.project);
   add(d.content?.abandoned?.name);
@@ -319,7 +329,7 @@ function roastDigest(d: WrappedData, redactNames = true) {
           cursedCount: c.errors.cursedCount,
         }
       : null,
-    topCommands: (c?.topCommands ?? []).map((x) => x.name),
+    topCommands: (c?.topCommands ?? []).map((x) => (redactNames ? (x.name.split(/\s+/)[0] ?? x.name) : x.name)),
     conversationalTics: c?.tics ?? null,
   };
 }

@@ -462,7 +462,7 @@ sessions wrapped --extras roast.json # inject your own extra slides
 
 Before the browser opens, a screenshot-sized summary card prints in the terminal right away (~3s on a warm cache). The page opens with the full story deck ready to tap, click, scroll, or arrow through like stories (pass `--reel` if you want the condensed highlight cut).
 
-The fun slides are **dynamically selected**: every candidate stat is scored for how notable it is in _your_ data, and only the top ones render — a daylight coder never sees a 3 AM slide. Everything is computed locally (event logs + the search index); nothing leaves your machine. Because AI tools prune old transcripts, the page discloses when its data starts if that's later than January 1. Token and cost math match `sessions report` exactly.
+The fun slides are **dynamically selected**: every candidate stat is scored for how notable it is in _your_ data, and only the top ones render — a daylight coder never sees a 3 AM slide. All stats are computed locally from your event logs and search index; on interactive runs the optional AI roast sends only a redacted stats-only digest to an agent CLI you already have installed (`--no-roast` or `--offline` skips it completely). Because AI tools prune old transcripts, the page discloses when its data starts if that's later than January 1. Token and cost math match `sessions report` exactly.
 
 ### Fast AI verdict (default on, fails open)
 
