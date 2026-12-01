@@ -24,6 +24,7 @@ import {
 } from './types';
 
 let _db: Database | null = null;
+let _dbPath: string | null = null;
 
 /**
  * Bring the store to the current schema. Unlike src/cache.ts:118-125 this never
@@ -117,14 +118,19 @@ function migrate(db: Database): void {
 
 /** Idempotent; creates the data dir if absent. Never deletes on schema mismatch. */
 export function getMemoryDb(): Database {
-  if (_db) return _db;
+  const path = getMemoryDbPath();
+  if (_db && _dbPath === path) return _db;
+  // Reopen when SESSIONS_DATA_DIR moved (shared module across hermetic tests) rather
+  // than writing into the prior store's handle.
+  if (_db) closeMemoryDb();
   mkdirSync(getDataDir(), { recursive: true });
-  const db = new Database(getMemoryDbPath());
+  const db = new Database(path);
   db.run('PRAGMA busy_timeout=5000');
   db.run('PRAGMA journal_mode=WAL');
   db.run('PRAGMA synchronous=NORMAL');
   migrate(db);
   _db = db;
+  _dbPath = path;
   return _db;
 }
 
@@ -139,6 +145,7 @@ export function closeMemoryDb(): void {
     _db?.close();
   } catch {}
   _db = null;
+  _dbPath = null;
 }
 
 interface MemoryRow {

@@ -1,5 +1,6 @@
 import { describe, test, expect, beforeAll, beforeEach, afterAll } from 'bun:test';
 import { rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { buildRecord } from './record';
 import { getPersistedStates, getMemoryDb, listMemories, setState, upsertCandidates } from './store';
 import { closeDatabases, makeTmp, setMemoryEnv } from './fixtures';
@@ -101,5 +102,22 @@ describe('getPersistedStates', () => {
 
   test('an empty id list is a no-op', () => {
     expect(getPersistedStates([]).size).toBe(0);
+  });
+});
+
+describe('getMemoryDb', () => {
+  test('reopens against the new store when SESSIONS_DATA_DIR changes without closeMemoryDb', () => {
+    expect(listMemories()).toHaveLength(4);
+    const other = makeTmp('memory-store-other');
+    try {
+      process.env.SESSIONS_DATA_DIR = join(other, 'data');
+      expect(listMemories()).toEqual([]);
+      upsertCandidates([APPROVED]);
+      expect(listMemories()).toHaveLength(1);
+    } finally {
+      setMemoryEnv(tmp);
+      closeDatabases();
+      rmSync(other, { recursive: true, force: true });
+    }
   });
 });

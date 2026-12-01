@@ -256,6 +256,7 @@ beforeAll(async () => {
 
   cache = await import('./cache');
   cache.closeDb(); // drop any connection a prior test file opened on the shared module
+  closeMemoryDb();
   await cache.refreshIndex();
 
   // One approved memory scoped to /repoA. Without it get_memory's conformance call hits
