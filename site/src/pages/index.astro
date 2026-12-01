@@ -334,15 +334,16 @@ const lede = 'text-[15.5px] leading-[1.62] text-ink-2';
           <SectionHead label="Wrapped" operation="collapses the whole spine" title="The year, as a deck you scroll.">
             <p>
               <code class="font-mono text-[14px] text-ink">sessions wrapped</code> turns the same
-              index into a scroll-through story: tokens at human scale, the receipt, streaks, a
-              rhythm heatmap, your most significant session — and a set of stats mined from what you
-              and your agents actually said to each other.
+              index into a scroll-through hardware deck: your 4-key command pad, verbatim quotes and
+              leaked thinking-block notes, chronological coding eras, streaks, a rhythm heatmap, and
+              bespoke AI awards roasted strictly from your stats.
             </p>
             <p>
-              No install needed:
+              No install needed:{' '}
               <code class="font-mono text-[14px] text-ink">npx @nicknisi/sessions wrapped</code>
-              (or <code class="font-mono text-[14px] text-ink">curl -fsSL https://sessions.engineering/wrapped | sh</code>
-              without Node).
+              {' '}(or{' '}
+              <code class="font-mono text-[14px] text-ink">curl -fsSL https://sessions.engineering/wrapped | sh</code>
+              {' '}without Node).
             </p>
           </SectionHead>
 
@@ -358,7 +359,7 @@ const lede = 'text-[15.5px] leading-[1.62] text-ink-2';
                   body: 'Every candidate stat is scored for how notable it is in your data, and only the top ones render — from hidden thinking-block confessions to 15-minute agent rebounds.',
                 },
                 {
-                  title: 'Five procedural card styles + Stealth',
+                  title: 'Six hardware card styles + Stealth',
                   body: 'Every slide exports as a Braun Swiss x Hardware PNG (Spec Sheet, 4-Key Pad, Caught On Tape, Movie Poster, Job Title, Toxic Friend) in Bone, Slate, or Signal finishes — with black censor bars hiding private repos by default.',
                 },
                 {
@@ -423,10 +424,12 @@ const lede = 'text-[15.5px] leading-[1.62] text-ink-2';
         <SpineNode kind="now" date="now" gap="lg" id="install">
           <SectionHead label="Install" title="Two commands, then stop thinking about it.">
             <p>
-              The Homebrew build is a standalone binary with no runtime. <code
-                class="font-mono text-[14px] text-ink">sessions setup</code
-              > detects the agent CLIs you have, writes the MCP config for each, and registers the
-              skills. Run it again after an upgrade.
+              The Homebrew build is a standalone binary with no runtime (on Linux or Windows, you can
+              also install via{' '}
+              <code class="font-mono text-[14px] text-ink">npm install -g @nicknisi/sessions</code>).{' '}
+              <code class="font-mono text-[14px] text-ink">sessions setup</code> detects the agent
+              CLIs you have, writes the MCP config for each, and registers the skills. Run it again
+              after an upgrade.
             </p>
           </SectionHead>
 
