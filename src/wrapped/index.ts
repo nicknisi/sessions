@@ -41,7 +41,7 @@ export interface WrappedOptions {
   /** Redact private repo and file names by default on share cards and in the
    *  AI roast digest (default: true; pass --no-stealth to reveal). */
   stealth?: boolean;
-  /** Open on every slide instead of the short reel. */
+  /** Open on every slide (default: true; pass --reel / false for the short cut). */
   full?: boolean;
   /** Test injection, same convention as report. */
   roots?: ReportRoots;
@@ -50,7 +50,7 @@ export interface WrappedOptions {
   noContent?: boolean;
   /** Test injection: stub the roast CLI instead of spawning one. */
   roastRunner?: RoastRunner;
-  /** Hook fired once deterministic stats are ready, before the <=8s AI verdict. */
+  /** Hook fired once deterministic stats are ready, before the <=25s AI verdict. */
   onBeforeRoast?: (data: WrappedData) => void;
 }
 
@@ -91,12 +91,12 @@ Usage:
 
 Options:
   --year <YYYY>    Calendar year to wrap (default: current year)
-  --full           Open on the whole deck instead of the short reel (the
-                   page can switch to it either way)
+  --full           Open on the whole deck (default)
+  --reel           Open on the condensed highlight reel instead of every slide
   --tool <name>    Only one tool: claude, codex, pi, or opencode
   --tz <zone>      Timezone for day/hour bucketing (default: TIMEZONE env or America/Chicago)
   --extras <path>  JSON file of extra slides: [{"headline": "...", "title"?, "subline"?, "footnote"?}]
-  --roast          Force the fast AI roast (on by default when claude/codex/pi is installed; 25s cap, stats only)
+  --roast          Force the fast AI roast (on by default on interactive runs when claude/codex/pi is installed; 25s cap, stats only)
   --no-roast       Skip the AI roast and render purely deterministic slides
   --roast-with <tool>  Force the roast CLI: claude, codex, or pi
   --stealth        Redact private repo/file names on share cards and roast digest (default)
@@ -168,6 +168,9 @@ export function parseWrappedArgs(argv: string[]): WrappedOptions {
         break;
       case '--full':
         opts.full = true;
+        break;
+      case '--reel':
+        opts.full = false;
         break;
       case '--roast-with': {
         const v = argv[++i] ?? '';
@@ -477,11 +480,19 @@ export async function runWrapped(opts: WrappedOptions): Promise<WrappedResult> {
   };
 
   // Tier-2 AI verdict runs by default on interactive runs (fast stripped CLI,
-  // 8s cap, stats-only, fails open). Skipped with --no-roast, --offline, or
-  // --stdout unless --roast was requested explicitly.
+  // 25s cap, stats-only, fails open). Skipped with --no-roast, --offline,
+  // --stdout, non-TTY runs, or when 6 supplied --extras already fill the deck,
+  // unless --roast was requested explicitly (and space remains).
   const stealth = opts.stealth !== false;
+  const hasCapacity = data.extras.length < 6;
   const shouldRoast =
-    opts.roast === true || (opts.roast !== false && !opts.offline && !opts.stdout && data.totals.sessions > 0);
+    hasCapacity &&
+    (opts.roast === true ||
+      (opts.roast !== false &&
+        Boolean(process.stderr.isTTY) &&
+        !opts.offline &&
+        !opts.stdout &&
+        data.totals.sessions > 0));
   opts.onBeforeRoast?.(data);
   if (shouldRoast) {
     const roasted = await runRoast(data, {

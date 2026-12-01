@@ -1,9 +1,9 @@
 // The AI verdict path: ask an installed agent CLI to improvise a few sharp
 // roast slides from the already-computed stats, then run its output through the
-// same validation as --extras. Runs by default with stripped, ephemeral, low-
-// latency flags and an 8s hard timeout (opt out via --no-roast or --offline).
-// Fails open silently if no CLI is installed, feeds STATS ONLY (never raw
-// transcript prose), redacts private repo/file names by default, and stamps
+// same validation as --extras. Runs by default on interactive runs with stripped,
+// ephemeral, low-latency flags and a 25s hard timeout (opt out via --no-roast or
+// --offline). Fails open silently if no CLI is installed, feeds STATS ONLY (never
+// raw transcript prose), redacts private repo/file names by default, and stamps
 // every slide as model-authored so it can never impersonate a counted stat.
 
 import type { WrappedData, WrappedExtra } from './types.ts';
@@ -45,7 +45,7 @@ const ROAST_TOOLS: RoastTool[] = [
       '',
       p,
     ],
-    fallbackArgs: (p) => ['-p', p],
+    fallbackArgs: (p) => ['-p', '--no-session-persistence', p],
   },
   {
     id: 'codex',
@@ -62,7 +62,7 @@ const ROAST_TOOLS: RoastTool[] = [
       'model_reasoning_effort="low"',
       p,
     ],
-    fallbackArgs: (p) => ['exec', '--skip-git-repo-check', p],
+    fallbackArgs: (p) => ['exec', '--ephemeral', '--skip-git-repo-check', p],
   },
   {
     id: 'pi',
@@ -104,8 +104,70 @@ export function detectRoastTool(preferred?: RoastToolId): RoastTool | null {
 }
 
 function fileExt(name: string): string {
-  const dot = name.lastIndexOf('.');
-  return dot > 0 ? name.slice(dot) : '(no ext)';
+  const base = name.slice(Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\')) + 1);
+  const dot = base.lastIndexOf('.');
+  return dot > 0 ? base.slice(dot) : '(no ext)';
+}
+
+// Generic short commands safe to include in topShortCommands when redactNames
+// is true, so a 1-2 word private repo/client prompt cannot leak into the digest.
+const SAFE_SHORT_COMMANDS = new Set([
+  'continue',
+  'do it',
+  'commit',
+  'commit this',
+  'commit it',
+  'push',
+  'push it',
+  'ship',
+  'ship it',
+  'yes',
+  'yep',
+  'yeah',
+  'ok',
+  'okay',
+  'go',
+  'go ahead',
+  'fix',
+  'fix it',
+  'try again',
+  'run tests',
+  'test',
+  'tests',
+  'pr it',
+  'pr this',
+  'merge',
+  'done',
+  'lgtm',
+  'proceed',
+  'looks good',
+  'sounds good',
+  'approve',
+  'approved',
+  'next',
+  'retry',
+  'resume',
+  'keep going',
+  'more',
+  'why',
+  'status',
+  'diff',
+  'build',
+  'deploy',
+]);
+
+function collectRepoNames(d: WrappedData): Set<string> {
+  const names = new Set<string>();
+  const add = (n: string | null | undefined) => {
+    const t = n?.trim().toLowerCase();
+    if (t) names.add(t);
+  };
+  for (const p of d.projects) add(p.name);
+  add(d.longestSession?.project);
+  add(d.loops?.longest.project);
+  add(d.content?.abandoned?.name);
+  add(d.sessionOfYear?.project);
+  return names;
 }
 
 // A compact, STATS-ONLY digest — counts, ratios, and already-computed stats.
@@ -133,6 +195,9 @@ function roastDigest(d: WrappedData, redactNames = true) {
     pr?.nightSwearRate != null && pr.daySwearRate != null && pr.daySwearRate > 0
       ? Math.round(((pr.nightSwearRate - pr.daySwearRate) / pr.daySwearRate) * 100)
       : null;
+  const repoNames = redactNames ? collectRepoNames(d) : null;
+  const wordSafe =
+    d.wordOfYear && !(repoNames && repoNames.has(d.wordOfYear.word.trim().toLowerCase())) ? d.wordOfYear : null;
 
   return {
     year: d.year,
@@ -187,7 +252,7 @@ function roastDigest(d: WrappedData, redactNames = true) {
       : null,
     cacheHitPct: d.cacheHitRate !== null ? Math.round(d.cacheHitRate * 100) : null,
     persona: d.persona ? { name: d.persona.name, axes: d.persona.axes.map((a) => `${a.label}: ${a.lean}`) } : null,
-    wordOfYear: d.wordOfYear ? { word: d.wordOfYear.word, count: d.wordOfYear.count } : null,
+    wordOfYear: wordSafe ? { word: wordSafe.word, count: wordSafe.count } : null,
     phraseCounts: Object.fromEntries(
       (c?.phrases ?? [])
         .filter((p) => p.count > 0 && !(mn && (p.id === 'please' || p.id === 'thanks')))
@@ -220,7 +285,10 @@ function roastDigest(d: WrappedData, redactNames = true) {
           calledAiBroOrDude: pr.broDude,
           sorryAfterEscape: pr.sorryAfterEsc,
           nightSwearLiftPct: nightLiftPct,
-          topShortCommands: pr.topCaveman.slice(0, 3),
+          topShortCommands: (redactNames
+            ? pr.topCaveman.filter((x) => SAFE_SHORT_COMMANDS.has(x.text.toLowerCase()))
+            : pr.topCaveman
+          ).slice(0, 3),
         }
       : null,
     agentRebounds: c?.rebounds ?? null,
@@ -268,7 +336,9 @@ Hard rules:
 - ZERO invented percentiles or rankings. Never say "top X%" or compare them to other developers. Everything runs offline on one machine.
 - ZERO private repo or file names (and never mention placeholder labels like "repo-1" or "*.ts" literally).
 - Output ONLY a raw JSON array of exactly 4 objects. No markdown, no extra text.
-- title <=4 words
+- Slide 1 "title" MUST be an absurd, specific fake corporate promotion title (<=5 words, e.g. "VP of 4am Main Commits", "Chief Officer of Unpaid Interns").
+- Slide 2 "title" MUST be "Partner in Crime" — roast their year alongside their #1 model/tool from topModels/tools.
+- Slides 3 & 4 "title": <=4 words.
 - headline <=80 characters (the main punchline / insult)
 - subline <=150 characters (the twist or second beat that makes it worse)
 
@@ -324,13 +394,13 @@ async function runArgv(
   argv: string[],
   timeoutMs: number,
 ): Promise<{ out: string; code: number; ms: number }> {
-  const t0 = Date.now();
+  const t0 = performance.now();
   const proc = Bun.spawn([bin, ...argv], { stdout: 'pipe', stderr: 'ignore', stdin: 'ignore' });
   const timer = setTimeout(() => proc.kill(), timeoutMs);
   try {
     const out = await new Response(proc.stdout).text();
     const code = await proc.exited;
-    return { out, code, ms: Date.now() - t0 };
+    return { out, code, ms: performance.now() - t0 };
   } finally {
     clearTimeout(timer);
   }

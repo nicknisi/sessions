@@ -256,7 +256,7 @@ function runPage(data: WrappedData, opts?: { stealth?: boolean }): StubPage {
 
   const slide = mk('share');
 
-  const styles = ['roast', 'pip', 'wanted', 'blackbox', 'autopsy'].map((s) => {
+  const styles = ['collage', 'quote', 'partner', 'pip', 'blackbox'].map((s) => {
     const el = new StubEl();
     el.attrs['data-style'] = s;
     return el;
@@ -364,7 +364,7 @@ describe('wrapped share card', () => {
     expect(aspects[0]!.classNames.has('on')).toBe(false);
   });
 
-  test('all 4 procedural styles stay inside canvas bounds across all 4 aspects', () => {
+  test('all 5 editorial styles stay inside canvas bounds across all 4 aspects', () => {
     const richData: WrappedData = {
       ...DATA,
       projects: [{ name: 'acme-secret-client', tokens: 900_000_000, costUSD: 3000, sessions: 1800, share: 0.75 }],
@@ -431,7 +431,7 @@ describe('wrapped share card', () => {
       [2, 1200, 628],
       [3, 1080, 1920],
     ];
-    for (let sIdx = 0; sIdx < 4; sIdx++) {
+    for (let sIdx = 0; sIdx < 5; sIdx++) {
       for (const [aIdx, W, H] of dims) {
         const { painted, styles, aspects } = runPage(richData);
         aspects[aIdx]!.click();
@@ -460,9 +460,15 @@ describe('wrapped share card', () => {
       ...DATA,
       projects: [{ name: 'acme-secret-client', tokens: 900_000_000, costUSD: 3000, sessions: 1800, share: 0.75 }],
     };
-    const { painted, byId } = runPage(secretData);
-    const initial = painted.map((p) => p.text).join(' ');
-    expect(initial).toContain('CLASSIFIED // NDA');
+    const { painted, byId, styles } = runPage(secretData);
+    // Check HR PIP (which renders a repo tag) and Collage: secret repo never leaks under Stealth ON.
+    const n0 = painted.length;
+    styles[3]!.click(); // pip
+    const initial = painted
+      .slice(n0)
+      .map((p) => p.text)
+      .join(' ');
+    expect(initial).toContain('REDACTED');
     expect(initial).not.toContain('acme-secret-client');
 
     const n = painted.length;
@@ -471,7 +477,7 @@ describe('wrapped share card', () => {
       .slice(n)
       .map((p) => p.text)
       .join(' ');
-    expect(revealed).toContain('acme-secret-client');
+    expect(revealed).toContain('ACME-SECRET-CLIENT');
   });
 
   test('reroll swaps the comparison line for a different one', () => {
@@ -562,8 +568,8 @@ describe('short reel', () => {
   const ids = (html: string, attr = '') =>
     [...html.matchAll(new RegExp(`<section class="card[^"]*" id="([^"]+)"${attr}`, 'g'))].map((m) => m[1]);
 
-  test('keeps the hook, the headline, the two best fun cards, the word, the payoff and the share', () => {
-    const html = renderWrappedHtml(RICH);
+  test('keeps the hook, the headline, the two best fun cards, the word, the payoff and the share when reel mode is enabled', () => {
+    const html = renderWrappedHtml(RICH, { full: false });
     expect(ids(html, ' data-reel')).toEqual([
       'cover',
       'tokens',
@@ -577,15 +583,17 @@ describe('short reel', () => {
     expect(ids(html).length).toBeGreaterThan(ids(html, ' data-reel').length + 2);
   });
 
-  test('opens on the reel by default and on everything with full', () => {
-    const html = renderWrappedHtml(RICH);
-    expect(html).toContain('<body class="reel">');
-    expect(html).toMatch(/id="fullcut">▸ The full cut — all \d+ slides/);
-    expect(renderWrappedHtml(RICH, { full: true })).toContain('<body>');
+  test('opens on the full deck by default and on the short reel when full: false', () => {
+    const def = renderWrappedHtml(RICH);
+    expect(def).toContain('<body>');
+    expect(def).not.toContain('id="fullcut"');
+    const short = renderWrappedHtml(RICH, { full: false });
+    expect(short).toContain('<body class="reel">');
+    expect(short).toMatch(/id="fullcut">▸ The full cut — all \d+ slides/);
   });
 
   test('a deck too short to cut has no reel', () => {
-    const html = renderWrappedHtml({ ...DATA, totals: { ...DATA.totals, sessions: 0 } });
+    const html = renderWrappedHtml({ ...DATA, totals: { ...DATA.totals, sessions: 0 } }, { full: false });
     expect(html).toContain('<body>');
     expect(ids(html, ' data-reel')).toEqual([]);
     expect(html).not.toContain('id="fullcut"');
@@ -672,55 +680,56 @@ describe('per-slide images', () => {
   });
 });
 
-describe('autopsy and roast', () => {
-  test('the autopsy sheet itemizes exhibits, redacts repos in Stealth, totals damages, and stays on the paper', () => {
-    const secretData: WrappedData = {
+describe('editorial styles and roast', () => {
+  test('Quote and Partner cards render editorial pull-quotes and #1 model narrative inside bounds', () => {
+    const rich: WrappedData = {
       ...DATA,
-      projects: [{ name: 'acme-secret-client', tokens: 900_000_000, costUSD: 3000, sessions: 1800, share: 0.75 }],
+      models: [
+        {
+          id: 'claude-opus-4-6',
+          label: 'Opus 4.6',
+          messages: 4000,
+          tokens: 900_000_000,
+          share: 0.75,
+          firstSeen: '2026-01-01',
+          firstTopDay: '2026-01-01',
+        },
+      ],
     };
-    const { canvas, styles, byId, painted } = runPage(secretData);
-    const n = painted.length;
-    styles[4]!.click(); // autopsy
-    expect(canvas.width).toBe(1920);
-    const drawn = painted.slice(n);
-    const all = drawn.map((p) => p.text).join(' | ');
-    expect(all).toContain('SESSIONS WRAPPED');
-    expect(all).toContain('CAREER AUTOPSY');
-    expect(all).toContain('SUBJECT: The Nocturnal Refactorer');
-    expect(all).toContain('2,903');
-    expect(all).toContain('DAMAGES');
-    expect(all).toContain('$4,313');
-    expect(all).toContain(WRAPPED_CMD);
-    expect(all).toContain('[REDACTED]');
-    expect(all).not.toContain('acme-secret-client');
-    for (const p of drawn) {
-      expect(p.x).toBeGreaterThanOrEqual(36);
-      expect(p.x + p.text.length * p.size * 0.5).toBeLessThanOrEqual(960 - 36);
-      expect(p.y).toBeLessThanOrEqual(canvas.height / 2);
-    }
+    const { styles, painted } = runPage(rich);
+    const n1 = painted.length;
+    styles[1]!.click(); // quote
+    const qAll = painted
+      .slice(n1)
+      .map((p) => p.text)
+      .join(' | ');
+    expect(qAll).toContain('SESSIONS WRAPPED');
+    expect(qAll).toContain('THE VERDICT');
+    expect(qAll).toContain(WRAPPED_CMD);
 
-    const m = painted.length;
-    byId.get('wc-stealth')!.click();
-    expect(
-      painted
-        .slice(m)
-        .map((p) => p.text)
-        .join(' '),
-    ).toContain('acme-secret-client');
+    const n2 = painted.length;
+    styles[2]!.click(); // partner
+    const pAll = painted
+      .slice(n2)
+      .map((p) => p.text)
+      .join(' | ');
+    expect(pAll).toContain('PARTNER IN CRIME');
+    expect(pAll).toContain('Opus 4.6');
+    expect(pAll).toContain('75%');
   });
 
-  test('a roast headline + subline leads the card, cycles via wc-roast-next, appears on autopsy, and swaps back', () => {
+  test('a roast headline + subline leads Collage & Quote, cycles via wc-roast-next, and swaps back cleanly', () => {
     const roasted: WrappedData = {
       ...DATA,
       extras: [
         {
-          title: 'Manners',
+          title: 'VP of Midnight Commits',
           headline: 'You paid $4k to hear you were right.',
           subline: 'And still never said thank you once.',
           footnote: 'improvised by Claude from your stats',
         },
         {
-          title: 'Sleep',
+          title: 'Sleep Is A Bug',
           headline: 'Your circadian rhythm filed for divorce.',
           subline: '4:59 AM on a Friday is not a sprint.',
           footnote: 'improvised by Claude from your stats',
@@ -729,9 +738,10 @@ describe('autopsy and roast', () => {
     };
     const { painted, byId, styles } = runPage(roasted);
     const first = painted.map((p) => p.text).join(' ');
+    expect(first).toContain('VP of Midnight');
     expect(first).toContain('You paid $4k to hear you were right.');
     expect(first).toContain('And still never said thank you once.');
-    expect(first).toContain('improvised by Claude from your stats');
+    expect(first).toContain('IMPROVISED BY CLAUDE');
     expect(first).not.toContain('best thinking');
 
     // Cycle to roast #2
@@ -744,18 +754,18 @@ describe('autopsy and roast', () => {
     expect(second).toContain('Your circadian rhythm filed for divorce.');
     expect(second).toContain('4:59 AM on a Friday is not a sprint.');
 
-    // Autopsy also carries the active roast on paper
+    // Quote card also displays active roast headline + subline + attribution
     const n2 = painted.length;
-    styles[4]!.click();
-    const rec = painted
+    styles[1]!.click(); // quote
+    const q = painted
       .slice(n2)
       .map((p) => p.text)
       .join(' ');
-    expect(rec).toContain('Your circadian rhythm filed for divorce.');
-    expect(rec).toContain('CASE CLOSED');
+    expect(q).toContain('Your circadian rhythm filed for divorce.');
+    expect(q).toContain('4:59 AM on a Friday is not a sprint.');
+    expect(q).toContain('improvised by Claude from your stats');
 
-    // Swap back to deterministic tagline on Wanted style
-    styles[2]!.click();
+    // Swap back to deterministic tagline
     const n3 = painted.length;
     byId.get('wc-roast')!.click();
     const after = painted

@@ -32,9 +32,10 @@ const JUNK_SUFFIXES = [
 /** True when a cwd is an automated probe / harness / throwaway, not real user work. */
 export function isJunkCwd(cwd: string | undefined): boolean {
   if (!cwd) return false; // unknown cwd is kept — it's real work we just can't place
-  if (JUNK_SUBSTRINGS.some((s) => cwd.includes(s))) return true;
-  if (JUNK_PREFIXES.some((p) => cwd.startsWith(p))) return true;
-  if (JUNK_SUFFIXES.some((s) => cwd.endsWith(s))) return true;
+  const posix = cwd.replace(/\\/g, '/'); // Windows transcripts keep native separators
+  if (JUNK_SUBSTRINGS.some((s) => posix.includes(s))) return true;
+  if (JUNK_PREFIXES.some((p) => posix.startsWith(p))) return true;
+  if (JUNK_SUFFIXES.some((s) => posix.endsWith(s))) return true;
   return false;
 }
 
@@ -42,9 +43,10 @@ export function isJunkCwd(cwd: string | undefined): boolean {
  *  `col` is the qualified cwd column (e.g. `s.cwd`). Emitted with a leading
  *  space and joined by AND so it can be appended straight onto a WHERE clause. */
 export function junkCwdSql(col: string): string {
+  const norm = `replace(${col}, char(92), '/')`;
   const clauses: string[] = [];
-  for (const s of JUNK_SUBSTRINGS) clauses.push(`${col} NOT LIKE '%' || '${s}' || '%'`);
-  for (const p of JUNK_PREFIXES) clauses.push(`${col} NOT LIKE '${p}' || '%'`);
-  for (const s of JUNK_SUFFIXES) clauses.push(`${col} NOT LIKE '%' || '${s}'`);
+  for (const s of JUNK_SUBSTRINGS) clauses.push(`${norm} NOT LIKE '%' || '${s}' || '%'`);
+  for (const p of JUNK_PREFIXES) clauses.push(`${norm} NOT LIKE '${p}' || '%'`);
+  for (const s of JUNK_SUFFIXES) clauses.push(`${norm} NOT LIKE '%' || '${s}'`);
   return clauses.map((c) => ` AND ${c}`).join('');
 }

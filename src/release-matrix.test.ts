@@ -107,6 +107,8 @@ describe('npm packaging (@nicknisi/sessions)', () => {
   test('workflow stages and publishes @nicknisi/sessions with provenance', () => {
     expect(workflow).toContain('publish-npm:');
     expect(workflow).toContain('bun scripts/stage-npm-packages.ts');
+    expect(workflow).toContain("HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}");
+    expect(workflow).toContain("if: ${{ env.HAS_NPM_TOKEN == 'true' }}");
     expect(workflow).toContain('--provenance --tag platform');
     expect(workflow).toContain('npm publish dist-npm/root --access public --provenance');
   });

@@ -86,6 +86,40 @@ describe('buildRoastPrompt', () => {
     expect(p).toContain('repo-1');
     expect(p).not.toContain('"cli"');
     expect(p).not.toContain('ClaudeProbe');
+
+    // wordOfYear matching a repo name, non-generic short commands, and dotted
+    // directory names never leak when redactNames is true.
+    const leaky: WrappedData = {
+      ...data,
+      projects: [{ name: 'acme-billing', tokens: 100, costUSD: 1, sessions: 5, share: 1 }],
+      wordOfYear: { word: 'acme-billing', count: 50, sessions: 5, runnersUp: [] },
+      content: {
+        ...data.content!,
+        topFiles: [{ name: 'v1.2/Makefile', sessions: 12 }],
+        prompts: {
+          totalUser: 100,
+          oneWord: 40,
+          cavemanUnder15: 40,
+          wallOver2k: 2,
+          allCapsRage: 1,
+          multiQ: 2,
+          broDude: 3,
+          sorryAfterEsc: 0,
+          swearsShort: 0,
+          nightSwearRate: null,
+          daySwearRate: null,
+          topCaveman: [
+            { text: 'continue', count: 20 },
+            { text: 'acme-billing', count: 15 },
+          ],
+        },
+      },
+    };
+    const pLeaky = buildRoastPrompt(leaky, { redactNames: true });
+    expect(pLeaky).not.toContain('acme-billing');
+    expect(pLeaky).not.toContain('Makefile');
+    expect(pLeaky).toContain('*(no ext)');
+    expect(pLeaky).toContain('"continue"');
   });
 
   test('reveals repo names only when redactNames is false and includes expanded stats', () => {

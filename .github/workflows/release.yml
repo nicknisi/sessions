@@ -156,6 +156,8 @@ jobs:
   publish-npm:
     needs: [release-please, build]
     runs-on: ubuntu-latest
+    env:
+      HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
     permissions:
       contents: read
       id-token: write
@@ -183,7 +185,7 @@ jobs:
         run: bun scripts/stage-npm-packages.ts --version "${{ needs.release-please.outputs.tag_name }}" --artifacts dist-release --out dist-npm
 
       - name: Publish @nicknisi/sessions to npm
-        if: ${{ env.NODE_AUTH_TOKEN != '' }}
+        if: ${{ env.HAS_NPM_TOKEN == 'true' }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |

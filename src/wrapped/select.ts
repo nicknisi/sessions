@@ -70,7 +70,7 @@ export function buildCandidates(
         score: 0.58 + 0.4 * sat(th.calledUgly, 40),
         stat: {
           big: fmtInt(th.calledUgly),
-          label: 'times it called its own code ugly and still gave it to you',
+          label: 'sessions where it called its own code ugly and still gave it to you',
           sub: 'it has standards. you just don’t hear them until the thinking block leaks.',
         },
       });
@@ -81,7 +81,7 @@ export function buildCandidates(
         score: 0.45 + 0.42 * sat(th.secretOops, 60),
         stat: {
           big: fmtInt(th.secretOops),
-          label: 'times it quietly thought "oops" in private reasoning',
+          label: 'sessions where it quietly thought "oops" in private reasoning',
           sub: 'it knows. it has always known. it keeps answering because the invoice clears.',
         },
       });
@@ -103,7 +103,7 @@ export function buildCandidates(
         score: 0.45 + 0.4 * sat(th.sensedFrustration, 30),
         stat: {
           big: fmtInt(th.sensedFrustration),
-          label: 'times it sensed you losing it in its private notes',
+          label: 'sessions where it sensed you losing it in its private notes',
           sub:
             th.feltStuck >= 10
               ? `plus ${fmtInt(th.feltStuck)} sessions quietly stuck while pretending to know`
@@ -178,7 +178,7 @@ export function buildCandidates(
       stat: {
         big: fmtInt(sa.dispatches),
         label: 'subagents dispatched like unpaid interns',
-        sub: `${Math.round(sa.shareOfReplies * 100)}% of replies never reported back. you do not know what they did. you just told another one "continue."`,
+        sub: `${Math.round(sa.shareOfReplies * 100)}% of observed replies came from subagents. you do not know what half of them did. you just told another one "continue."`,
       },
     });
   }
@@ -190,7 +190,7 @@ export function buildCandidates(
       stat: {
         big: `${par.twoPlusHours.toFixed(1)}h`,
         label: 'running 2+ active sessions in parallel',
-        sub: `${par.pctMultitasking}% of your year spent yelling at two different terminals and calling it multitasking`,
+        sub: `${par.pctMultitasking}% of your active time spent yelling at two different terminals and calling it multitasking`,
       },
     });
   }

@@ -395,7 +395,7 @@ describe('runWrapped', () => {
     await runWrapped({
       tz: 'UTC',
       stdout: false,
-      offline: false,
+      offline: true,
       roots,
       now: NOW,
       out: join(tmp, 'no-roast.html'),

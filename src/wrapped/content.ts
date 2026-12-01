@@ -11,7 +11,7 @@ import { z } from 'zod';
 import { getIndexDb } from '../cache.ts';
 import { significanceScore, isTrivia, hasArtifact } from '../significance.ts';
 import { resolveProject } from '../report/project.ts';
-import { localHour } from '../report/parsers/util.ts';
+import { localDate, localHour } from '../report/parsers/util.ts';
 import { junkCwdSql } from './exclude.ts';
 import type {
   PhraseStat,
@@ -243,14 +243,14 @@ export function minePromptHabits(texts: { text: string; startedAt?: string }[], 
     const len = raw.length;
     const lo = raw.toLowerCase();
 
-    if (len <= 15) {
-      const norm = lo.replace(/[.!?]+$/g, '').trim();
-      if (norm && !norm.startsWith('/') && !HARNESS_SHORT_NOISE.has(norm)) {
-        cavemanUnder15++;
-        if (norm.length >= 2) lazyCounts.set(norm, (lazyCounts.get(norm) ?? 0) + 1);
-      }
+    const normShort = len <= 20 ? lo.replace(/[.!?]+$/g, '').trim() : '';
+    const isShortNoise =
+      !normShort || normShort.startsWith('/') || HARNESS_SHORT_NOISE.has(normShort) || raw.includes('```');
+    if (len <= 15 && !isShortNoise) {
+      cavemanUnder15++;
+      if (normShort.length >= 2) lazyCounts.set(normShort, (lazyCounts.get(normShort) ?? 0) + 1);
     }
-    if (!/\s/.test(raw) && !raw.startsWith('/') && len >= 2 && len <= 20) oneWord++;
+    if (!/\s/.test(raw) && !isShortNoise && len >= 2 && len <= 20) oneWord++;
     if (len >= 2000) wallOver2k++;
 
     // ALL-CAPS rage: exclude code fences, env assignments (=), and paths (/).
@@ -497,9 +497,11 @@ export async function computeContentStats(opts: ContentOptions): Promise<
   const assistant = mono.find((r) => r.role === 'assistant');
 
   // Vocabulary + prompt-habit mining over genuine user prompts in one scan.
+  // Note: message_fts does not store per-prompt timestamps, so we omit
+  // startedAt here rather than misattributing session start times to mid-session prompts.
   const userTexts = db
-    .query<{ text: string; file_path: string; started_at: string }, SqlParams>(
-      `SELECT m.text AS text, m.file_path AS file_path, s.started_at AS started_at
+    .query<{ text: string; file_path: string }, SqlParams>(
+      `SELECT m.text AS text, m.file_path AS file_path
        FROM message_fts m JOIN sessions s ON s.file_path = m.file_path
        WHERE ${PERIOD_WHERE}${toolWhere} AND m.role = 'user' AND m.msg_index >= 0`,
     )
@@ -509,7 +511,7 @@ export async function computeContentStats(opts: ContentOptions): Promise<
     5,
   );
   const minedPrompts = minePromptHabits(
-    userTexts.map((r) => ({ text: r.text, startedAt: r.started_at })),
+    userTexts.map((r) => ({ text: r.text })),
     opts.tz ?? 'UTC',
   );
 
@@ -599,7 +601,9 @@ export async function computeContentStats(opts: ContentOptions): Promise<
 
     if (r.started_at) {
       const ms = Date.parse(r.started_at);
-      if (!Number.isNaN(ms)) timeline.push({ tool: r.tool, proj: projName, ms, day: r.started_at.slice(0, 10) });
+      if (!Number.isNaN(ms)) {
+        timeline.push({ tool: r.tool, proj: projName, ms, day: localDate(r.started_at, opts.tz ?? 'UTC') });
+      }
     }
 
     const scorable = {
@@ -615,21 +619,21 @@ export async function computeContentStats(opts: ContentOptions): Promise<
   }
 
   // Tool infidelity: switching to a different agent on the same project within 15 min.
+  // Track the previous session per project so interleaved work on another repo does not mask a switch.
   timeline.sort((a, b) => a.ms - b.ms);
   let within15m = 0;
   const dayTools = new Map<string, Set<string>>();
-  for (let i = 0; i < timeline.length; i++) {
-    const cur = timeline[i]!;
+  const prevByProject = new Map<string, { tool: string; ms: number }>();
+  for (const cur of timeline) {
     let set = dayTools.get(cur.day);
     if (!set) {
       set = new Set();
       dayTools.set(cur.day, set);
     }
     set.add(cur.tool);
-    if (i > 0) {
-      const prev = timeline[i - 1]!;
-      if (prev.tool !== cur.tool && prev.proj === cur.proj && cur.ms - prev.ms <= 15 * 60_000) within15m++;
-    }
+    const prev = prevByProject.get(cur.proj);
+    if (prev && prev.tool !== cur.tool && cur.ms - prev.ms <= 15 * 60_000) within15m++;
+    prevByProject.set(cur.proj, { tool: cur.tool, ms: cur.ms });
   }
   let twoTimingDays = 0;
   for (const set of dayTools.values()) if (set.size >= 2) twoTimingDays++;

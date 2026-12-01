@@ -431,7 +431,7 @@ Cost is estimated from [LiteLLM](https://github.com/BerriAI/litellm) pricing dat
 
 ## Wrapped
 
-`sessions wrapped` turns your year of AI coding into a scroll-through story and opens it in your browser: hidden `<thinking>` confessions behind your back, your beg-to-thank ratio and Irish goodbye rate, 15-minute rebounds between rival agents, caveman one-word commands vs wall-of-text manifestos, tokens, estimated API-rate spend, streaks, rhythm, and your coding personality. On the share slide, flip between **5 procedural Canvas card styles** (**Roast Poster**, **HR PIP**, **Wanted**, **Black Box**, and **Autopsy**) at uncropped **4:5 Feed** (`1080×1350`, default), **16:9 X**, **1.91:1 LinkedIn**, or **9:16 Story** sizes, in six OKLCH accents, and cycle through all generated AI roasts on any card style. **Stealth Mode** is ON by default for exported PNGs and captions (hiding private repo and file names behind NDA redaction bars with a 1-click reveal toggle). Every image carries `npx @nicknisi/sessions wrapped` so anyone who sees it can run their own.
+`sessions wrapped` turns your year of AI coding into a scroll-through story and opens it in your browser: hidden `<thinking>` confessions behind your back, your beg-to-thank ratio and Irish goodbye rate, 15-minute rebounds between rival agents, caveman one-word commands vs wall-of-text manifestos, tokens, estimated API-rate spend, streaks, rhythm, and your coding personality. On the share slide, flip between **5 tactile Canvas card styles** (**Collage**, **Quote**, **Partner**, **HR PIP**, and **Black Box**) at uncropped **4:5 Feed** (`1080×1350`, default), **16:9 X**, **1.91:1 LinkedIn**, or **9:16 Story** sizes, in six colorways, and cycle through all generated AI roasts on any card style. **Stealth Mode** is ON by default for exported PNGs and captions (hiding private repo and file names behind NDA redaction bars with a 1-click reveal toggle). Every image carries `npx @nicknisi/sessions wrapped` so anyone who sees it can run their own.
 
 No install needed (macOS, Linux, and Windows):
 
@@ -451,15 +451,16 @@ With `sessions` installed:
 
 ```sh
 sessions wrapped                     # this year, fast AI verdict on by default (<=25s, fails open)
-sessions wrapped --no-roast          # purely offline deterministic slides
+sessions wrapped --no-roast          # deterministic slides without an AI roast
+sessions wrapped --offline           # purely offline (skips AI roast and pricing refresh)
 sessions wrapped --no-stealth        # include real repo/file names on share cards and roast digest
-sessions wrapped --full              # open on every slide instead of the short reel
+sessions wrapped --reel              # open on the condensed highlight reel instead of every slide
 sessions wrapped --year 2025         # a past calendar year
 sessions wrapped --stdout            # the underlying JSON, for piping
 sessions wrapped --extras roast.json # inject your own extra slides
 ```
 
-Before the browser opens, a screenshot-sized summary card prints in the terminal right away (~3s on a warm cache). The page then opens as a **short reel** of the best slides that you tap, click, scroll, or arrow through like stories. The rest of the deck is one button away on the share slide ("the full cut"), or open on it with `--full`.
+Before the browser opens, a screenshot-sized summary card prints in the terminal right away (~3s on a warm cache). The page opens with the full story deck ready to tap, click, scroll, or arrow through like stories (pass `--reel` if you want the condensed highlight cut).
 
 The fun slides are **dynamically selected**: every candidate stat is scored for how notable it is in _your_ data, and only the top ones render — a daylight coder never sees a 3 AM slide. Everything is computed locally (event logs + the search index); nothing leaves your machine. Because AI tools prune old transcripts, the page discloses when its data starts if that's later than January 1. Token and cost math match `sessions report` exactly.
 

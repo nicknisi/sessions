@@ -19,11 +19,12 @@ describe('isJunkCwd', () => {
     expect(isJunkCwd('/tmp/test4')).toBe(true);
     expect(isJunkCwd('/Users/nick/Library/Application Support/CodexBar/ClaudeProbe')).toBe(true);
     expect(isJunkCwd('/Users/nick/.pi/agent/subagent-worktrees/abc-123')).toBe(true);
+    expect(isJunkCwd('C:\\Users\\nick\\.pi\\agent\\subagent-worktrees\\abc-123')).toBe(true);
   });
 
   test('junkCwdSql produces NOT LIKE clauses for the qualified column', () => {
     const sql = junkCwdSql('s.cwd');
-    expect(sql).toContain('s.cwd NOT LIKE');
+    expect(sql).toContain("replace(s.cwd, char(92), '/') NOT LIKE");
     expect(sql).toContain('/var/folders/');
     expect(sql).toContain('/private/tmp/');
     expect(sql).toContain('/ClaudeProbe');
