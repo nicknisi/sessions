@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.35.1](https://github.com/nicknisi/sessions/compare/v1.35.0...v1.35.1) (2026-12-01)
+
+
+### Performance Improvements
+
+* **index:** collect garbage after each transcript over 64 MB ([#122](https://github.com/nicknisi/sessions/issues/122)) ([240b708](https://github.com/nicknisi/sessions/commit/240b708555a2d7cdd9b8f197f3fa9ab669cb7672))
+
 ## [1.35.0](https://github.com/nicknisi/sessions/compare/v1.34.1...v1.35.0) (2026-12-01)
 
 
