@@ -1,45 +1,21 @@
 ---
 /**
- * Four cards from `sessions wrapped`, in the deck's own grammar: a radial wash
- * of the accent up from the bottom edge, an outlined numeral echoing behind the
- * headline, a mono kicker, and display type at the scale the real deck runs it.
+ * Four sample cards from `sessions wrapped`, in the redesigned Braun Swiss x
+ * Hardware + Zine Censor Bars grammar: exposed chassis rules, corner
+ * registration pins, tactile 3D mechanical keycaps, recessed OLED readouts,
+ * dual cassette tape reels, and tilted Sharpie censor bars for Stealth Mode.
  *
- * The strip stays DARK in both site themes, on purpose. The wrapped page
- * commits to dark — it is a mood, and it has no light deck — so rendering these
- * cards light when the site is light would misrepresent the artifact. The card
- * ground is pinned here rather than inherited.
+ * The strip showcases all three exported hardware finishes (Bone Chassis,
+ * Anodized Slate Dark, and Signal Invert) regardless of the site's light/dark
+ * theme so the specimen faithfully reflects the real shareable PNGs.
  *
- * Every figure is invented; the caption says so.
+ * Every figure and quote is invented; the caption says so.
  */
-const CARDS = [
-  {
-    kicker: 'Tokens',
-    echo: '1.24B',
-    headline: ['1.24', 'billion', 'tokens'],
-    note: "that's the Voyager 1 record, transmitted 380 times",
-    foot: 'across claude · codex · pi · opencode',
-  },
-  {
-    kicker: 'The receipt',
-    echo: '$412',
-    headline: ['$412.68', 'at API', 'rates'],
-    note: 'about 68 oat-milk lattes',
-    foot: 'estimated from LiteLLM pricing · not a bill',
-  },
-  {
-    kicker: 'Most said',
-    echo: '47',
-    headline: ["“You're", 'absolutely', 'right”'],
-    note: '47 times · your record was 6 in one session',
-    foot: 'mined from what you actually said to each other',
-  },
-  {
-    kicker: 'Your type',
-    echo: 'IV',
-    headline: ['The', 'night', 'refactorer'],
-    note: 'nocturnal · high-interrupt · one-repo-at-a-time',
-    foot: 'built from three behavioural axes, evidence on the card',
-  },
+const KEYS = [
+  { legend: 'ESC', count: '412x', sub: 'INTERRUPTED 412x', hi: true },
+  { legend: 'CONTINUE', count: '389x', sub: 'MASHED 389x', hi: false },
+  { legend: 'FIX IT', count: '144x', sub: 'BARKED 144x', hi: false },
+  { legend: 'COMMIT', count: '96x', sub: 'DEMANDED 96x', hi: false },
 ];
 ---
 
@@ -49,80 +25,542 @@ const CARDS = [
     role="group"
     aria-label="Four sample cards from sessions wrapped"
   >
-    {
-      CARDS.map(card => (
-        <article class="card relative flex aspect-[3/4] w-[280px] flex-none snap-start flex-col justify-end overflow-hidden rounded-card p-6 max-[560px]:w-[236px]">
-          <span class="echo" aria-hidden="true">
-            {card.echo}
-          </span>
-          <div class="relative">
-            <p class="kicker">{card.kicker}</p>
-            <h3 class="deck-display text-[clamp(26px,4.4vw,34px)]">
-              {card.headline.map(line => (
-                <span class="block">{line}</span>
-              ))}
-            </h3>
-            <p class="mt-3 text-[13px] leading-[1.45] text-[oklch(72%_0_0)]">{card.note}</p>
-            <p class="mt-3 font-mono text-[10px] leading-[1.5] text-[oklch(52%_0_0)]">{card.foot}</p>
+    {/* 1. Spec Sheet — Bone Chassis */}
+    <article class="hw-card hw-bone">
+      <i class="pin tl" aria-hidden="true"></i>
+      <i class="pin tr" aria-hidden="true"></i>
+      <i class="pin bl" aria-hidden="true"></i>
+      <i class="pin br" aria-hidden="true"></i>
+
+      <header class="hw-head">
+        <span>SESSIONS // 2026</span>
+        <span class="hw-badge">OP-26</span>
+      </header>
+
+      <div class="hw-body">
+        <div class="hw-sec">
+          <div class="hw-lbl">01 / TOTAL SESSIONS</div>
+          <div class="hw-big">2,847</div>
+          <div class="hw-sub">$4,218 API VALUE · 1.24B TOKENS</div>
+        </div>
+
+        <div class="hw-sec">
+          <div class="hw-lbl">02 / TOP 4 COMMAND SWITCHES</div>
+          <div class="mini-grid">
+            {
+              KEYS.map(k => (
+                <div class:list={['mini-key', k.hi && 'hi']}>
+                  <span class="mk-leg">{k.legend}</span>
+                  <span class="mk-cnt">{k.count}</span>
+                </div>
+              ))
+            }
           </div>
-        </article>
-      ))
-    }
+        </div>
+
+        <div class="oled">
+          <div class="oled-k">VERDICT // IMPROVISED BY CLAUDE</div>
+          <p class="oled-t">You treated 3 AM like a feature flag and shipped yourself.</p>
+        </div>
+      </div>
+
+      <footer class="hw-foot">
+        <span>npx @nicknisi/sessions wrapped</span>
+        <span>sessions.engineering</span>
+      </footer>
+    </article>
+
+    {/* 2. Caught On Tape — Anodized Slate Dark + Zine Censor Bar */}
+    <article class="hw-card hw-slate">
+      <i class="pin tl" aria-hidden="true"></i>
+      <i class="pin tr" aria-hidden="true"></i>
+      <i class="pin bl" aria-hidden="true"></i>
+      <i class="pin br" aria-hidden="true"></i>
+
+      <header class="hw-head">
+        <span>CAUGHT ON TAPE // VERBATIM</span>
+        <span class="hw-dot">● PLAYBACK</span>
+      </header>
+
+      <div class="hw-body">
+        <div class="tape-box" aria-hidden="true">
+          <span class="tape-reel"></span>
+          <span class="tape-mid">PLAYBACK · LOCAL</span>
+          <span class="tape-reel"></span>
+        </div>
+
+        <div class="q-rail">
+          <div class="hw-lbl">ACTUALLY TYPED BY YOU</div>
+          <p class="q-txt">
+            “just fix the tests in <span class="censor" aria-label="redacted repo">REDACTED</span> and stop apologizing”
+          </p>
+        </div>
+
+        <div class="oled">
+          <div class="oled-k">OVERHEARD IN HIDDEN &lt;THINKING&gt;</div>
+          <p class="oled-q">“The user is getting impatient; this is ugly, shipping anyway.”</p>
+        </div>
+      </div>
+
+      <footer class="hw-foot">
+        <span>100% LOCAL</span>
+        <span>npx @nicknisi/sessions wrapped</span>
+      </footer>
+    </article>
+
+    {/* 3. 4-Key Macro Pad — Bone Chassis */}
+    <article class="hw-card hw-bone">
+      <i class="pin tl" aria-hidden="true"></i>
+      <i class="pin tr" aria-hidden="true"></i>
+      <i class="pin bl" aria-hidden="true"></i>
+      <i class="pin br" aria-hidden="true"></i>
+
+      <header class="hw-head">
+        <span>OP-4 // MACRO PAD</span>
+        <span class="hw-badge">4 SWITCHES</span>
+      </header>
+
+      <div class="hw-body">
+        <p class="pad-title">You turned frontier AI into a four-button soundboard.</p>
+
+        <div class="pad-tray">
+          {
+            KEYS.map(k => (
+              <div class:list={['keycap', k.hi && 'hi']}>
+                <span class="kc-leg">{k.legend}</span>
+                <span class="kc-sub">{k.sub}</span>
+              </div>
+            ))
+          }
+        </div>
+
+        <p class="pad-note">Every other key on your laptop was strictly decorative.</p>
+      </div>
+
+      <footer class="hw-foot">
+        <span>npx @nicknisi/sessions wrapped</span>
+        <span>sessions.engineering</span>
+      </footer>
+    </article>
+
+    {/* 4. Year As A Movie Poster — Signal Invert */}
+    <article class="hw-card hw-signal">
+      <i class="pin tl" aria-hidden="true"></i>
+      <i class="pin tr" aria-hidden="true"></i>
+      <i class="pin bl" aria-hidden="true"></i>
+      <i class="pin br" aria-hidden="true"></i>
+
+      <header class="hw-head">
+        <span>ON THE FLY // FILM</span>
+        <span class="hw-badge">AI AWARD</span>
+      </header>
+
+      <div class="hw-body">
+        <div class="mv-dir">A 2026 TERMINAL PRODUCTION · 3:47 AM</div>
+        <h3 class="mv-title">EVERYTHING EVERYWHERE ALL ON MAIN</h3>
+
+        <div class="oled mv-box">
+          <div class="oled-k">★★★★★ “UNSUPERVISED MASTERPIECE”</div>
+          <p class="mv-quote">
+            “One developer, 2,847 sessions, 612 unpaid subagents, and a terminal that refused to close.”
+          </p>
+        </div>
+
+        <div class="mv-cast">STARRING: OPUS 4.6 · ESC KEY · 142 WORKTREES</div>
+      </div>
+
+      <footer class="hw-foot">
+        <span>STATS ONLY · CLAUDE</span>
+        <span>npx @nicknisi/sessions wrapped</span>
+      </footer>
+    </article>
   </div>
 
   <figcaption class="meta-label mt-3 normal-case">
-    Sample cards, invented for this page · the real deck picks its slides from your data
+    Sample cards, invented for this page · real decks mine your own quotes, keycaps, and eras locally (with Stealth censor bars on by default)
   </figcaption>
 </figure>
 
 <style>
-  /* The deck is dark in both site themes because the artifact is. Pinning the
-     ground here rather than inheriting it is the honest rendering. */
-  .card {
-    --card-bg: oklch(13% 0.01 280);
-    --card-ink: oklch(97% 0 0);
-    background:
-      radial-gradient(120% 90% at 50% 110%, color-mix(in oklch, var(--accent) 20%, transparent), transparent 62%),
-      var(--card-bg);
-    color: var(--card-ink);
-    border: 1px solid oklch(24% 0.01 280);
-  }
-
-  /* The deck's signature: the figure repeated as an outline behind itself,
-     rotated off-axis and bled past the corner. */
-  .echo {
-    position: absolute;
-    right: -6%;
-    bottom: -4%;
-    z-index: 0;
-    font-weight: 700;
-    font-size: 7.2rem;
-    line-height: 0.8;
-    letter-spacing: -0.04em;
-    color: transparent;
-    -webkit-text-stroke: 1.5px color-mix(in oklch, var(--accent) 42%, transparent);
-    rotate: -6deg;
-    white-space: nowrap;
-    user-select: none;
-    pointer-events: none;
-  }
-
-  .kicker {
-    margin: 0 0 10px;
-    font-family: var(--font-mono);
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.14em;
-    text-transform: uppercase;
-    color: var(--accent);
-  }
-
-  /* A scrollbar under a snap strip reads as chrome; the strip's own overflow
-     and the partially visible fourth card are the affordance. */
   .strip {
     scrollbar-width: none;
   }
   .strip::-webkit-scrollbar {
     display: none;
+  }
+
+  .hw-card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    flex: none;
+    width: 288px;
+    aspect-ratio: 4 / 5;
+    scroll-snap-align: start;
+    border-radius: 12px;
+    padding: 15px 16px 12px;
+    border: 1.5px solid var(--c-rule);
+    background: var(--c-bg);
+    color: var(--c-ink);
+    font-family: var(--font-sans);
+    overflow: hidden;
+    box-shadow: 0 12px 30px oklch(0% 0 0 / 0.22);
+  }
+  @media (max-width: 560px) {
+    .hw-card {
+      width: 256px;
+      padding: 13px 14px 10px;
+    }
+  }
+
+  /* Three authentic export finishes matching src/wrapped/html.ts */
+  .hw-bone {
+    --c-bg: #f4f1ea;
+    --c-panel: #ece8de;
+    --c-ink: #121210;
+    --c-muted: #5c5a52;
+    --c-rule: #d0cbc0;
+    --c-accent: #ff4500;
+    --c-screen: #141517;
+    --c-screen-ink: #f4f1ea;
+    --c-screen-hi: #ff6a2b;
+    --c-key: #ffffff;
+    --c-key-sh: #c9c3b6;
+  }
+  .hw-slate {
+    --c-bg: #18191c;
+    --c-panel: #222429;
+    --c-ink: #f4f1ea;
+    --c-muted: #98989f;
+    --c-rule: #343740;
+    --c-accent: #ff5a1f;
+    --c-screen: #0b0c0e;
+    --c-screen-ink: #f4f1ea;
+    --c-screen-hi: #ff6a2b;
+    --c-key: #282b31;
+    --c-key-sh: #0c0d10;
+  }
+  .hw-signal {
+    --c-bg: #ff4500;
+    --c-panel: #e63e00;
+    --c-ink: #121210;
+    --c-muted: #421300;
+    --c-rule: #121210;
+    --c-accent: #121210;
+    --c-screen: #121210;
+    --c-screen-ink: #f4f1ea;
+    --c-screen-hi: #ff6a2b;
+    --c-key: #121210;
+    --c-key-sh: #000000;
+  }
+
+  .pin {
+    position: absolute;
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background: var(--c-rule);
+  }
+  .pin.tl {
+    top: 7px;
+    left: 7px;
+  }
+  .pin.tr {
+    top: 7px;
+    right: 7px;
+  }
+  .pin.bl {
+    bottom: 7px;
+    left: 7px;
+  }
+  .pin.br {
+    bottom: 7px;
+    right: 7px;
+  }
+
+  .hw-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    padding-bottom: 8px;
+    margin-bottom: 10px;
+    border-bottom: 1.5px solid var(--c-rule);
+    font-family: var(--font-mono);
+    font-size: 8.5px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: var(--c-muted);
+    white-space: nowrap;
+  }
+  .hw-badge {
+    padding: 1px 5px;
+    border-radius: 3px;
+    background: var(--c-ink);
+    color: var(--c-bg);
+    font-size: 8px;
+  }
+  .hw-dot {
+    color: var(--c-accent);
+  }
+
+  .hw-body {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    gap: 9px;
+  }
+
+  .hw-sec {
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--c-rule);
+  }
+  .hw-lbl {
+    font-family: var(--font-mono);
+    font-size: 8px;
+    font-weight: 700;
+    letter-spacing: 0.09em;
+    color: var(--c-muted);
+    margin-bottom: 4px;
+  }
+  .hw-big {
+    font-size: 40px;
+    font-weight: 700;
+    line-height: 0.94;
+    letter-spacing: -0.04em;
+    font-variant-numeric: tabular-nums;
+    color: var(--c-ink);
+  }
+  .hw-sub {
+    margin-top: 4px;
+    font-family: var(--font-mono);
+    font-size: 8.5px;
+    font-weight: 700;
+    color: var(--c-muted);
+  }
+
+  .mini-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 5px;
+  }
+  .mini-key {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 5px 7px;
+    border-radius: 5px;
+    background: var(--c-key);
+    border: 1px solid var(--c-rule);
+    box-shadow: 0 2px 0 var(--c-key-sh);
+    font-family: var(--font-mono);
+  }
+  .mini-key.hi {
+    background: var(--c-accent);
+    border-color: var(--c-accent);
+    box-shadow: 0 2px 0 #a32c00;
+    color: #fff;
+  }
+  .mk-leg {
+    font-size: 9px;
+    font-weight: 700;
+  }
+  .mk-cnt {
+    font-size: 8px;
+    opacity: 0.8;
+  }
+
+  .oled {
+    margin-top: auto;
+    padding: 9px 10px;
+    border-radius: 7px;
+    background: var(--c-screen);
+    color: var(--c-screen-ink);
+    border: 1px solid oklch(100% 0 0 / 0.08);
+  }
+  .oled-k {
+    font-family: var(--font-mono);
+    font-size: 7.5px;
+    font-weight: 700;
+    letter-spacing: 0.09em;
+    color: var(--c-screen-hi);
+    margin-bottom: 4px;
+  }
+  .oled-t {
+    margin: 0;
+    font-size: 12px;
+    font-weight: 700;
+    line-height: 1.28;
+    letter-spacing: -0.015em;
+  }
+  .oled-q {
+    margin: 0;
+    font-family: Georgia, serif;
+    font-style: italic;
+    font-size: 11px;
+    line-height: 1.38;
+    color: #d8d5cd;
+  }
+
+  /* Caught on Tape deck + Zine censor bar */
+  .tape-box {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 13px 16px;
+    border-radius: 7px;
+    background: var(--c-screen);
+    border: 1px solid var(--c-rule);
+  }
+  .tape-reel {
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    border: 2px solid var(--c-screen-hi);
+    position: relative;
+  }
+  .tape-reel::after {
+    content: '';
+    position: absolute;
+    inset: 6px;
+    border-radius: 50%;
+    background: var(--c-screen-hi);
+  }
+  .tape-mid {
+    font-family: var(--font-mono);
+    font-size: 8px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    color: var(--c-screen-hi);
+  }
+  .q-rail {
+    margin: auto 0;
+    border-left: 3px solid var(--c-accent);
+    padding: 4px 0 4px 11px;
+  }
+  .q-txt {
+    margin: 0;
+    font-size: 17.5px;
+    font-weight: 700;
+    line-height: 1.24;
+    letter-spacing: -0.025em;
+  }
+  .censor {
+    display: inline-block;
+    padding: 0 5px;
+    background: #0b0c0e;
+    color: #ff6a2b;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    transform: rotate(-1.5deg);
+    border-radius: 2px;
+    vertical-align: 1px;
+  }
+
+  /* 4-Key Macro Pad */
+  .pad-title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+    line-height: 1.18;
+    letter-spacing: -0.025em;
+  }
+  .pad-tray {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    padding: 10px;
+    border-radius: 9px;
+    background: var(--c-screen);
+    border: 1.5px solid var(--c-rule);
+  }
+  .keycap {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    min-height: 56px;
+    padding: 8px 9px;
+    border-radius: 6px;
+    background: var(--c-key);
+    color: #121210;
+    box-shadow: 0 4px 0 var(--c-key-sh);
+  }
+  .keycap.hi {
+    background: var(--c-accent);
+    color: #fff;
+    box-shadow: 0 4px 0 #a32c00;
+  }
+  .kc-leg {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+  .kc-sub {
+    font-family: var(--font-mono);
+    font-size: 7.5px;
+    font-weight: 700;
+    opacity: 0.72;
+  }
+  .pad-note {
+    margin: auto 0 0;
+    font-family: var(--font-mono);
+    font-size: 9px;
+    line-height: 1.4;
+    color: var(--c-muted);
+  }
+
+  /* Signal Invert Movie Poster */
+  .mv-dir {
+    font-family: var(--font-mono);
+    font-size: 7.5px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    color: var(--c-ink);
+  }
+  .mv-title {
+    margin: 0;
+    font-size: 24px;
+    font-weight: 700;
+    line-height: 0.96;
+    letter-spacing: -0.035em;
+    color: var(--c-ink);
+  }
+  .mv-box {
+    margin-top: 2px;
+  }
+  .mv-quote {
+    margin: 0;
+    font-family: Georgia, serif;
+    font-style: italic;
+    font-size: 11px;
+    line-height: 1.38;
+    color: #f4f1ea;
+  }
+  .mv-cast {
+    margin-top: auto;
+    font-family: var(--font-mono);
+    font-size: 7.5px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    color: var(--c-muted);
+  }
+
+  .hw-foot {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    margin-top: 9px;
+    padding-top: 7px;
+    border-top: 1.5px solid var(--c-rule);
+    font-family: var(--font-mono);
+    font-size: 7.5px;
+    font-weight: 700;
+    color: var(--c-muted);
+    white-space: nowrap;
   }
 </style>

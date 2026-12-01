@@ -35,6 +35,18 @@ brew tap nicknisi/formulae
 brew install sessions
 ```
 
+### npm (macOS, Linux, Windows)
+
+```sh
+npm install -g @nicknisi/sessions
+```
+
+Or run one-off without installing:
+
+```sh
+npx @nicknisi/sessions wrapped
+```
+
 ### From source
 
 ```sh
