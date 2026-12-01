@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.35.0](https://github.com/nicknisi/sessions/compare/v1.34.1...v1.35.0) (2026-12-01)
+
+
+### Features
+
+* **index:** `SESSIONS_REFRESH=external` and a refresh-only `sessions index` ([#123](https://github.com/nicknisi/sessions/issues/123)) ([b2fe473](https://github.com/nicknisi/sessions/commit/b2fe473ad5320b13fb4b678103802f7643845ee6))
+* **wrapped:** npx entry, unhinged AI roasts, deeper local signals, and 5 share card styles ([#127](https://github.com/nicknisi/sessions/issues/127)) ([4e1b13a](https://github.com/nicknisi/sessions/commit/4e1b13a5b57a6faebbc582b8181be70599f3d41a))
+
+
+### Bug Fixes
+
+* **pi:** read oh-my-pi titles and its line-2 session header ([#121](https://github.com/nicknisi/sessions/issues/121)) ([8d53d46](https://github.com/nicknisi/sessions/commit/8d53d46881f056e69c9451dfaf9eb76b94cd8a37))
+* **report:** skip Pi faux test provider and refine share card cost label ([#125](https://github.com/nicknisi/sessions/issues/125)) ([81120bb](https://github.com/nicknisi/sessions/commit/81120bb2347b383c03df5eb64fd10bdf4a33c066))
+
 ## [1.34.1](https://github.com/nicknisi/sessions/compare/v1.34.0...v1.34.1) (2026-11-16)
 
 
