@@ -1,14 +1,15 @@
 import { describe, test, expect } from 'bun:test';
 import { join } from 'node:path';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
 import {
   buildPlatformManifest,
   buildRootManifest,
   NPM_PLATFORMS,
   stageNpmPackages,
 } from '../scripts/stage-npm-packages.ts';
-import { isOneOffNpxRun, resolveNativeBinary } from '../npm/bin/sessions.mjs';
+import { isDirectRun, isOneOffNpxRun, resolveNativeBinary } from '../npm/bin/sessions.mjs';
 
 // Guards the release build matrix so a target or artifact name can never
 // silently drop or drift. mise's `github:` backend selects an asset by the
@@ -104,13 +105,38 @@ describe('curl one-liner', () => {
 });
 
 describe('npm packaging (@nicknisi/sessions)', () => {
-  test('workflow stages and publishes @nicknisi/sessions with provenance', () => {
+  test('workflow stages and publishes @nicknisi/sessions via npm OIDC trusted publishing', () => {
     expect(workflow).toContain('publish-npm:');
+    expect(workflow).toContain('id-token: write');
+    expect(workflow).toContain('node-version: 24');
+    expect(workflow).not.toContain('secrets.NPM_TOKEN');
+    expect(workflow).not.toContain('NODE_AUTH_TOKEN');
+    expect(workflow).not.toContain('registry-url:');
     expect(workflow).toContain('bun scripts/stage-npm-packages.ts');
-    expect(workflow).toContain("HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}");
-    expect(workflow).toContain("if: ${{ env.HAS_NPM_TOKEN == 'true' }}");
     expect(workflow).toContain('--provenance --tag platform');
     expect(workflow).toContain('npm publish ./dist-npm/root --access public --provenance');
+
+    const setup = readFileSync(join(import.meta.dir, '..', 'scripts', 'setup-trusted-publishing.sh'), 'utf8');
+    expect(setup).toContain('PKG="@nicknisi/sessions"');
+    expect(setup).toContain('REPO="nicknisi/sessions"');
+    expect(setup).toContain('WORKFLOW="release.yml"');
+    expect(setup).toContain('npm trust github "$PKG" --file "$WORKFLOW" --repo "$REPO" --allow-publish --yes');
+  });
+
+  test('launcher detects direct execution through node_modules/.bin symlinks', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'sessions-bin-link-'));
+    try {
+      const realFile = join(tmp, 'sessions.mjs');
+      const linkFile = join(tmp, 'sessions');
+      writeFileSync(realFile, '#!/usr/bin/env node\n');
+      symlinkSync(realFile, linkFile);
+      const url = pathToFileURL(realFile).href;
+      expect(isDirectRun(realFile, url)).toBe(true);
+      expect(isDirectRun(linkFile, url)).toBe(true);
+      expect(isDirectRun(join(tmp, 'other.mjs'), url)).toBe(false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   test('root manifest uses zero-postinstall optionalDependencies aliases for all 5 platforms', () => {

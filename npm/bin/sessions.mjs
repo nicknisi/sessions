@@ -4,7 +4,7 @@
 // optionalDependencies and execs it with inherited stdio.
 
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import process from 'node:process';
@@ -106,6 +106,18 @@ function main() {
   });
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Resolve symlinks so `npx`/`bunx`/`pnpm dlx` invocations through
+// `node_modules/.bin/sessions` still detect direct execution.
+export function isDirectRun(argv1 = process.argv[1], metaUrl = import.meta.url) {
+  if (!argv1) return false;
+  const selfPath = fileURLToPath(metaUrl);
+  try {
+    return realpathSync(argv1) === realpathSync(selfPath);
+  } catch {
+    return path.resolve(argv1) === path.resolve(selfPath);
+  }
+}
+
+if (isDirectRun()) {
   main();
 }
