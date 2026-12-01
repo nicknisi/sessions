@@ -1309,7 +1309,7 @@ ${h2('Biggest sessions', GLOSSARY.topSessions, hint)}
 // theme and accent they picked. Everything it needs is serialised into the page
 // as JSON so the drawing code can stay a static string. It is not a second
 // report: it is the seven things worth screenshotting, in order — who, over
-// what span, what it would have cost, at what rate, the volume as something
+// what span, total cost at API list prices, at what rate, the volume as something
 // human-scale, four stats, and the year strip as the visual signature.
 // ---------------------------------------------------------------------------
 interface CardData {
@@ -1370,7 +1370,7 @@ function cardData(data: UsageReport, dv: Derived, cols: HeatColumn[]): CardData 
   return {
     brand: 'SESSIONS',
     period: `${shortDate(dv.recordFrom).toUpperCase()} → ${formatDate(data.period.to).toUpperCase()}`,
-    label: 'WHAT THIS WOULD COST AT API LIST PRICES',
+    label: 'TOTAL COST AT API LIST PRICES',
     cur: '$',
     whole: money.slice(1, dot),
     frac: money.slice(dot),

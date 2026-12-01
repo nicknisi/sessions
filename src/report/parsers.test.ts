@@ -282,6 +282,7 @@ function piAssistant(opts: {
   cacheWrite1h?: number;
   cost?: number;
   stopReason?: string;
+  api?: string;
   model?: string;
   provider?: string;
   timestamp?: string;
@@ -301,6 +302,7 @@ function piAssistant(opts: {
     usage,
     stopReason: opts.stopReason ?? 'stop',
   };
+  if (opts.api !== undefined) message.api = opts.api;
   if (opts.responseId !== undefined) message.responseId = opts.responseId;
   return JSON.stringify({
     type: 'message',
@@ -409,6 +411,47 @@ describe('parsePi zero-usage turns', () => {
     const events = await parsePi(root);
     expect(events.length).toBe(1);
     expect(events[0]!.dedupKey).toBe('pi|r2');
+  });
+
+  test('skips Pi mock faux provider turns and compactions', async () => {
+    const root = join(tmp, 'pi-faux');
+    mkdirSync(root, { recursive: true });
+    const modelChange = JSON.stringify({
+      type: 'model_change',
+      id: 'mc1',
+      parentId: null,
+      timestamp: '2026-06-01T10:00:01Z',
+      provider: 'faux',
+      modelId: 'faux-1',
+    });
+    const fauxCompaction = JSON.stringify({
+      type: 'compaction',
+      id: 'c1',
+      parentId: 'mc1',
+      timestamp: '2026-06-01T10:00:02Z',
+      summary: 'mock summary',
+      usage: { input: 500, output: 20, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } },
+    });
+    writeFileSync(
+      join(root, 'a.jsonl'),
+      piSession('s1', [
+        modelChange,
+        piAssistant({ provider: 'faux', model: 'faux-1', api: 'faux:123:abc', input: 4000, output: 20, cost: 0 }),
+        fauxCompaction,
+        piAssistant({
+          provider: 'custom-test',
+          model: 'mock-a',
+          api: 'faux:456:def',
+          input: 1000,
+          output: 10,
+          cost: 0,
+        }),
+        piAssistant({ responseId: 'real', provider: 'anthropic', model: 'claude-opus-4-8', cost: 0.25 }),
+      ]),
+    );
+    const events = await parsePi(root);
+    expect(events.length).toBe(1);
+    expect(events[0]!.dedupKey).toBe('pi|real');
   });
 });
 

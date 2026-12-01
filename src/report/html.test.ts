@@ -91,11 +91,13 @@ describe('renderHtml', () => {
   // Same reasoning as the wrapped card: a screenshot travels without its page,
   // so the domain has to be in the payload the canvas paints, not only in the
   // document's footer.
-  test('the share card payload carries the project site', () => {
+  test('the share card payload carries the project site and neutral cost label', () => {
     const html = render();
     const payload = html.match(/id="card-data"[^>]*>([\s\S]*?)<\/script>/);
     expect(payload).not.toBeNull();
     expect(payload![1]).toContain(SITE_HOST);
+    expect(payload![1]).toContain('"label":"TOTAL COST AT API LIST PRICES"');
+    expect(payload![1]).not.toContain('WHAT THIS WOULD COST');
   });
 
   test('the only external links are to the project site', () => {
