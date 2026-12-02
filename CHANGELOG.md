@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.35.2](https://github.com/nicknisi/sessions/compare/v1.35.1...v1.35.2) (2026-12-02)
+
+
+### Bug Fixes
+
+* **report:** include archived sessions in report and wrapped ([#130](https://github.com/nicknisi/sessions/issues/130)) ([ad24d77](https://github.com/nicknisi/sessions/commit/ad24d7797fec03a62a950288af5022e024caeb40))
+
 ## [1.35.1](https://github.com/nicknisi/sessions/compare/v1.35.0...v1.35.1) (2026-12-01)
 
 
