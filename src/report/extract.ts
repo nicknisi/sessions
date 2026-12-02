@@ -1,9 +1,9 @@
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { UsageEvent } from './parsers/types.ts';
 import type { ToolId } from './types.ts';
 import {
-  parseClaudeCode,
   parseClaudeCodeFile,
   dedupeEvents,
   resolveAgentTypes,
@@ -11,12 +11,14 @@ import {
   type AgentName,
   type ClaudeUserTurn,
 } from './parsers/claude-code.ts';
-import { parsePi, parsePiFile } from './parsers/pi.ts';
-import { parseCodex, parseCodexFile } from './parsers/codex.ts';
+import { parsePiFile } from './parsers/pi.ts';
+import { parseCodexFile } from './parsers/codex.ts';
 import { parseOpencode } from './parsers/opencode.ts';
 import { walkJsonl, pruneThreshold } from './parsers/walk.ts';
 import { getOpencodeDbPath } from '../opencode.ts';
-import { getPiSessionsDir, getPiExtraDirs } from '../paths.ts';
+import { getPiSessionsDir, getPiExtraDirs, getArchiveDir } from '../paths.ts';
+import { listArchived, subagentsDir } from '../vault/archive.ts';
+import type { Tool } from '../types.ts';
 import {
   openEventCache,
   statAll,
@@ -36,6 +38,7 @@ export interface ReportRoots {
   /** OpenCode's SQLite DB path (not a directory) — its sessions live in one DB. Optional so
    *  callers that predate OpenCode support (and tests) need not supply it. */
   opencode?: string;
+  archive?: string;
 }
 
 export function defaultRoots(): ReportRoots {
@@ -48,6 +51,7 @@ export function defaultRoots(): ReportRoots {
     codex: join(home, '.codex', 'sessions'),
     // Same resolution (env override included) as the search index — one source of truth.
     opencode: getOpencodeDbPath(),
+    archive: getArchiveDir(),
   };
 }
 
@@ -66,39 +70,94 @@ export interface GatherOptions {
 /** A file-tree source: how to enumerate it, and how to parse one of its files. */
 interface FileSource {
   root: string;
+  files: AsyncIterable<string> | Iterable<string>;
   parseFile: (path: string) => Promise<FileParse>;
 }
 
-function fileSources(roots: ReportRoots, want: (t: ToolId) => boolean): FileSource[] {
+async function parsePiWithTypes(p: string): Promise<FileParse> {
+  const events = await parsePiFile(p);
+  // Register each Pi dispatch under its own (already final) type, so the
+  // cross-file resolveAgentTypes pass confirms it instead of renaming it
+  // to 'unknown' — Pi has no parent-record naming step to wait for.
+  const agentTypes: Record<string, AgentName> = {};
+  for (const e of events) if (e.agent) agentTypes[e.agent.id] = { type: e.agent.type, strong: true };
+  return { events, agentTypes };
+}
+
+async function parseCodex(p: string): Promise<FileParse> {
+  return { events: await parseCodexFile(p), agentTypes: {} };
+}
+
+function jsonlIn(dir: string): string[] {
+  return [...new Bun.Glob('*.jsonl').scanSync({ cwd: dir, onlyFiles: true })].map((f) => join(dir, f));
+}
+
+function archiveSources(roots: ReportRoots, want: (t: ToolId) => boolean): FileSource[] {
+  const archive = roots.archive;
+  if (!archive || !existsSync(archive)) return [];
+  const gone = listArchived(archive).filter((a) => !existsSync(a.path));
+  const source = (tool: Tool, parseFile: FileSource['parseFile']): FileSource => {
+    const files: string[] = [];
+    for (const a of gone.filter((g) => g.tool === tool)) {
+      files.push(a.vaultPath);
+      if (tool === 'claude' && existsSync(subagentsDir(a.vaultPath))) files.push(...jsonlIn(subagentsDir(a.vaultPath)));
+    }
+    return { root: join(archive, tool), files, parseFile };
+  };
   const out: FileSource[] = [];
-  if (want('claude-code')) out.push({ root: roots.claudeCode, parseFile: parseClaudeCodeFile });
-  if (want('pi'))
-    for (const root of [roots.pi].flat())
+  if (want('claude-code')) {
+    out.push(source('claude', parseClaudeCodeFile));
+    const legacy = join(archive, 'claude-subagents');
+    if (existsSync(legacy))
       out.push({
-        root,
-        parseFile: async (p) => {
-          const events = await parsePiFile(p);
-          // Register each Pi dispatch under its own (already final) type, so the
-          // cross-file resolveAgentTypes pass confirms it instead of renaming it
-          // to 'unknown' — Pi has no parent-record naming step to wait for.
-          const agentTypes: Record<string, AgentName> = {};
-          for (const e of events) if (e.agent) agentTypes[e.agent.id] = { type: e.agent.type, strong: true };
-          return { events, agentTypes };
-        },
+        root: legacy,
+        files: [...new Bun.Glob('**/*.jsonl').scanSync({ cwd: legacy, onlyFiles: true })]
+          .filter((rel) => !existsSync(join(roots.claudeCode, rel)))
+          .map((rel) => join(legacy, rel)),
+        parseFile: parseClaudeCodeFile,
       });
-  if (want('codex'))
-    out.push({ root: roots.codex, parseFile: async (p) => ({ events: await parseCodexFile(p), agentTypes: {} }) });
+  }
+  if (want('pi')) out.push(source('pi', parsePiWithTypes));
+  if (want('codex')) out.push(source('codex', parseCodex));
   return out;
 }
 
-/** The uncached path: each parser walks its own tree, exactly as before. */
+function fileSources(roots: ReportRoots, want: (t: ToolId) => boolean): FileSource[] {
+  const live = (root: string, parseFile: FileSource['parseFile']): FileSource => ({
+    root,
+    files: walkJsonl(root),
+    parseFile,
+  });
+  const out: FileSource[] = [];
+  if (want('claude-code')) out.push(live(roots.claudeCode, parseClaudeCodeFile));
+  if (want('pi')) for (const root of [roots.pi].flat()) out.push(live(root, parsePiWithTypes));
+  if (want('codex')) out.push(live(roots.codex, parseCodex));
+  return [...out, ...archiveSources(roots, want)];
+}
+
+function merge(parses: FileParse[]): GatheredUsage {
+  const collected: UsageEvent[] = [];
+  const userTurns: ClaudeUserTurn[] = [];
+  const agentTypes: Record<string, AgentName> = {};
+  for (const p of parses) {
+    collected.push(...p.events);
+    if (p.userTurns) userTurns.push(...p.userTurns);
+    mergeAgentNames(agentTypes, p.agentTypes);
+  }
+  const events = dedupeEvents(collected);
+  resolveAgentTypes(events, agentTypes);
+  return { events, userTurns };
+}
+
 async function gatherDirect(roots: ReportRoots, want: (t: ToolId) => boolean, since?: string): Promise<UsageEvent[]> {
-  const walk = { since };
-  const tasks: Promise<UsageEvent[]>[] = [];
-  if (want('claude-code')) tasks.push(parseClaudeCode(roots.claudeCode, walk));
-  if (want('pi')) for (const root of [roots.pi].flat()) tasks.push(parsePi(root, walk));
-  if (want('codex')) tasks.push(parseCodex(roots.codex, walk));
-  return (await Promise.all(tasks)).flat();
+  const threshold = pruneThreshold(since);
+  const parses = await Promise.all(
+    fileSources(roots, want).map(async (source) => {
+      const files = (await statAll(source.files)).filter((f) => threshold === undefined || f.mtimeMs >= threshold);
+      return Promise.all(files.map((f) => source.parseFile(f.path)));
+    }),
+  );
+  return merge(parses.flat()).events;
 }
 
 export async function gatherEvents(
@@ -137,9 +196,8 @@ export async function gatherUsage(
 
   try {
     const threshold = pruneThreshold(opts.since);
-    const collected: UsageEvent[] = [];
-    const userTurns: ClaudeUserTurn[] = [];
-    const agentTypes: Record<string, AgentName> = {};
+    const inWindow = (mtimeMs: number) => threshold === undefined || mtimeMs >= threshold;
+    const parses: FileParse[] = [];
     const livePaths = new Set<string>();
     const enumeratedRoots: string[] = [];
 
@@ -148,14 +206,14 @@ export async function gatherUsage(
       // Enumerate the whole tree, not just the period: cheap (one stat per file)
       // and it keeps the cache complete, so today's bounded run does not throw
       // away the parse that tomorrow's unbounded run needs.
-      const files = await statAll(walkJsonl(source.root));
+      const files = await statAll(source.files);
       for (const f of files) livePaths.add(f.path);
 
       const { stale, fresh } = planRefresh(db, files, source.root);
       // A stale file older than the period cannot hold an in-range event, so it
       // is left unparsed. It stays absent from the cache and will be picked up by
       // the first run whose window includes it.
-      const toParse = threshold === undefined ? stale : stale.filter((f) => f.mtimeMs >= threshold);
+      const toParse = stale.filter((f) => inWindow(f.mtimeMs));
 
       let done = 0;
       const parsed = await Promise.all(
@@ -169,30 +227,15 @@ export async function gatherUsage(
         for (const [f, p] of parsed) putFile(db, f, p);
       })();
 
-      const inWindow = (mtimeMs: number) => threshold === undefined || mtimeMs >= threshold;
-      for (const [f, p] of parsed) {
-        if (!inWindow(f.mtimeMs)) continue;
-        collected.push(...p.events);
-        if (p.userTurns) userTurns.push(...p.userTurns);
-        mergeAgentNames(agentTypes, p.agentTypes);
-      }
-      for (const row of fresh.values()) {
-        if (!inWindow(row.mtime_ms)) continue;
-        const p = decodeRow(row);
-        collected.push(...p.events);
-        if (p.userTurns) userTurns.push(...p.userTurns);
-        mergeAgentNames(agentTypes, p.agentTypes);
-      }
+      for (const [, p] of parsed) parses.push(p);
+      for (const row of fresh.values()) if (inWindow(row.mtime_ms)) parses.push(decodeRow(row));
     }
 
     // Full enumeration per root, so anything under a walked root that is not in
     // livePaths is genuinely gone. Roots we did not walk are left alone.
     pruneMissing(db, livePaths, enumeratedRoots);
 
-    // Dedup and dispatch naming are cross-file steps, so they run here rather
-    // than in the per-file parse the cache stores.
-    const events = dedupeEvents(collected);
-    resolveAgentTypes(events, agentTypes);
+    const { events, userTurns } = merge(parses);
     return { events: [...events, ...opencode], userTurns };
   } catch {
     // Any cache-path failure falls back to a plain read rather than a bad report.

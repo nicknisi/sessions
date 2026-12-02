@@ -54,8 +54,12 @@ async function selectWithFzf(lines: string[]): Promise<string | null> {
  *  made the preview command `bun --preview <file>`, and bun then tried to run the
  *  session's JSONL as a script, flooding the pane with parse errors. */
 export function previewArgv(script = process.argv[1] ?? '', exe = process.execPath): string[] {
+  return [...selfArgv(script, exe), '--preview'];
+}
+
+export function selfArgv(script = process.argv[1] ?? '', exe = process.execPath): string[] {
   const fromSource = !script.includes('$bunfs') && /\.(ts|js|mjs|cjs)$/.test(script);
-  return fromSource ? [exe, script, '--preview'] : [exe, '--preview'];
+  return fromSource ? [exe, script] : [exe];
 }
 
 /** Preview command string for fzf `--preview`. {1} is fzf's field-1 placeholder —

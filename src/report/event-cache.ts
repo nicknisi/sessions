@@ -99,7 +99,7 @@ export function clearEventCache(): boolean {
 }
 
 /** stat every candidate path, dropping any that vanished mid-walk. */
-export async function statAll(paths: AsyncIterable<string>): Promise<FileStat[]> {
+export async function statAll(paths: AsyncIterable<string> | Iterable<string>): Promise<FileStat[]> {
   const out: FileStat[] = [];
   for await (const path of paths) {
     try {

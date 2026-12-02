@@ -1,10 +1,11 @@
+import { spawn } from 'node:child_process';
 import { basename } from 'node:path';
 import { version } from './package.json';
 import { parseArgs, getRepoRoot, toSearchOptions } from './src/cli';
 import { C } from './src/colors';
 import { scanSessions } from './src/scanner';
 import { formatLine, formatLineage } from './src/display';
-import { selectSession } from './src/select';
+import { selectSession, selfArgv } from './src/select';
 import { copyToClipboard } from './src/clipboard';
 import { buildResumeCommand } from './src/search-format';
 import type { Tool } from './src/types';
@@ -68,6 +69,12 @@ function openInBrowser(target: string): void {
   Bun.spawnSync([opener, target]);
 }
 
+function indexInBackground(): void {
+  if (process.env.SESSIONS_REFRESH === 'external') return;
+  const [exe, ...args] = selfArgv();
+  spawn(exe!, [...args, 'index'], { detached: true, stdio: 'ignore' }).unref();
+}
+
 if (command === 'report') {
   const { parseReportArgs, runReport } = await import('./src/report/index.ts');
   const opts = parseReportArgs(Bun.argv.slice(3));
@@ -79,6 +86,7 @@ if (command === 'report') {
   if (res.htmlPath && !opts.out && !opts.stdout) {
     openInBrowser(res.htmlPath);
   }
+  indexInBackground();
   process.exit(0);
 }
 
@@ -101,6 +109,7 @@ if (command === 'wrapped') {
   if (res.htmlPath && !opts.out && !opts.stdout) {
     openInBrowser(res.htmlPath);
   }
+  indexInBackground();
   process.exit(0);
 }
 
