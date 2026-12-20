@@ -9,9 +9,9 @@
 // searchable, and readable from its vault copy under its ORIGINAL file_path.
 //
 // One directory per tool, one file per archived transcript, one manifest mapping the
-// original file_path to its metadata. OpenCode is the one deliberate exception to
-// raw-bytes: its sessions are SQLite rows with no file, so a normalized JSONL export
-// (the same shape the live materializer emits) is the rawest form there is to keep.
+// original file_path to its metadata. OpenCode and Rovo are normalized JSONL exports:
+// OpenCode has no transcript file, and Rovo snapshots contain private context
+// beyond the conversation.
 
 import {
   existsSync,
@@ -25,8 +25,9 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { type Tool } from '../types';
+import { SESSION_TOOLS, type Tool } from '../types';
 import { getArchiveDir } from '../paths';
+import { readRovoSession } from '../rovo';
 import { serializeOpencodeSession } from '../opencode';
 
 export { getArchiveDir };
@@ -66,7 +67,7 @@ function encodePath(originalPath: string): string {
  * untouched by the manifest being unreadable.
  */
 const vaultEntrySchema = z.object({
-  tool: z.enum(['claude', 'pi', 'codex', 'opencode']),
+  tool: z.enum(SESSION_TOOLS),
   cwd: z.string(),
   sessionId: z.string(),
   mtime: z.number(),
@@ -119,7 +120,7 @@ export function saveManifest(dir: string, manifest: Manifest): void {
  * saved once per refresh by the caller (never per file), so this only mutates the
  * in-memory map.
  *
- * OpenCode is serialized from its DB rows; every other tool is a raw byte copy.
+ * OpenCode and Rovo are serialized from normalized lines; JSONL tools are copied raw.
  * A file that is itself inside the vault is never archived (self-copy guard).
  */
 export function archiveFile(
@@ -137,7 +138,11 @@ export function archiveFile(
   const toolDir = join(dir, entry.tool);
   const vaultPath = join(toolDir, encodePath(entry.path));
   mkdirSync(toolDir, { recursive: true });
-  if (entry.tool === 'opencode') {
+  if (entry.tool === 'rovo') {
+    const lines = readRovoSession(entry.path);
+    if (!lines.length) return false;
+    writeFileSync(vaultPath, lines.join('\n'));
+  } else if (entry.tool === 'opencode') {
     writeFileSync(vaultPath, serializeOpencodeSession(entry.path));
   } else {
     copyFileSync(entry.path, vaultPath);

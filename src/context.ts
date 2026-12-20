@@ -1,9 +1,9 @@
 import { writeFile } from 'node:fs/promises';
 import { resolveRepo } from './repo';
 import { getContextPrimer } from './cache';
-import type { ContextPrimer, Tool } from './types';
+import { SESSION_TOOLS, type ContextPrimer, type Tool } from './types';
 
-const VALID_TOOLS = new Set<string>(['claude', 'codex', 'pi', 'opencode']);
+const VALID_TOOLS = new Set<string>(SESSION_TOOLS);
 
 export interface ContextArgs {
   here: boolean; // scope to current repo (always true for this command)
@@ -38,7 +38,7 @@ Usage:
 Options:
   --limit N        Recent-tier size (default 10)
   --days N         Only include sessions from the last N days
-  --tool <name>    Filter: claude, codex, pi, opencode
+  --tool <name>    Filter: claude, codex, pi, opencode, rovo
   --full           Widen per-session detail
   --worktree       Restrict to the current worktree (default: all worktrees)
   --out <path>     Write the primer to a file instead of stdout
@@ -82,7 +82,7 @@ export function parseContextArgs(argv: string[]): ContextArgs {
       }
       case '--tool': {
         const v = argv[++i] ?? '';
-        if (!VALID_TOOLS.has(v)) die('--tool must be claude|codex|pi|opencode');
+        if (!VALID_TOOLS.has(v)) die('--tool must be claude|codex|pi|opencode|rovo');
         // SAFETY: VALID_TOOLS.has() above proves v is a Tool.
         args.tool = v as Tool;
         break;

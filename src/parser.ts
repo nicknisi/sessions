@@ -100,7 +100,7 @@ export function extractSessionMetadata(lines: string[], tool: Tool): SessionMeta
     if (!cwd) {
       if (tool === 'claude' && d.cwd) {
         cwd = d.cwd;
-      } else if ((tool === 'pi' || tool === 'opencode') && d.type === 'session' && d.cwd) {
+      } else if ((tool === 'pi' || tool === 'opencode' || tool === 'rovo') && d.type === 'session' && d.cwd) {
         cwd = d.cwd;
       } else if (tool === 'codex' && d.type === 'session_meta') {
         const value = asJsonString(d.payload?.cwd);
@@ -182,8 +182,8 @@ export function getCwdFromSession(lines: string[], tool: Tool): string {
 
     if (tool === 'claude') {
       if (d.cwd) return d.cwd;
-    } else if (tool === 'pi' || tool === 'opencode') {
-      // Pi's native shape; OpenCode synthesizes the same session line (see src/opencode.ts).
+    } else if (tool === 'pi' || tool === 'opencode' || tool === 'rovo') {
+      // Pi's native shape; OpenCode and Rovo synthesize the same session line.
       if (d.type === 'session' && d.cwd) return d.cwd;
     } else if (tool === 'codex') {
       if (d.type === 'session_meta') {

@@ -1,4 +1,5 @@
-export type Tool = 'claude' | 'pi' | 'codex' | 'opencode';
+export const SESSION_TOOLS = ['claude', 'codex', 'pi', 'opencode', 'rovo'] as const;
+export type Tool = (typeof SESSION_TOOLS)[number];
 
 /** A search match localized to one message inside a session. */
 export interface MessageHit {

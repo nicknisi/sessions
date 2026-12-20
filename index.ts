@@ -214,6 +214,11 @@ if (lineage) {
 }
 process.stderr.write('\n');
 
+if (args.fork && tool === 'rovo') {
+  process.stderr.write('Rovo CLI sessions cannot be forked here. Omit --fork to restore this session.\n');
+  process.exit(1);
+}
+
 // SAFETY: the TSV field was written by formatLine from a SessionResult's Tool, and the
 // find() above matched it back to that same result.
 const resumeCmd = buildResumeCommand({ tool: tool as Tool, cwd: fullPath, sessionId, filePath }, { fork: args.fork });

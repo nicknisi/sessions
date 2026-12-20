@@ -4,6 +4,7 @@ import { C, toolColor } from './colors';
 import { type Tool } from './types';
 import { getSessionMessages } from './parser';
 import { readSessionLines } from './session-io';
+import { isRovoPath } from './rovo';
 import { isOpencodePath } from './opencode';
 import { getPiSessionsDir, getPiExtraDirs } from './paths';
 
@@ -13,6 +14,7 @@ import { getPiSessionsDir, getPiExtraDirs } from './paths';
  * which session root the path lives under — same roots the scanner indexes.
  */
 function toolFromPath(filePath: string): Tool | null {
+  if (isRovoPath(filePath)) return 'rovo';
   if (isOpencodePath(filePath)) return 'opencode';
   const home = homedir();
   const claudeDir = process.env.SESSIONS_CLAUDE_DIR || join(home, '.claude/projects');
