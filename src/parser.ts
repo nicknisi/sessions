@@ -4,6 +4,7 @@ import { type Tool } from './types';
 import {
   extractUserText,
   isGenuineUserTurn,
+  isRovoPrompt,
   isUserMessage,
   stripInjected,
   asJsonObject,
@@ -507,6 +508,8 @@ export interface ExtractedMessage {
   index: number;
   /** user turns: isGenuineUserTurn; assistant turns: always true. */
   genuine: boolean;
+  /** Matched a recorded prompt, so tag-like text is literal. */
+  rovoPrompt?: true;
   /**
    * Tool calls belonging to this turn. A pure-tool-use assistant line carries no text
    * and so gets no index of its own; its calls fold into the current turn's head
@@ -714,6 +717,7 @@ export function extractMessages(lines: string[]): ExtractedMessage[] {
       const text = extractUserText(d);
       if (text.trim()) {
         current = { role: 'user', text, index: idx++, genuine: isGenuineUserTurn(d, text.trim()), tools: pending };
+        if (isRovoPrompt(d)) current.rovoPrompt = true;
         pending = [];
         messages.push(current);
         messageLines.push(li);
@@ -846,13 +850,13 @@ export function stripInsightFences(text: string): string {
  */
 export function summarizeMessages(messages: ExtractedMessage[]): MessageSummary {
   let first = '';
-  let lastUser = '';
+  let lastUser: ExtractedMessage | undefined;
   let lastAssistant = '';
 
   for (const message of messages) {
     if (message.role === 'user' && message.genuine) {
       if (!first) first = message.text;
-      lastUser = message.text;
+      lastUser = message;
     } else if (message.role === 'assistant') {
       lastAssistant = message.text;
     }
@@ -865,7 +869,7 @@ export function summarizeMessages(messages: ExtractedMessage[]): MessageSummary 
 
   return {
     firstPrompt: first ? clean(first) : '',
-    closingUser: finish(lastUser),
+    closingUser: lastUser?.rovoPrompt ? lastUser.text.trim().slice(0, CLOSING_MAX) : finish(lastUser?.text ?? ''),
     closingAssistant: finish(stripInsightFences(lastAssistant)),
   };
 }

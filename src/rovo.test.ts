@@ -7,8 +7,10 @@ import {
   rmSync,
   symlinkSync,
   truncateSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
+import { stripVTControlCharacters } from 'node:util';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { clearCache, closeDb, searchSessions } from './cache';
@@ -16,11 +18,14 @@ import { parseArgs } from './cli';
 import { runGetSessionMessages, runSearchSessions } from './mcp';
 import { GetSessionMessagesOutput, SearchSessionsOutput } from './mcp-schemas';
 import { formatLine } from './display';
+import { closingMessages } from './parser';
+import { extractUserText } from './extract-util';
 import { renderPreview } from './preview';
 import { readRovoSession } from './rovo';
 import { scanSessions } from './scanner';
 import { buildResumeCommand } from './search-format';
 import { readSessionLines } from './session-io';
+import { inspectReport } from './vault/cli';
 import { loadManifest } from './vault/archive';
 
 const id = '0d612f56-d741-4d51-9704-fbb3e2aab030';
@@ -90,6 +95,68 @@ afterEach(() => {
     else process.env[key] = value;
   }
   rmSync(tmp, { recursive: true, force: true });
+});
+
+test('Rovo respects --no-color even when stderr is a terminal', () => {
+  const result = Bun.spawnSync(
+    [
+      process.execPath,
+      '-e',
+      `
+    Object.defineProperty(process.stderr, 'isTTY', { value: true });
+    delete process.env.NO_COLOR;
+    const { toolColor, disableColors } = await import('./colors');
+    if (!toolColor.rovo) process.exit(1);
+    disableColors();
+    if (toolColor.rovo) process.exit(2);
+  `,
+    ],
+    { cwd: import.meta.dir },
+  );
+  expect(result.exitCode).toBe(0);
+});
+
+test('preview strips terminal controls from messages and retains visible text', () => {
+  const response = 'First\n\x1b[2J\x1b[HSecond\x07';
+  writeFileSync(file, JSON.stringify(snapshot).replace('"Periwinkle"', JSON.stringify(response)));
+  const preview = renderPreview(file);
+  expect(preview).not.toContain('\x1b[2J');
+  expect(preview).not.toContain('\x1b[H');
+  expect(preview).not.toContain('\x07');
+  expect(stripVTControlCharacters(preview)).toContain('First\n ai  Second');
+});
+
+test('equal-length changes to the older file refresh both the index and the vault', async () => {
+  const setTitle = (title: string, time: number) => {
+    writeFileSync(meta, JSON.stringify({ workspace_path: cwd, title }));
+    utimesSync(meta, time, time);
+  };
+  const t = 1700000000;
+  utimesSync(file, t + 10, t + 10);
+  setTitle('Flowers', t);
+  expect((await searchSessions('flowers'))[0]?.customTitle).toBe('Flowers');
+  setTitle('Violets', t + 1);
+  expect((await searchSessions('violets'))[0]?.customTitle).toBe('Violets');
+  expect(readFileSync(loadManifest(vault)[file]!.vaultPath, 'utf8')).toContain('Violets');
+  expect(inspectReport(vault, file).text).toContain('revision:');
+  setTitle('Violets', t + 20);
+  await searchSessions('');
+  writeFileSync(file, JSON.stringify(snapshot).replace('Periwinkle', 'Cornflower'));
+  utimesSync(file, t + 11, t + 11);
+  expect(await searchSessions('cornflower')).toHaveLength(1);
+  expect(await searchSessions('periwinkle')).toEqual([]);
+});
+
+test('validated Rovo prompts keep literal tags in both search paths and MCP', async () => {
+  const prompt = 'Explain <command-name>blueflower</command-name>';
+  writeFileSync(file, JSON.stringify(snapshot).replaceAll('Find a blueflower', prompt));
+  expect(await searchSessions('blueflower')).toHaveLength(1);
+  expect(await scanSessions('', 'rovo', 'blueflower')).toHaveLength(1);
+  const result = GetSessionMessagesOutput.parse((await runGetSessionMessages({ filePath: file })).structuredContent);
+  expect(result.messages[0]).toEqual({ role: 'user', text: prompt });
+  expect(closingMessages(readSessionLines(file)).user).toBe(prompt);
+  expect(extractUserText({ type: 'user', message: { content: prompt } })).toBe('Explain ');
+  expect(await searchSessions('hiddencontext')).toEqual([]);
 });
 
 test('Rovo is opt-in; index and fallback share identity, scope and visible turns', async () => {

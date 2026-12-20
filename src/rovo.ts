@@ -52,7 +52,11 @@ export function rovoStat(path: string): { mtimeMs: number; size: number } | null
     if (!context.isFile() || !meta.isFile() || !context.size || !meta.size) return null;
     // Both JSON objects have to fit in memory before we can project their turns.
     if (meta.size > 256 * 1024 || context.size > 64 * 1024 * 1024) return null;
-    return { mtimeMs: Math.max(context.mtimeMs, meta.mtimeMs), size: context.size + meta.size };
+    // Keep the newest mtime for ordering. Like OpenCode, use the cache's
+    // second field as a revision signal. Either file can change independently,
+    // even when the other one has a newer timestamp. Stay exact in SQLite and JS.
+    const revision = Bun.hash.wyhash([context.mtimeMs, context.size, meta.mtimeMs, meta.size].join(':'));
+    return { mtimeMs: Math.max(context.mtimeMs, meta.mtimeMs), size: Number(BigInt.asUintN(53, revision)) };
   } catch {
     return null;
   }
@@ -99,7 +103,12 @@ export function readRovoSession(path: string): string[] {
       if (user) hasPrompt = true;
       if (!hasPrompt) continue;
       lines.push(
-        JSON.stringify({ type: 'message', timestamp, message: { role: user ? 'user' : 'assistant', content } }),
+        JSON.stringify({
+          type: 'message',
+          timestamp,
+          promptSource: user ? 'rovo' : undefined,
+          message: { role: user ? 'user' : 'assistant', content },
+        }),
       );
     }
     return hasPrompt ? lines : [];
