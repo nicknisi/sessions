@@ -17,8 +17,9 @@
 // there becomes a runtime MCP error here, not a type error. Deriving these from the
 // interfaces is recorded as a future item in the contract.
 import { z } from 'zod';
+import { SESSION_TOOLS } from './types';
 
-const toolName = z.enum(['claude', 'pi', 'codex', 'opencode']);
+const toolName = z.enum(SESSION_TOOLS);
 const role = z.enum(['user', 'assistant']);
 const period = z.object({ start: z.string(), end: z.string() });
 /** Hour-of-day / tool-name → count maps, which serialize as plain objects. */
@@ -323,7 +324,7 @@ export const GetSessionMetricsOutput = z.object({
 export const GetContextPrimerOutput = z.object({
   // '' on the not-a-git-repo sentinel, where there is no repo to label.
   repoLabel: z.string(),
-  toolFilter: z.enum(['claude', 'pi', 'codex', 'opencode', '']),
+  toolFilter: z.enum([...SESSION_TOOLS, '']),
   recent: z.array(
     z.object({
       sessionId: z.string(),

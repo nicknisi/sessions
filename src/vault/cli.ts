@@ -94,7 +94,7 @@ export function inspectReport(dir: string, target: string): InspectReport {
       `sessionId:  ${entry.sessionId}`,
       `cwd:        ${entry.cwd}`,
       `mtime:      ${entry.mtime}`,
-      `size:       ${entry.size}`,
+      entry.tool === 'rovo' ? `revision:   ${entry.size}` : `size:       ${entry.size}`,
       `archivedAt: ${entry.archivedAt}`,
       `vaultPath:  ${entry.vaultPath}`,
       `status:     ${location}`,

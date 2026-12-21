@@ -20,7 +20,8 @@ function relativeDate(isoDate: string): string {
 
 export function formatLine(r: SessionResult, cols: number): string {
   const dirName = basename(r.cwd) || '(root)';
-  const prompt = r.displayText || '(no prompt)';
+  const text = r.displayText || '(no prompt)';
+  const prompt = r.tool === 'rovo' ? text.replace(/\p{Cc}+/gu, ' ') : text;
 
   const dotColor = r.exists ? C.green : C.red;
   const dot = r.exists ? `${dotColor}●${C.reset}` : `${dotColor}○${C.reset}`;

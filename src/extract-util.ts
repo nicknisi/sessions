@@ -97,7 +97,13 @@ export function stripInjected(text: string): string {
   return text;
 }
 
-/** The joined, injection-stripped text of a user-role line's message content. */
+// Only the Rovo projection emits this envelope after matching a recorded
+// prompt. Claude's user records still go through its injection filters.
+export function isRovoPrompt(d: MessageLine): boolean {
+  return d.type === 'message' && d.promptSource === 'rovo';
+}
+
+/** The joined text of a user-role message, excluding injected context. */
 export function extractUserText(d: MessageLine): string {
   const msg = asJsonObject(d.message);
   if (!msg) return '';
@@ -117,7 +123,8 @@ export function extractUserText(d: MessageLine): string {
     const text = asJsonString(content);
     if (text !== undefined) texts.push(text);
   }
-  return stripInjected(texts.join(' '));
+  const text = texts.join(' ');
+  return isRovoPrompt(d) ? text : stripInjected(text);
 }
 
 /** Whether a line carries a user-role message (Claude `user` shape or pi/codex `message` envelope). */
@@ -149,6 +156,7 @@ const SKILL_INJECTION_PREAMBLE = /^Base directory for this skill:/;
 export function isGenuineUserTurn(d: MessageLine, strippedText: string): boolean {
   if (d.isCompactSummary === true) return false;
   if (!strippedText) return false;
+  if (isRovoPrompt(d)) return true;
   if (SKILL_INJECTION_PREAMBLE.test(strippedText)) return false;
   if ('promptSource' in d) {
     return d.promptSource === 'typed' || d.promptSource === 'queued';

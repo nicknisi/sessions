@@ -36,7 +36,8 @@ import { extractErrors } from './extract-errors';
 import { extractThinking } from './extract-thinking';
 import { extractCustomContext } from './extract-custom';
 import { discoverOpencodeSessions, collectOpencodeSubagentText, closeOpencodeDb, opencodeStat } from './opencode';
-import { readSessionLines, resolveSubagentsDir, statSession } from './session-io';
+import { discoverRovoSessions, rovoSourceGone, rovoStat } from './rovo';
+import { readSessionLines, resolveSubagentsDir, sessionIdForPath, statSession } from './session-io';
 import {
   archiveFile,
   backfillSubagents,
@@ -449,6 +450,7 @@ async function discoverFiles(): Promise<FileEntry[]> {
   // discovered "file" is a synthetic dbPath/sessionId handle (see src/opencode.ts).
   // Returns [] when the DB is absent.
   entries.push(...discoverOpencodeSessions());
+  entries.push(...discoverRovoSessions());
 
   // Vault-only sessions: transcripts whose live source is gone but whose archived
   // copy survives. Appended under their ORIGINAL path so they re-index with the same
@@ -456,7 +458,9 @@ async function discoverFiles(): Promise<FileEntry[]> {
   // live source already produced — a vendor-restored file wins over its vault entry.
   const live = new Set(entries.map((e) => e.path));
   for (const archived of listArchived(getArchiveDir())) {
-    if (!live.has(archived.path)) entries.push({ path: archived.path, tool: archived.tool });
+    if (live.has(archived.path)) continue;
+    if (archived.tool === 'rovo' && !rovoSourceGone(archived.path)) continue;
+    entries.push({ path: archived.path, tool: archived.tool });
   }
 
   return entries;
@@ -520,6 +524,7 @@ function tryArchive(ctx: RefreshCtx, write: () => void): void {
 // Whether a session's LIVE source still exists (not the vault copy). A vault-only
 // session (source gone) is served from the vault and must never be re-archived.
 function liveSourcePresent(filePath: string, tool: Tool): boolean {
+  if (tool === 'rovo') return rovoStat(filePath) !== null;
   if (tool === 'opencode') return opencodeStat(filePath) !== null;
   return existsSync(filePath);
 }
@@ -564,7 +569,7 @@ function writeSessionRow(
   if (!metadata.cwd) return null;
   if (metadata.cwd.includes('.claude/worktrees') || metadata.cwd.includes('/.bare')) return null;
 
-  const sessionId = basename(filePath).replace('.jsonl', '');
+  const sessionId = sessionIdForPath(filePath, tool);
   const messages = extractMessages(lines);
   const summary = summarizeMessages(messages);
   const subagentContent = collectSubagentText(filePath, tool);
@@ -710,7 +715,7 @@ function indexFile(db: Database, filePath: string, tool: Tool, ctx: RefreshCtx):
       tryArchive(ctx, () =>
         archiveFile(
           { path: filePath, tool },
-          { cwd: indexed.cwd, sessionId: basename(filePath).replace('.jsonl', '') },
+          { cwd: indexed.cwd, sessionId: sessionIdForPath(filePath, tool) },
           { mtime: stat.mtimeMs, size: stat.size },
           ctx.manifest,
           ctx.dir,
@@ -724,7 +729,8 @@ function indexFile(db: Database, filePath: string, tool: Tool, ctx: RefreshCtx):
   // holds a parseable copy, index from that instead of ignoring the session — the
   // archived version is the durability promise.
   const entry = ctx.manifest[filePath];
-  if (entry && existsSync(entry.vaultPath)) {
+  // Rovo session-io already tried the vault on removal. Do not hide an invalid replacement.
+  if (tool !== 'rovo' && entry && existsSync(entry.vaultPath)) {
     let vaultLines: string[] = [];
     try {
       vaultLines = readFileSync(entry.vaultPath, 'utf-8').trimEnd().split('\n');

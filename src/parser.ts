@@ -4,6 +4,7 @@ import { type Tool } from './types';
 import {
   extractUserText,
   isGenuineUserTurn,
+  isRovoPrompt,
   isUserMessage,
   stripInjected,
   asJsonObject,
@@ -100,7 +101,7 @@ export function extractSessionMetadata(lines: string[], tool: Tool): SessionMeta
     if (!cwd) {
       if (tool === 'claude' && d.cwd) {
         cwd = d.cwd;
-      } else if ((tool === 'pi' || tool === 'opencode') && d.type === 'session' && d.cwd) {
+      } else if ((tool === 'pi' || tool === 'opencode' || tool === 'rovo') && d.type === 'session' && d.cwd) {
         cwd = d.cwd;
       } else if (tool === 'codex' && d.type === 'session_meta') {
         const value = asJsonString(d.payload?.cwd);
@@ -182,8 +183,8 @@ export function getCwdFromSession(lines: string[], tool: Tool): string {
 
     if (tool === 'claude') {
       if (d.cwd) return d.cwd;
-    } else if (tool === 'pi' || tool === 'opencode') {
-      // Pi's native shape; OpenCode synthesizes the same session line (see src/opencode.ts).
+    } else if (tool === 'pi' || tool === 'opencode' || tool === 'rovo') {
+      // Pi's native shape; OpenCode and Rovo synthesize the same session line.
       if (d.type === 'session' && d.cwd) return d.cwd;
     } else if (tool === 'codex') {
       if (d.type === 'session_meta') {
@@ -507,6 +508,8 @@ export interface ExtractedMessage {
   index: number;
   /** user turns: isGenuineUserTurn; assistant turns: always true. */
   genuine: boolean;
+  /** Matched a recorded prompt, so tag-like text is literal. */
+  rovoPrompt?: true;
   /**
    * Tool calls belonging to this turn. A pure-tool-use assistant line carries no text
    * and so gets no index of its own; its calls fold into the current turn's head
@@ -714,6 +717,7 @@ export function extractMessages(lines: string[]): ExtractedMessage[] {
       const text = extractUserText(d);
       if (text.trim()) {
         current = { role: 'user', text, index: idx++, genuine: isGenuineUserTurn(d, text.trim()), tools: pending };
+        if (isRovoPrompt(d)) current.rovoPrompt = true;
         pending = [];
         messages.push(current);
         messageLines.push(li);
@@ -846,13 +850,13 @@ export function stripInsightFences(text: string): string {
  */
 export function summarizeMessages(messages: ExtractedMessage[]): MessageSummary {
   let first = '';
-  let lastUser = '';
+  let lastUser: ExtractedMessage | undefined;
   let lastAssistant = '';
 
   for (const message of messages) {
     if (message.role === 'user' && message.genuine) {
       if (!first) first = message.text;
-      lastUser = message.text;
+      lastUser = message;
     } else if (message.role === 'assistant') {
       lastAssistant = message.text;
     }
@@ -865,7 +869,7 @@ export function summarizeMessages(messages: ExtractedMessage[]): MessageSummary 
 
   return {
     firstPrompt: first ? clean(first) : '',
-    closingUser: finish(lastUser),
+    closingUser: lastUser?.rovoPrompt ? lastUser.text.trim().slice(0, CLOSING_MAX) : finish(lastUser?.text ?? ''),
     closingAssistant: finish(stripInsightFences(lastAssistant)),
   };
 }

@@ -1,4 +1,6 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
+import { basename, dirname } from 'node:path';
+import { readRovoSession, rovoSourceGone, rovoStat } from './rovo';
 import { type Tool } from './types';
 import { isOpencodePath, readOpencodeSession, opencodeStat } from './opencode';
 import {
@@ -43,13 +45,20 @@ function vaultEntry(filePath: string): VaultEntry | null {
   return entry ?? null;
 }
 
+// Rovo keeps each snapshot under a UUID rather than naming the file after it.
+export function sessionIdForPath(filePath: string, tool: Tool): string {
+  return tool === 'rovo' ? basename(dirname(filePath)) : basename(filePath).replace('.jsonl', '');
+}
+
 /**
  * Read any session into `lines[]`. `tool` is optional: when omitted (call sites
  * that only carry a file_path, e.g. the MCP tools) OpenCode is detected from the
  * path shape. Falls back to the vault copy when the live source is gone.
  */
 export function readSessionLines(filePath: string, tool?: Tool): string[] {
-  if (tool === 'opencode' || (tool === undefined && isOpencodePath(filePath))) {
+  if (tool === 'rovo' || basename(filePath) === 'session_context.json') {
+    if (!rovoSourceGone(filePath)) return readRovoSession(filePath);
+  } else if (tool === 'opencode' || (tool === undefined && isOpencodePath(filePath))) {
     const lines = readOpencodeSession(filePath);
     if (lines.length > 0) return lines;
     // DB row (or the whole DB) is gone — fall back to the vault export below.
@@ -71,7 +80,9 @@ export function readSessionLines(filePath: string, tool?: Tool): string[] {
 
 /** Cache-invalidation signal for a session: filesystem stat for JSONL tools, DB metadata for OpenCode. */
 export function statSession(filePath: string, tool: Tool): { mtimeMs: number; size: number } | null {
-  if (tool === 'opencode') {
+  if (tool === 'rovo') {
+    if (!rovoSourceGone(filePath)) return rovoStat(filePath);
+  } else if (tool === 'opencode') {
     const s = opencodeStat(filePath);
     if (s) return s;
   } else {

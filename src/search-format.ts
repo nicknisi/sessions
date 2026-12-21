@@ -26,6 +26,8 @@ export function buildResumeCommand(s: ResumeTarget, opts: { fork?: boolean } = {
   switch (s.tool) {
     case 'claude':
       return `${cd} && claude --resume ${s.sessionId}${fork ? ' --fork-session' : ''}`;
+    case 'rovo':
+      return fork ? cd : `${cd} && rovo run --restore ${shellQuote(s.sessionId)}`;
     case 'opencode':
       return `${cd} && opencode --session ${s.sessionId}${fork ? ' --fork' : ''}`;
     case 'pi':

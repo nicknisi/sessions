@@ -4,6 +4,7 @@
 // contacts a remote endpoint by accident; suites that exercise a provider set the
 // variables inside their own bodies.
 for (const key of [
+  'SESSIONS_ROVO_DIR', // Never index or archive a developer's opt-in Rovo sessions.
   'SESSIONS_EMBED_PROVIDER',
   'SESSIONS_EMBED_URL',
   'SESSIONS_EMBED_MODEL',

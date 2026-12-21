@@ -1,17 +1,42 @@
 import { readdir } from 'node:fs/promises';
-import { join, basename } from 'node:path';
+import { join } from 'node:path';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { type Tool, type SessionResult } from './types';
-import { extractSessionMetadata, getCwdFromSession, firstPrompt, contentMatches, findMatchContext } from './parser';
+import {
+  extractSessionMetadata,
+  getCwdFromSession,
+  firstPrompt,
+  contentMatches,
+  findMatchContext,
+  getSessionMessages,
+} from './parser';
 import { cwdUnder } from './repo';
 import { discoverOpencodeSessions } from './opencode';
-import { readSessionLines } from './session-io';
+import { discoverRovoSessions } from './rovo';
+import { readSessionLines, sessionIdForPath } from './session-io';
 import { getPiSessionsDir, getPiExtraDirs, PI_EXTRA_GLOBS } from './paths';
 
 const home = homedir();
 const CLAUDE_DIR = join(home, '.claude/projects');
 const CODEX_DIR = join(home, '.codex/sessions');
+
+// The Rovo projection includes only visible turns. Match replies and titles
+// alongside prompts and keep the hit inside the picker's single-line preview.
+function rovoMatch(lines: string[], title: string, query: string): string | null {
+  for (const text of [title, ...getSessionMessages(lines).map((m) => m.text)]) {
+    const pos = text.toLowerCase().indexOf(query);
+    if (pos < 0) continue;
+    const start = Math.max(0, pos - 30);
+    const end = pos + query.length + 70;
+    const snippet = text
+      .slice(start, end)
+      .replace(/\p{Cc}+/gu, ' ')
+      .trim();
+    return (start ? '…' : '') + snippet + (end < text.length ? '…' : '');
+  }
+  return null;
+}
 
 async function processSession(
   filePath: string,
@@ -37,11 +62,13 @@ async function processSession(
   if (cwd.includes('.claude/worktrees') || cwd.includes('/.bare')) return null;
 
   const metadata = extractSessionMetadata(lines, tool);
-  const sessionId = basename(filePath).replace('.jsonl', '');
+  const sessionId = sessionIdForPath(filePath, tool);
 
   if (searchQuery) {
-    if (!contentMatches(lines, searchQuery)) return null;
-    const displayText = findMatchContext(lines, searchQuery);
+    if (tool !== 'rovo' && !contentMatches(lines, searchQuery)) return null;
+    const displayText =
+      tool === 'rovo' ? rovoMatch(lines, metadata.customTitle, searchQuery) : findMatchContext(lines, searchQuery);
+    if (displayText === null) return null;
     return {
       date: metadata.date,
       createdAt: metadata.createdAt,
@@ -158,7 +185,11 @@ export async function scanSessions(
     scans.push(scanDir(CODEX_DIR, '', 'codex', repoRoot, searchAll, normalizedQuery));
   }
   if (toolFilter === '' || toolFilter === 'opencode') {
-    scans.push(scanOpencode(repoRoot, searchAll, normalizedQuery));
+    scans.push(scanDiscovered(discoverOpencodeSessions(), repoRoot, searchAll, normalizedQuery));
+  }
+
+  if (toolFilter === '' || toolFilter === 'rovo') {
+    scans.push(scanDiscovered(discoverRovoSessions(), repoRoot, searchAll, normalizedQuery));
   }
 
   const all = (await Promise.all(scans)).flat();
@@ -166,11 +197,15 @@ export async function scanSessions(
   return all;
 }
 
-/** No-index fallback for OpenCode: reconstruct each top-level session from the DB, then filter as usual. */
-async function scanOpencode(repoRoot: string, searchAll: boolean, searchQuery: string): Promise<SessionResult[]> {
+async function scanDiscovered(
+  sessions: { path: string; tool: Tool }[],
+  repoRoot: string,
+  searchAll: boolean,
+  searchQuery: string,
+): Promise<SessionResult[]> {
   const results: SessionResult[] = [];
-  for (const s of discoverOpencodeSessions()) {
-    const r = await processSession(s.path, 'opencode', repoRoot, searchAll, searchQuery);
+  for (const s of sessions) {
+    const r = await processSession(s.path, s.tool, repoRoot, searchAll, searchQuery);
     if (r) results.push(r);
   }
   return results;

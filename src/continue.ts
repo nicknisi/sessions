@@ -80,10 +80,13 @@ export interface HandoffBrief {
   markdown: string;
 }
 
-const TOOL_NAME = { claude: 'Claude Code', codex: 'Codex', pi: 'Pi', opencode: 'OpenCode' } satisfies Record<
-  Tool,
-  string
->;
+const TOOL_NAME = {
+  claude: 'Claude Code',
+  codex: 'Codex',
+  pi: 'Pi',
+  opencode: 'OpenCode',
+  rovo: 'Rovo CLI',
+} satisfies Record<Tool, string>;
 
 /** The session's [start, end] in epoch ms, falling back to its day when timestamps are missing. */
 function sessionWindow(row: HandoffSessionRow) {
@@ -342,7 +345,7 @@ export const LAUNCH = {
   codex: (p) => ['codex', p],
   pi: (p) => ['pi', '--', p], // `--`: the prompt is a message, never an option or @file
   opencode: (p) => ['opencode', '--prompt', p],
-} satisfies Record<Tool, (prompt: string) => string[]>;
+} satisfies Record<Exclude<Tool, 'rovo'>, (prompt: string) => string[]>;
 
 const VALID_TOOLS = new Set<string>(Object.keys(LAUNCH));
 
@@ -445,6 +448,7 @@ export async function runContinue(args: ContinueArgs): Promise<void> {
   }
 
   const into = args.into || brief.tool;
+  if (into === 'rovo') die('Rovo CLI has no interactive handoff here — use --print or --in with another agent');
   const argv = LAUNCH[into](brief.markdown);
   if (!Bun.which(argv[0]!)) die(`${argv[0]} is not on your PATH — install it, or use --print`);
 
