@@ -5,7 +5,7 @@
 // then immediately loads it to validate its exports and print what it registered.
 
 import { cpSync, existsSync, lstatSync, mkdirSync, readlinkSync, rmSync, statSync, symlinkSync } from 'node:fs';
-import { basename, join, relative, resolve, sep } from 'node:path';
+import { basename, extname, join, relative, resolve, sep } from 'node:path';
 
 import { C } from '../colors';
 import { getPluginsDir } from '../paths';
@@ -26,7 +26,7 @@ default export is a SessionsPlugin object or factory function.
 ${C.bold}Usage:${C.reset}
   sessions plugin list                     Show installed plugins, tools, and commands
   sessions plugin add <path> [--copy]      Link (or copy) a local plugin into the plugins dir
-  sessions plugin remove <name>            Remove an installed plugin by name
+  sessions plugin remove <name>            Remove an installed plugin by install name
 `);
   process.exit(0);
 }
@@ -69,9 +69,17 @@ export function addPlugin(
     throw new Error(`plugin file must end in .ts, .js, or .mjs: ${absSource}`);
   }
 
-  const rawName = opts.name || basename(absSource);
+  let rawName = opts.name || basename(absSource);
   if (!isSafePluginName(rawName)) {
     throw new Error(`invalid plugin name "${rawName}": must be a plain file or directory name`);
+  }
+  if (!st.isDirectory()) {
+    if (!/\.(ts|js|mjs)$/.test(rawName)) {
+      rawName += extname(absSource);
+    }
+    if (rawName.endsWith('.d.ts') || /\.test\.(ts|js|mjs)$/.test(rawName)) {
+      throw new Error(`invalid plugin file name "${rawName}": declaration and test files are not loaded`);
+    }
   }
   const dest = join(pluginsDir, rawName);
   if (lstatSync(dest, { throwIfNoEntry: false })) {
@@ -172,7 +180,9 @@ export async function runPluginCli(argv: string[]): Promise<void> {
     }
 
     await loadPlugins({ force: true });
-    const errors = getPluginErrors().filter((e) => e.entryPath.startsWith(added.dest));
+    const errors = getPluginErrors().filter(
+      (e) => e.entryPath === added.dest || e.entryPath.startsWith(added.dest + sep),
+    );
     if (errors.length > 0) {
       rmSync(added.dest, { recursive: true, force: true });
       die(`plugin failed to load and was rolled back: ${errors[0]!.reason}`);

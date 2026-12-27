@@ -49,7 +49,7 @@ function toolLabel(id: ToolId): string {
 }
 
 function providerLabel(id: string): string {
-  return PROVIDER_LABEL[id] ?? getPluginProviderLabel(id) ?? id;
+  return (Object.hasOwn(PROVIDER_LABEL, id) ? PROVIDER_LABEL[id] : undefined) ?? getPluginProviderLabel(id) ?? id;
 }
 interface ProviderLabels {
   [provider: string]: string;

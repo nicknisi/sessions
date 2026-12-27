@@ -39,13 +39,14 @@ import { discoverOpencodeSessions, collectOpencodeSubagentText, closeOpencodeDb,
 import {
   closePluginTools,
   collectPluginSubagentText,
-  discoverFromPluginTool,
+  discoverPluginToolResult,
   ensurePluginsLoaded,
   findPluginTool,
   getPluginTools,
+  isBuiltinTool,
   statPluginSession,
 } from './plugins/registry';
-import { readSessionLines, resolveSubagentsDir, statSession } from './session-io';
+import { readSessionLines, readSessionLinesResult, resolveSubagentsDir, statSession } from './session-io';
 import {
   archiveFile,
   backfillSubagents,
@@ -390,8 +391,14 @@ interface FileEntry {
   tool: Tool;
 }
 
-async function discoverFiles(): Promise<FileEntry[]> {
+interface DiscoverFilesResult {
+  entries: FileEntry[];
+  failedTools: Set<string>;
+}
+
+async function discoverFiles(): Promise<DiscoverFilesResult> {
   const entries: FileEntry[] = [];
+  const failedTools = new Set<string>();
   const claudeDir = getClaudeDir();
   const piDir = getPiDir();
   const codexDir = getCodexDir();
@@ -463,7 +470,12 @@ async function discoverFiles(): Promise<FileEntry[]> {
   // User-installed O3 plugins (src/plugins/). Loaded lazily once per plugins dir.
   await ensurePluginsLoaded();
   for (const pluginTool of getPluginTools()) {
-    for (const s of await discoverFromPluginTool(pluginTool)) {
+    const { ok, sessions } = await discoverPluginToolResult(pluginTool);
+    if (!ok) {
+      failedTools.add(pluginTool.id);
+      continue;
+    }
+    for (const s of sessions) {
       entries.push({ path: s.path, tool: pluginTool.id });
     }
   }
@@ -477,7 +489,7 @@ async function discoverFiles(): Promise<FileEntry[]> {
     if (!live.has(archived.path)) entries.push({ path: archived.path, tool: archived.tool });
   }
 
-  return entries;
+  return { entries, failedTools };
 }
 
 function collectSubagentContent(filePath: string): string {
@@ -541,9 +553,9 @@ function tryArchive(ctx: RefreshCtx, write: () => void): void {
 // session (source gone) is served from the vault and must never be re-archived.
 function liveSourcePresent(filePath: string, tool: Tool): boolean {
   if (tool === 'opencode') return opencodeStat(filePath) !== null;
+  if (isBuiltinTool(tool)) return existsSync(filePath);
   const pluginTool = findPluginTool(tool);
-  if (pluginTool) return statPluginSession(pluginTool, filePath) !== null;
-  return existsSync(filePath);
+  return pluginTool ? statPluginSession(pluginTool, filePath) !== null : false;
 }
 
 // The negative-inventory path: drop any indexed rows for this file and record its
@@ -721,14 +733,21 @@ function indexFile(db: Database, filePath: string, tool: Tool, ctx: RefreshCtx):
     return { outcome: 'unchanged', parsedBytes: 0 };
   }
 
-  const lines = readSessionLines(filePath, tool);
+  const livePresent = liveSourcePresent(filePath, tool);
+  const read = readSessionLinesResult(filePath, tool);
+  if (read.livePluginFailed && livePresent) {
+    // Transient live plugin read failure: do not commit the live stat to sessions
+    // or ignored_files so the next refresh retries once the plugin recovers.
+    return { outcome: 'unchanged', parsedBytes: 0 };
+  }
+  const lines = read.lines;
   // Parsed text, not stat.size: for OpenCode that is a row count kept for invalidation.
   let parsedBytes = textBytes(lines);
   const indexed = writeSessionRow(db, filePath, tool, stat, lines, !!existing);
   if (indexed) {
     // Archive only when the LIVE source is present. `stat` is the live stat in that
     // case (statSession tries the original path before the vault fallback).
-    if (liveSourcePresent(filePath, tool)) {
+    if (livePresent) {
       tryArchive(ctx, () =>
         archiveFile(
           { path: filePath, tool },
@@ -791,14 +810,18 @@ async function runRefreshIndex(opts: RefreshOptions): Promise<RefreshResult> {
   };
   // De-duplicate at the boundary. It also makes the set/map work below line up
   // exactly with the total reported to callers.
-  const files = [...new Map((await discoverFiles()).map((file) => [file.path, file])).values()];
+  const discovered = await discoverFiles();
+  const files = [...new Map(discovered.entries.map((file) => [file.path, file])).values()];
   const filePaths = new Set(files.map((f) => f.path));
+  const { failedTools } = discovered;
 
   // Fetch the current inventory once. The old path issued SELECT mtime,size once
   // per discovered file (~4,500 statements on the author's corpus) even when no
   // transcript had changed.
   const dbRows = db
-    .query<{ file_path: string; mtime: number; size: number }, []>('SELECT file_path, mtime, size FROM sessions')
+    .query<{ file_path: string; tool: string; mtime: number; size: number }, []>(
+      'SELECT file_path, tool, mtime, size FROM sessions',
+    )
     .all();
   const indexedByPath = new Map(dbRows.map((row) => [row.file_path, row]));
   const ignoredRows = db
@@ -808,9 +831,14 @@ async function runRefreshIndex(opts: RefreshOptions): Promise<RefreshResult> {
   const inventoryPaths = new Set([...indexedByPath.keys(), ...ignoredByPath.keys()]);
   // A path backed by the vault is never pruned even when its live source is gone:
   // discoverFiles re-added it to `filePaths` (listArchived only returns entries whose
-  // vault copy still exists), so the row stays and is served from the vault. Only
-  // paths absent from BOTH the live sources and the vault are removed here.
-  const removedPaths = [...inventoryPaths].filter((path) => !filePaths.has(path));
+  // vault copy still exists), so the row stays and is served from the vault. Also keep
+  // rows owned by a plugin whose discovery failed so transient errors do not wipe history.
+  const removedPaths = [...inventoryPaths].filter((path) => {
+    if (filePaths.has(path)) return false;
+    const row = indexedByPath.get(path);
+    if (row && failedTools.has(row.tool)) return false;
+    return true;
+  });
   if (removedPaths.length > 0) {
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -1828,14 +1856,14 @@ export async function getActivityDigest(
 
   const rows = queryDateRange(db, startDate, endDate, toolFilter, project);
 
-  const toolCounts: Record<string, number> = {};
+  const toolCountMap = new Map<string, number>();
   const projectSet = new Set<string>();
   let totalMessages = 0;
 
   const dayProjectMap = new Map<string, Map<string, PendingGroup>>();
 
   for (const r of rows) {
-    toolCounts[r.tool] = (toolCounts[r.tool] ?? 0) + 1;
+    toolCountMap.set(r.tool, (toolCountMap.get(r.tool) ?? 0) + 1);
     projectSet.add(r.cwd);
     totalMessages += r.message_count;
 
@@ -1903,7 +1931,7 @@ export async function getActivityDigest(
     period: { start: startDate, end: endDate },
     totalSessions: rows.length,
     totalMessages,
-    tools: toolCounts,
+    tools: Object.fromEntries(toolCountMap),
     projects: [...projectSet],
     days,
   };
@@ -1922,14 +1950,14 @@ export async function getSessionMetrics(
 
   const rows = queryDateRange(db, startDate, endDate, toolFilter, project);
 
-  const toolBreakdown: Record<string, number> = {};
+  const toolBreakdownMap = new Map<string, number>();
   const projectMap = new Map<string, { sessions: number; messages: number }>();
   const dailyMap = new Map<string, { sessions: number; messages: number }>();
   const activeHours: Record<string, number> = {};
   let totalMessages = 0;
 
   for (const r of rows) {
-    toolBreakdown[r.tool] = (toolBreakdown[r.tool] ?? 0) + 1;
+    toolBreakdownMap.set(r.tool, (toolBreakdownMap.get(r.tool) ?? 0) + 1);
     totalMessages += r.message_count;
 
     const pm = projectMap.get(r.cwd) ?? { sessions: 0, messages: 0 };
@@ -1962,7 +1990,7 @@ export async function getSessionMetrics(
     period: { start: startDate, end: endDate },
     totalSessions: rows.length,
     totalMessages,
-    toolBreakdown,
+    toolBreakdown: Object.fromEntries(toolBreakdownMap),
     projectBreakdown,
     dailyActivity,
     activeHours,

@@ -488,25 +488,41 @@ export function runUninstall(): void {
     sessionsCommand: sessionsCommand(),
   };
   for (const client of getPluginSetupClients()) {
+    let detected = false;
     try {
-      if (!client.detect(pluginSetupCtx)) continue;
-      if (client.unwireMcp) {
+      detected = client.detect(pluginSetupCtx);
+    } catch (err) {
+      w(`  ${C.red}✗${C.reset} Failed to detect ${client.name} — ${String(err)}\n`);
+      continue;
+    }
+    if (!detected) continue;
+    if (client.unwireMcp) {
+      try {
         const res = client.unwireMcp(pluginSetupCtx);
         if (res.status === 'added') {
           w(`  ${C.green}✓${C.reset} Removed MCP config from ${C.dim}${client.name}${C.reset}\n`);
         } else if (res.status === 'refused' || res.status === 'failed') {
           w(`  ${C.yellow}!${C.reset} Left ${C.dim}${client.name}${C.reset} alone — ${res.detail ?? res.status}\n`);
+          if (res.status === 'refused' && res.manualCommand) {
+            w(`  ${C.dim}  Run this yourself: ${res.manualCommand}${C.reset}\n`);
+          }
         }
+      } catch (err) {
+        w(`  ${C.red}✗${C.reset} Failed to remove MCP config from ${client.name} — ${String(err)}\n`);
       }
-      if (client.unlinkSkills) {
+    }
+    if (client.unlinkSkills) {
+      try {
         const removed = client.unlinkSkills(pluginSetupCtx);
         if (removed.length) {
           w(
             `  ${C.green}✓${C.reset} Removed ${removed.length} skill link${removed.length === 1 ? '' : 's'} from ${C.dim}${client.name}${C.reset}\n`,
           );
         }
+      } catch (err) {
+        w(`  ${C.red}✗${C.reset} Failed to remove skill links from ${client.name} — ${String(err)}\n`);
       }
-    } catch {}
+    }
   }
 
   for (const path of removeInstalledFiles()) {

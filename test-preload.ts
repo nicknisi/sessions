@@ -1,3 +1,4 @@
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -16,7 +17,12 @@ for (const key of [
   delete process.env[key];
 }
 
-// Keep user-installed plugins out of unrelated test runs unless a test sets its own dir.
-if (!process.env.SESSIONS_PLUGINS_DIR) {
-  process.env.SESSIONS_PLUGINS_DIR = join(tmpdir(), 'sessions-test-plugins-absent');
-}
+// Isolate every test run from any developer-installed or inherited SESSIONS_PLUGINS_DIR
+// using a private, unique temp directory; plugin tests override this inside their own hooks.
+const isolatedPluginsDir = mkdtempSync(join(tmpdir(), 'sessions-test-plugins-'));
+process.env.SESSIONS_PLUGINS_DIR = isolatedPluginsDir;
+process.on('exit', () => {
+  try {
+    rmSync(isolatedPluginsDir, { recursive: true, force: true });
+  } catch {}
+});

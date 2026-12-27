@@ -1,7 +1,13 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { type Tool } from './types';
 import { isOpencodePath, readOpencodeSession, opencodeStat } from './opencode';
-import { findPluginTool, findPluginToolForPath, readPluginSessionLines, statPluginSession } from './plugins/registry';
+import {
+  findPluginTool,
+  findPluginToolForPath,
+  isBuiltinTool,
+  readPluginSessionResult,
+  statPluginSession,
+} from './plugins/registry';
 import {
   getArchiveDir,
   getManifestPath,
@@ -28,7 +34,7 @@ import {
 // off a stale copy. Absent manifest → null cache and no vault fallback.
 let _manifestCache: { mtimeMs: number; manifest: Manifest } | null = null;
 
-function vaultEntry(filePath: string): VaultEntry | null {
+export function vaultEntry(filePath: string): VaultEntry | null {
   const manifestPath = getManifestPath(getArchiveDir());
   let mtimeMs: number;
   try {
@@ -49,31 +55,56 @@ function vaultEntry(filePath: string): VaultEntry | null {
  * that only carry a file_path, e.g. the MCP tools) OpenCode is detected from the
  * path shape. Falls back to the vault copy when the live source is gone.
  */
-export function readSessionLines(filePath: string, tool?: Tool): string[] {
+export interface SessionReadResult {
+  lines: string[];
+  /** True when a loaded plugin tool failed to read the live session (returned null or threw). */
+  livePluginFailed: boolean;
+}
+
+/** Read any session into `lines[]` while distinguishing a failed live plugin read from a normal miss. */
+export function readSessionLinesResult(filePath: string, tool?: Tool): SessionReadResult {
+  let livePluginFailed = false;
+  let cachedEntry: VaultEntry | null | undefined;
+  const getVault = (): VaultEntry | null => {
+    if (cachedEntry === undefined) cachedEntry = vaultEntry(filePath);
+    return cachedEntry;
+  };
+
   if (tool === 'opencode' || (tool === undefined && isOpencodePath(filePath))) {
     const lines = readOpencodeSession(filePath);
-    if (lines.length > 0) return lines;
+    if (lines.length > 0) return { lines, livePluginFailed: false };
     // DB row (or the whole DB) is gone — fall back to the vault export below.
   } else {
     const pluginTool = tool !== undefined ? findPluginTool(tool) : findPluginToolForPath(filePath);
     if (pluginTool) {
-      const lines = readPluginSessionLines(pluginTool, filePath);
-      if (lines.length > 0) return lines;
+      const res = readPluginSessionResult(pluginTool, filePath);
+      if (res.ok && res.lines.length > 0) return { lines: res.lines, livePluginFailed: false };
+      livePluginFailed = !res.ok;
     } else {
-      try {
-        return readFileSync(filePath, 'utf-8').trimEnd().split('\n');
-      } catch {
-        // Live source missing — fall back to the vault copy below.
+      // Only read raw native files for built-in JSONL tools (or paths not owned by an
+      // unavailable plugin in the vault manifest); unavailable plugins must read their
+      // normalized vault copy instead of raw native bytes.
+      const effectiveTool = tool ?? getVault()?.tool;
+      if (effectiveTool === undefined || isBuiltinTool(effectiveTool)) {
+        try {
+          return { lines: readFileSync(filePath, 'utf-8').trimEnd().split('\n'), livePluginFailed: false };
+        } catch {
+          // Live source missing — fall back to the vault copy below.
+        }
       }
     }
   }
-  const entry = vaultEntry(filePath);
+  const entry = getVault();
   if (entry) {
     try {
-      return readFileSync(entry.vaultPath, 'utf-8').trimEnd().split('\n');
+      return { lines: readFileSync(entry.vaultPath, 'utf-8').trimEnd().split('\n'), livePluginFailed };
     } catch {}
   }
-  return [];
+  return { lines: [], livePluginFailed };
+}
+
+export function readSessionLines(filePath: string, tool?: Tool): string[] {
+  return readSessionLinesResult(filePath, tool).lines;
 }
 
 /** Cache-invalidation signal for a session: filesystem stat for JSONL tools, DB/plugin metadata for OpenCode and plugins. */
@@ -81,19 +112,20 @@ export function statSession(filePath: string, tool: Tool): { mtimeMs: number; si
   if (tool === 'opencode') {
     const s = opencodeStat(filePath);
     if (s) return s;
+  } else if (isBuiltinTool(tool)) {
+    try {
+      const s = statSync(filePath);
+      return { mtimeMs: s.mtimeMs, size: s.size };
+    } catch {
+      // Live source missing — fall back to the vault copy below.
+    }
   } else {
     const pluginTool = findPluginTool(tool);
     if (pluginTool) {
       const s = statPluginSession(pluginTool, filePath);
       if (s) return s;
-    } else {
-      try {
-        const s = statSync(filePath);
-        return { mtimeMs: s.mtimeMs, size: s.size };
-      } catch {
-        // Live source missing — fall back to the vault copy below.
-      }
     }
+    // Unavailable plugin (or missing live source) falls through to the normalized vault copy.
   }
   const entry = vaultEntry(filePath);
   if (entry) {

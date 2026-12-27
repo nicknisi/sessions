@@ -502,7 +502,7 @@ A plugin's default export is a `SessionsPlugin` object or a factory `(ctx) => Se
 - **`setupClients`**: optional `sessions setup` / `sessions uninstall` hooks for wiring MCP and skills into the agent.
 - **`providerLabels`**: display labels for custom providers in `report` and `wrapped`.
 
-Plugin loading fails open (a broken plugin warns to stderr without affecting built-in tools), skips loading during `fzf --preview` for built-in paths, and redirects plugin `console.log`/`info`/`debug` calls to stderr under `--mcp` so stdio JSON-RPC stays intact.
+Plugin loading fails open (a broken plugin warns to stderr without affecting built-in tools), skips loading during `fzf --preview` for built-in paths, and redirects stdout-writing `console.*` methods (`log`, `info`, `debug`, `dir`, `table`, `group`, etc.) to stderr under `--mcp` (direct `process.stdout.write` remains outside the console guard).
 
 ## How it works
 

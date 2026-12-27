@@ -1,9 +1,9 @@
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
-import { C, toolColor } from './colors';
+import { C, getBuiltinToolColor } from './colors';
 import { type Tool } from './types';
 import { getSessionMessages } from './parser';
-import { readSessionLines } from './session-io';
+import { readSessionLines, vaultEntry } from './session-io';
 import { isOpencodePath } from './opencode';
 import { getPiSessionsDir, getPiExtraDirs } from './paths';
 import { ensurePluginsLoaded, findPluginToolForPath, getPluginToolColor } from './plugins/registry';
@@ -60,6 +60,10 @@ export async function renderPreview(filePath: string): Promise<string> {
     const pluginTool = findPluginToolForPath(filePath);
     if (pluginTool) tool = pluginTool.id;
   }
+  if (!tool) {
+    const archived = vaultEntry(filePath);
+    if (archived) tool = archived.tool;
+  }
   if (!tool) return `${C.dim}(unrecognized session path)${C.reset}`;
   const lines = readSessionLines(filePath, tool);
   if (lines.length === 0) return `${C.dim}(empty or unreadable session)${C.reset}`;
@@ -71,7 +75,7 @@ export async function renderPreview(filePath: string): Promise<string> {
   const page = messages.slice(start);
 
   const out: string[] = [];
-  const tc = toolColor[tool] ?? getPluginToolColor(tool);
+  const tc = getBuiltinToolColor(tool) ?? getPluginToolColor(tool);
   out.push(
     `${C.bold}${tc}${tool}${C.reset} ${C.dim}· ${messages.length} message${messages.length === 1 ? '' : 's'}${C.reset}${start > 0 ? ` ${C.dim}(showing last ${page.length})${C.reset}` : ''}`,
   );

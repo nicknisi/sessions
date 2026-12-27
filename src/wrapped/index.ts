@@ -132,7 +132,7 @@ export function parseWrappedArgs(argv: string[]): WrappedOptions {
       }
       case '--tool': {
         const v = argv[++i] ?? '';
-        const mapped = TOOL_MAP[v] ?? findPluginTool(v)?.id;
+        const mapped = (Object.hasOwn(TOOL_MAP, v) ? TOOL_MAP[v] : undefined) ?? findPluginTool(v)?.id;
         if (!mapped) die(`--tool must be ${validToolIds().join('|')}`);
         opts.tool = mapped;
         break;

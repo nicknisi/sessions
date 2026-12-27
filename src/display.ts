@@ -1,5 +1,5 @@
 import { basename } from 'node:path';
-import { C, toolColor } from './colors';
+import { C, getBuiltinToolColor } from './colors';
 import { getPluginToolColor } from './plugins/registry';
 import { type SessionResult } from './types';
 
@@ -25,7 +25,7 @@ export function formatLine(r: SessionResult, cols: number): string {
 
   const dotColor = r.exists ? C.green : C.red;
   const dot = r.exists ? `${dotColor}●${C.reset}` : `${dotColor}○${C.reset}`;
-  const tc = toolColor[r.tool] ?? getPluginToolColor(r.tool);
+  const tc = getBuiltinToolColor(r.tool) ?? getPluginToolColor(r.tool);
   const toolBadge = `${tc}${r.tool}${C.reset}`;
   const rel = relativeDate(r.date);
   const msgs = r.messageCount > 0 ? `${C.dim}${r.messageCount}msg${C.reset}` : '';

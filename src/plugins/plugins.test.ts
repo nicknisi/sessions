@@ -5,22 +5,36 @@ import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 
-import { closeDb, refreshIndex, searchSessions, grepSessions, getContextPrimer } from '../cache';
+import {
+  closeDb,
+  getActivityDigest,
+  getSessionMetrics,
+  grepSessions,
+  getContextPrimer,
+  refreshIndex,
+  searchSessions,
+} from '../cache';
 import { buildSessionDigest } from '../digest';
 import { extractCommands } from '../extract-commands';
 import { extractErrors } from '../extract-errors';
 import { extractFiles, extractFilesRead } from '../extract-files';
 import { extractThinking } from '../extract-thinking';
 import { createServer } from '../mcp';
+import { formatLine } from '../display';
 import { renderPreview } from '../preview';
+import { parseReportArgs } from '../report/index';
+import { archiveFile, loadManifest } from '../vault/archive';
+import { parseWrappedArgs } from '../wrapped/index';
 import { aggregate } from '../report/aggregate';
 import { gatherEvents } from '../report/extract';
 import { buildResumeCommand } from '../search-format';
-import { readSessionLines } from '../session-io';
+import { readSessionLines, statSession } from '../session-io';
 import { addPlugin, formatPluginList, removePlugin } from './cli';
 import { serializeNormalizedSession } from './normalize';
 import {
+  collectPluginUsage,
   discoverFromPluginTool,
+  discoverPluginToolResult,
   findPluginCommand,
   findPluginTool,
   getLoadedPlugins,
@@ -388,5 +402,354 @@ describe('O3 plugin end-to-end pipeline integration', () => {
     });
     expect(lines.length).toBe(4);
     expect(extractThinking(lines, 'custom')).toBe('pondering');
+  });
+});
+
+describe('O3 plugin hardening & edge cases', () => {
+  test('bounds hung async factory initialization and still loads sibling plugins', async () => {
+    const pluginsDir = process.env.SESSIONS_PLUGINS_DIR!;
+    mkdirSync(pluginsDir, { recursive: true });
+
+    writeFileSync(join(pluginsDir, '01-hung.ts'), `export default () => new Promise(() => {});`);
+    writeFileSync(
+      join(pluginsDir, '02-ok.ts'),
+      `export default {
+        name: 'sibling-ok',
+        tools: [{ id: 'sibling-ok', label: 'Sibling', ownsPath: () => false, discover: () => [], stat: () => null, read: () => null }],
+      };`,
+    );
+
+    await loadPlugins({ force: true, initTimeoutMs: 50 });
+
+    expect(findPluginTool('sibling-ok')).toBeDefined();
+    expect(getPluginErrors().some((e) => e.reason.includes('timed out'))).toBe(true);
+  });
+
+  test('validates malformed discover() and usage() return values inside fail-open wrappers', async () => {
+    const pluginsDir = process.env.SESSIONS_PLUGINS_DIR!;
+    mkdirSync(pluginsDir, { recursive: true });
+
+    writeFileSync(
+      join(pluginsDir, '01-bad-returns.ts'),
+      `export default {
+        name: 'bad-returns',
+        tools: [
+          {
+            id: 'null-tool',
+            label: 'Null Tool',
+            ownsPath: () => false,
+            discover: () => null,
+            stat: () => null,
+            read: () => null,
+            usage: () => null,
+          },
+          {
+            id: 'mixed-tool',
+            label: 'Mixed Tool',
+            ownsPath: () => false,
+            discover: () => [{ path: '/valid/session' }, { bad: true }, null],
+            stat: () => null,
+            read: () => null,
+            usage: () => [
+              { bad: true },
+              {
+                provider: 'anthropic',
+                model: 'claude-sonnet-4-6',
+                timestamp: '2026-04-24T10:00:00.000Z',
+                sessionId: 's-1',
+                tokens: { input: 10, output: 20, cacheRead: 0, cacheWrite: 0 },
+              },
+            ],
+          },
+        ],
+      };`,
+    );
+
+    await loadPlugins({ force: true });
+    const nullRes = await discoverPluginToolResult(findPluginTool('null-tool')!);
+    expect(nullRes).toEqual({ ok: false, sessions: [] });
+    expect(await collectPluginUsage(findPluginTool('null-tool')!, {})).toEqual([]);
+
+    const mixedRes = await discoverPluginToolResult(findPluginTool('mixed-tool')!);
+    expect(mixedRes).toEqual({ ok: true, sessions: [{ path: '/valid/session' }] });
+    const mixedUsage = await collectPluginUsage(findPluginTool('mixed-tool')!, {});
+    expect(mixedUsage).toHaveLength(1);
+    expect(mixedUsage[0]!.sessionId).toBe('s-1');
+  });
+
+  test('suppresses pruning on failed discovery and keeps transient plugin read failures retryable', async () => {
+    const pluginsDir = process.env.SESSIONS_PLUGINS_DIR!;
+    mkdirSync(pluginsDir, { recursive: true });
+    const stateFile = join(tmp, 'flaky-state-' + Date.now() + '.json');
+    const repo = join(tmp, 'flaky-repo-' + Date.now());
+    mkdirSync(repo, { recursive: true });
+    const handle = join(repo, 'flaky-sess');
+
+    writeFileSync(
+      stateFile,
+      JSON.stringify({ failDiscover: false, failRead: true, mtimeMs: 1000, size: 10, text: 'recovered alpha' }),
+    );
+    writeFileSync(
+      join(pluginsDir, 'flaky-live.ts'),
+      `import { readFileSync } from "node:fs";
+      const STATE = ${JSON.stringify(stateFile)};
+      const HANDLE = ${JSON.stringify(handle)};
+      const REPO = ${JSON.stringify(repo)};
+      const state = () => JSON.parse(readFileSync(STATE, "utf8"));
+      export default {
+        name: "flaky-live",
+        tools: [{
+          id: "flaky-live",
+          label: "Flaky Live",
+          ownsPath: (p) => p === HANDLE,
+          discover: () => {
+            if (state().failDiscover) throw new Error("transient discover fail");
+            return [{ path: HANDLE }];
+          },
+          stat: (p) => (p === HANDLE ? { mtimeMs: state().mtimeMs, size: state().size } : null),
+          read: (p) => {
+            const st = state();
+            if (p !== HANDLE || st.failRead) return null;
+            return { cwd: REPO, timestamp: "2026-04-24T12:00:00.000Z", messages: [{ role: "user", text: st.text, genuine: true }] };
+          },
+        }],
+      };`,
+    );
+
+    const prevArchive = process.env.SESSIONS_ARCHIVE;
+    process.env.SESSIONS_ARCHIVE = '0';
+    try {
+      await loadPlugins({ force: true });
+
+      // 1. First refresh fails read -> must NOT record ignored_files for stat {1000, 10}
+      expect((await refreshIndex({ embed: false })).updated).toBe(0);
+
+      // 2. Plugin recovers WITHOUT changing stat -> second refresh indexes it
+      writeFileSync(
+        stateFile,
+        JSON.stringify({ failDiscover: false, failRead: false, mtimeMs: 1000, size: 10, text: 'recovered alpha' }),
+      );
+      expect((await refreshIndex({ embed: false })).updated).toBe(1);
+      expect(await searchSessions('recovered alpha', { tool: 'flaky-live' })).toHaveLength(1);
+
+      // 3. Unchanged stat skips re-indexing
+      expect((await refreshIndex({ embed: false })).updated).toBe(0);
+
+      // 4. Failed discovery with archive off must NOT prune the indexed session
+      writeFileSync(
+        stateFile,
+        JSON.stringify({ failDiscover: true, failRead: false, mtimeMs: 1000, size: 10, text: 'recovered alpha' }),
+      );
+      await refreshIndex({ embed: false });
+      expect(await searchSessions('recovered alpha', { tool: 'flaky-live' })).toHaveLength(1);
+    } finally {
+      if (prevArchive === undefined) delete process.env.SESSIONS_ARCHIVE;
+      else process.env.SESSIONS_ARCHIVE = prevArchive;
+    }
+
+    // 5. With vault enabled: archive survives failed read and recovers updated text with unchanged stat
+    const st2 = { failDiscover: false, failRead: false, mtimeMs: 2000, size: 20, text: 'archived v1' };
+    writeFileSync(stateFile, JSON.stringify(st2));
+    await refreshIndex({ embed: false });
+    const manifestBefore = loadManifest(process.env.SESSIONS_ARCHIVE_DIR!);
+    expect(manifestBefore[handle]).toBeDefined();
+
+    // Source changes to stat {3000, 30} while read fails transiently
+    writeFileSync(
+      stateFile,
+      JSON.stringify({ failDiscover: false, failRead: true, mtimeMs: 3000, size: 30, text: 'archived v2' }),
+    );
+    expect(
+      archiveFile(
+        { path: handle, tool: 'flaky-live' },
+        { cwd: repo, sessionId: 'flaky-sess' },
+        { mtime: 3000, size: 30 },
+        manifestBefore,
+        process.env.SESSIONS_ARCHIVE_DIR!,
+      ),
+    ).toBe(false);
+    expect(manifestBefore[handle]!.mtime).toBe(2000);
+    await refreshIndex({ embed: false });
+
+    // Read recovers with same stat {3000, 30} -> indexes new text and updates vault
+    writeFileSync(
+      stateFile,
+      JSON.stringify({ failDiscover: false, failRead: false, mtimeMs: 3000, size: 30, text: 'archived v2' }),
+    );
+    expect((await refreshIndex({ embed: false })).updated).toBe(1);
+    expect(await searchSessions('archived v2', { tool: 'flaky-live' })).toHaveLength(1);
+  });
+
+  test('reads, previews, and preserves normalized vault copy after file-backed plugin is removed', async () => {
+    const pluginsDir = process.env.SESSIONS_PLUGINS_DIR!;
+    mkdirSync(pluginsDir, { recursive: true });
+    const repo = join(tmp, 'native-repo-' + Date.now());
+    mkdirSync(repo, { recursive: true });
+    const nativePath = join(repo, 'native-session.dat');
+    writeFileSync(nativePath, JSON.stringify({ type: 'session', cwd: repo, nativeText: 'keep native history' }) + '\n');
+
+    writeFileSync(
+      join(pluginsDir, 'native-plug.ts'),
+      `import { readFileSync, statSync } from "node:fs";
+      const FILE = ${JSON.stringify(nativePath)};
+      const REPO = ${JSON.stringify(repo)};
+      export default {
+        name: "native-plug",
+        tools: [{
+          id: "native-plug",
+          label: "Native Plug",
+          ownsPath: (p) => p === FILE,
+          discover: () => [{ path: FILE }],
+          stat: (p) => { const s = statSync(p); return { mtimeMs: s.mtimeMs, size: s.size }; },
+          read: (p) => {
+            const obj = JSON.parse(readFileSync(p, "utf8").trim());
+            return { cwd: REPO, timestamp: "2026-04-24T12:00:00.000Z", messages: [{ role: "user", text: obj.nativeText, genuine: true }] };
+          },
+        }],
+      };`,
+    );
+
+    await loadPlugins({ force: true });
+    await refreshIndex({ embed: false });
+
+    // Remove plugin while native file STILL exists on disk and even mutates
+    rmSync(join(pluginsDir, 'native-plug.ts'));
+    resetPlugins();
+    writeFileSync(
+      nativePath,
+      JSON.stringify({ type: 'session', cwd: repo, nativeText: 'mutated native bytes' }) + '\n',
+    );
+
+    // Must read normalized vault copy (both with and without tool arg), NOT raw native bytes
+    const withTool = readSessionLines(nativePath, 'native-plug').join('\n');
+    const withoutTool = readSessionLines(nativePath).join('\n');
+    expect(withTool).toContain('keep native history');
+    expect(withoutTool).toContain('keep native history');
+    expect(statSession(nativePath, 'native-plug')).not.toBeNull();
+
+    // Preview must resolve archived plugin tool via manifest
+    const preview = await renderPreview(nativePath);
+    expect(preview).toContain('keep native history');
+
+    // archiveFile must NOT raw-copy native bytes over the normalized archive when plugin is unavailable
+    const manifest = loadManifest(process.env.SESSIONS_ARCHIVE_DIR!);
+    expect(
+      archiveFile(
+        { path: nativePath, tool: 'native-plug' },
+        { cwd: repo, sessionId: 'native-session.dat' },
+        { mtime: Date.now() + 9999, size: 999 },
+        manifest,
+        process.env.SESSIONS_ARCHIVE_DIR!,
+      ),
+    ).toBe(false);
+    expect(readSessionLines(nativePath, 'native-plug').join('\n')).toContain('keep native history');
+  });
+
+  test('isolates dedupKey per plugin tool and handles constructor as a plugin tool id safely', async () => {
+    const pluginsDir = process.env.SESSIONS_PLUGINS_DIR!;
+    mkdirSync(pluginsDir, { recursive: true });
+    const repo = join(tmp, 'ctor-repo-' + Date.now());
+    mkdirSync(repo, { recursive: true });
+
+    writeFileSync(
+      join(pluginsDir, 'multi-tools.ts'),
+      `const REPO = ${JSON.stringify(repo)};
+      export default {
+        name: "multi-tools",
+        tools: [
+          {
+            id: "constructor",
+            label: "Constructor Agent",
+            color: "green",
+            ownsPath: (p) => p === REPO + "/ctor-1",
+            discover: () => [{ path: REPO + "/ctor-1" }],
+            stat: () => ({ mtimeMs: 1000, size: 10 }),
+            read: () => ({ cwd: REPO, timestamp: "2026-04-24T12:00:00.000Z", messages: [{ role: "user", text: "ctor prompt", genuine: true }] }),
+            usage: () => [{
+              provider: "alpha-p",
+              model: "claude-sonnet-4-6",
+              timestamp: "2026-04-24T12:00:00.000Z",
+              sessionId: "ctor-1",
+              projectPath: REPO,
+              tokens: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0 },
+              dedupKey: "shared-resp-1",
+            }],
+          },
+          {
+            id: "beta-tool",
+            label: "Beta Agent",
+            ownsPath: () => false,
+            discover: () => [],
+            stat: () => null,
+            read: () => null,
+            usage: () => [{
+              provider: "beta-p",
+              model: "claude-sonnet-4-6",
+              timestamp: "2026-04-24T12:01:00.000Z",
+              sessionId: "beta-1",
+              projectPath: REPO,
+              tokens: { input: 200, output: 100, cacheRead: 0, cacheWrite: 0 },
+              dedupKey: "shared-resp-1",
+            }],
+          },
+        ],
+      };`,
+    );
+
+    await loadPlugins({ force: true });
+    await refreshIndex({ embed: false });
+
+    // Cross-tool dedupKey isolation: both constructor and beta-tool events survive
+    const emptyRoots = {
+      claudeCode: join(tmp, 'empty-claude'),
+      pi: join(tmp, 'empty-pi'),
+      codex: join(tmp, 'empty-codex'),
+      opencode: join(tmp, 'empty-oc.db'),
+    };
+    const events = await gatherEvents(emptyRoots, new Set(['constructor', 'beta-tool']));
+    expect(events.map((e) => e.tool).sort()).toEqual(['beta-tool', 'constructor']);
+
+    // Own-property lookups for "constructor"
+    expect(parseReportArgs(['--tool', 'constructor']).tool).toBe('constructor');
+    expect(parseWrappedArgs(['--tool', 'constructor']).tool).toBe('constructor');
+
+    const hits = await searchSessions('ctor prompt', { tool: 'constructor' });
+    expect(hits).toHaveLength(1);
+    expect(formatLine(hits[0]!, 100)).not.toContain('function Object');
+    expect(await renderPreview(hits[0]!.filePath)).not.toContain('function Object');
+
+    const digest = await getActivityDigest('2026-04-01', '2026-04-30', '', '');
+    expect(Object.entries(digest.tools)).toContainEqual(['constructor', 1]);
+    const metrics = await getSessionMetrics('2026-04-01', '2026-04-30', '', '');
+    expect(Object.entries(metrics.toolBreakdown)).toContainEqual(['constructor', 1]);
+  });
+
+  test('preserves loadable extension on file addPlugin --name and isolates MCP console guard', async () => {
+    const srcDir = mkdtempSync(join(tmp, 'single-file-plug-'));
+    const singleFile = join(srcDir, 'demo.ts');
+    writeFileSync(singleFile, `export default { name: 'demo' };`);
+
+    const added = addPlugin(singleFile, { name: 'renamed' });
+    expect(added.name).toBe('renamed.ts');
+    await loadPlugins({ force: true });
+    expect(getLoadedPlugins().map((p) => p.plugin.name)).toContain('demo');
+    expect(removePlugin('renamed')).toBe(added.dest);
+    expect(() => addPlugin(singleFile, { name: 'bad.test.ts' })).toThrow('declaration and test files');
+
+    // Subprocess probe: MCP console guard keeps stdout completely empty for dir/table/group
+    const proc = Bun.spawnSync(
+      [
+        process.execPath,
+        '-e',
+        `import { enableMcpConsoleGuard } from "./src/plugins/registry.ts";
+         enableMcpConsoleGuard();
+         console.log("a"); console.dir({ x: 1 }); console.dirxml({ y: 2 });
+         console.table([{ k: 1 }]); console.group("g"); console.log("b"); console.groupEnd();`,
+      ],
+      { cwd: process.cwd(), stdout: 'pipe', stderr: 'pipe' },
+    );
+    expect(proc.exitCode).toBe(0);
+    expect(proc.stdout.toString()).toBe('');
+    expect(proc.stderr.toString()).toContain('a');
   });
 });

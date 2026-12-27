@@ -54,3 +54,8 @@ export const toolColor: ToolColors = {
   codex: C.blue,
   opencode: C.yellow,
 };
+
+/** Built-in tool color lookup that ignores inherited Object.prototype properties. */
+export function getBuiltinToolColor(tool: string): string | undefined {
+  return Object.hasOwn(toolColor, tool) ? toolColor[tool] : undefined;
+}

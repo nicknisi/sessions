@@ -3,13 +3,14 @@
 // Plugins live in `getPluginsDir()` (`~/.local/share/sessions/plugins/` by default,
 // override via `SESSIONS_PLUGINS_DIR`). Loading is idempotent per directory,
 // fail-open (a broken plugin warns to stderr and never breaks built-in tools),
-// and safe under `--mcp` (console stdout calls are redirected to stderr so no
-// plugin can corrupt the stdio JSON-RPC stream).
+// and safe under `--mcp` (`console.*` stdout methods are redirected to stderr so
+// console logging cannot corrupt the stdio JSON-RPC stream; direct process.stdout.write
+// remains outside the console guard).
 
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { format } from 'node:util';
+import { Console } from 'node:console';
 import { z } from 'zod';
 
 import { C } from '../colors';
@@ -62,11 +63,15 @@ export interface PluginLoadError {
   reason: string;
 }
 
+export const DEFAULT_PLUGIN_INIT_TIMEOUT_MS = 10_000;
+
 export interface LoadPluginsOptions {
   /** Force reload even if already loaded for the current plugins directory. */
   force?: boolean;
-  /** Redirect `console.log`/`info`/`debug` to stderr so `--mcp` stdout stays clean. */
+  /** Redirect `console.*` stdout methods to stderr so `--mcp` stdout stays clean. */
   mcpSafe?: boolean;
+  /** Deadline in ms for each plugin import and factory call (default 10s). */
+  initTimeoutMs?: number;
 }
 
 // Runtime validation schemas for untrusted plugin exports (avoids `typeof` checks).
@@ -118,6 +123,31 @@ const moduleExportSchema = z.object({
   default: z.union([factorySchema, sessionsPluginSchema]),
 });
 
+const discoveredSessionSchema = z.object({
+  path: z.string().min(1),
+});
+
+const usageEventSchema = z.object({
+  provider: z.string().min(1),
+  model: z.string().min(1),
+  modelLabel: z.string().optional(),
+  timestamp: z.string().min(1),
+  sessionId: z.string().min(1),
+  projectPath: z.string().optional(),
+  tokens: z.object({
+    input: z.number().finite(),
+    output: z.number().finite(),
+    cacheRead: z.number().finite(),
+    cacheWrite: z.number().finite(),
+    cacheWrite1h: z.number().finite().optional(),
+  }),
+  costUSD: z.number().finite().optional(),
+  speed: z.enum(['standard', 'fast']).optional(),
+  agent: z.object({ id: z.string().min(1), type: z.string().min(1) }).optional(),
+  branch: z.string().optional(),
+  dedupKey: z.string().optional(),
+});
+
 // ——— Module state ———
 
 let _loadedDir: string | null = null;
@@ -138,16 +168,28 @@ function warnOnce(key: string, msg: string): void {
   process.stderr.write(`sessions: ${msg}\n`);
 }
 
-/** Redirect console stdout methods to stderr so in-process plugins cannot corrupt `--mcp` stdio. */
+/** Redirect stdout-writing `console.*` methods to stderr under `--mcp`.
+ *  Direct `process.stdout.write` remains unguarded because MCP stdio owns stdout. */
 export function enableMcpConsoleGuard(): void {
   if (_mcpGuardActive) return;
   _mcpGuardActive = true;
-  const toStderr = (...args: Parameters<typeof format>): void => {
-    process.stderr.write(format(...args) + '\n');
-  };
-  console.log = toStderr;
-  console.info = toStderr;
-  console.debug = toStderr;
+  const sc = new Console({ stdout: process.stderr, stderr: process.stderr });
+  console.log = sc.log.bind(sc);
+  console.info = sc.info.bind(sc);
+  console.debug = sc.debug.bind(sc);
+  console.dir = sc.dir.bind(sc);
+  console.dirxml = sc.dirxml.bind(sc);
+  console.table = sc.table.bind(sc);
+  console.group = sc.group.bind(sc);
+  console.groupCollapsed = sc.groupCollapsed.bind(sc);
+  console.groupEnd = sc.groupEnd.bind(sc);
+  console.count = sc.count.bind(sc);
+  console.countReset = sc.countReset.bind(sc);
+  console.time = sc.time.bind(sc);
+  console.timeLog = sc.timeLog.bind(sc);
+  console.timeEnd = sc.timeEnd.bind(sc);
+  console.assert = sc.assert.bind(sc);
+  console.trace = sc.trace.bind(sc);
 }
 
 export function createPluginContext(): PluginContext {
@@ -272,11 +314,37 @@ function registerValidatedPlugin(plugin: SessionsPlugin, entryPath: string): voi
   _plugins.push({ plugin, entryPath });
 }
 
-async function importOnePlugin(entryPath: string, ctx: PluginContext): Promise<void> {
+function withInitTimeout<T>(promise: Promise<T>, timeoutMs: number, stage: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`${stage} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+async function importOnePlugin(entryPath: string, ctx: PluginContext, initTimeoutMs: number): Promise<void> {
   let mod: object;
   try {
     // SAFETY: dynamic import() resolves to an ES module namespace object.
-    mod = (await import(pathToFileURL(entryPath).href)) as object;
+    mod = (await withInitTimeout(import(pathToFileURL(entryPath).href), initTimeoutMs, 'import')) as object;
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
     _errors.push({ entryPath, reason: `import failed: ${reason}` });
@@ -297,7 +365,12 @@ async function importOnePlugin(entryPath: string, ctx: PluginContext): Promise<v
   let candidate: object;
   if (parsedMod.data.default instanceof Function) {
     try {
-      candidate = await parsedMod.data.default(ctx);
+      const factory = parsedMod.data.default;
+      candidate = await withInitTimeout(
+        Promise.resolve().then(() => factory(ctx)),
+        initTimeoutMs,
+        'factory',
+      );
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       _errors.push({ entryPath, reason: `factory threw: ${reason}` });
@@ -335,9 +408,10 @@ export async function loadPlugins(opts: LoadPluginsOptions = {}): Promise<void> 
   const ctx = createPluginContext();
   const entries = discoverPluginEntries(dir);
 
+  const initTimeoutMs = opts.initTimeoutMs ?? DEFAULT_PLUGIN_INIT_TIMEOUT_MS;
   const run = (async () => {
     for (const entry of entries) {
-      await importOnePlugin(entry, ctx);
+      await importOnePlugin(entry, ctx, initTimeoutMs);
     }
     _loadedDir = dir;
   })();
@@ -430,18 +504,48 @@ export function validToolIds(): string[] {
   return [...BUILTIN_TOOL_IDS, ..._tools.keys()];
 }
 
+export function isBuiltinTool(id: string): boolean {
+  return id === 'claude' || id === 'codex' || id === 'pi' || id === 'opencode';
+}
+
 export function isValidTool(id: string): boolean {
-  return id === 'claude' || id === 'codex' || id === 'pi' || id === 'opencode' || _tools.has(id);
+  return isBuiltinTool(id) || _tools.has(id);
+}
+
+export interface PluginDiscoverResult {
+  ok: boolean;
+  sessions: DiscoveredPluginSession[];
+}
+
+/** Fail-open discovery across a single plugin tool, distinguishing failures from empty results
+ *  and filtering malformed entries so contract violations cannot escape into core callers. */
+export async function discoverPluginToolResult(tool: PluginTool): Promise<PluginDiscoverResult> {
+  let raw: DiscoveredPluginSession[];
+  try {
+    raw = await tool.discover();
+  } catch (err) {
+    warnOnce(`discover:${tool.id}`, `plugin tool "${tool.id}" discover() failed: ${String(err)}`);
+    return { ok: false, sessions: [] };
+  }
+  if (!Array.isArray(raw)) {
+    warnOnce(`discover-shape:${tool.id}`, `plugin tool "${tool.id}" discover() returned a non-array value`);
+    return { ok: false, sessions: [] };
+  }
+  const sessions: DiscoveredPluginSession[] = [];
+  for (const item of raw) {
+    const parsed = discoveredSessionSchema.safeParse(item);
+    if (!parsed.success) {
+      warnOnce(`discover-entry:${tool.id}`, `plugin tool "${tool.id}" discover() returned a malformed entry (skipped)`);
+      continue;
+    }
+    sessions.push(parsed.data);
+  }
+  return { ok: true, sessions };
 }
 
 /** Fail-open discovery across a single plugin tool. */
 export async function discoverFromPluginTool(tool: PluginTool): Promise<DiscoveredPluginSession[]> {
-  try {
-    return await tool.discover();
-  } catch (err) {
-    warnOnce(`discover:${tool.id}`, `plugin tool "${tool.id}" discover() failed: ${String(err)}`);
-    return [];
-  }
+  return (await discoverPluginToolResult(tool)).sessions;
 }
 
 /** Fail-open stat for a plugin tool. */
@@ -454,16 +558,26 @@ export function statPluginSession(tool: PluginTool, filePath: string): { mtimeMs
   }
 }
 
-/** Fail-open read + normalization to JSONL lines for a plugin tool. */
-export function readPluginSessionLines(tool: PluginTool, filePath: string): string[] {
+export interface PluginReadResult {
+  ok: boolean;
+  lines: string[];
+}
+
+/** Fail-open read + normalization preserving whether the plugin read succeeded. */
+export function readPluginSessionResult(tool: PluginTool, filePath: string): PluginReadResult {
   try {
     const normalized = tool.read(filePath);
-    if (!normalized) return [];
-    return serializeNormalizedSession(normalized);
+    if (!normalized) return { ok: false, lines: [] };
+    return { ok: true, lines: serializeNormalizedSession(normalized) };
   } catch (err) {
     warnOnce(`read:${tool.id}`, `plugin tool "${tool.id}" read() failed: ${String(err)}`);
-    return [];
+    return { ok: false, lines: [] };
   }
+}
+
+/** Fail-open read + normalization to JSONL lines for a plugin tool. */
+export function readPluginSessionLines(tool: PluginTool, filePath: string): string[] {
+  return readPluginSessionResult(tool, filePath).lines;
 }
 
 /** Fail-open subagent text collection for a plugin tool. */
@@ -477,15 +591,30 @@ export function collectPluginSubagentText(tool: PluginTool, filePath: string): s
   }
 }
 
-/** Fail-open usage extraction for a plugin tool. */
+/** Fail-open usage extraction for a plugin tool with runtime shape validation. */
 export async function collectPluginUsage(tool: PluginTool, opts: PluginUsageOptions): Promise<PluginUsageEvent[]> {
   if (!tool.usage) return [];
+  let raw: PluginUsageEvent[];
   try {
-    return await tool.usage(opts);
+    raw = await tool.usage(opts);
   } catch (err) {
     warnOnce(`usage:${tool.id}`, `plugin tool "${tool.id}" usage() failed: ${String(err)}`);
     return [];
   }
+  if (!Array.isArray(raw)) {
+    warnOnce(`usage-shape:${tool.id}`, `plugin tool "${tool.id}" usage() returned a non-array value`);
+    return [];
+  }
+  const events: PluginUsageEvent[] = [];
+  for (const item of raw) {
+    const parsed = usageEventSchema.safeParse(item);
+    if (!parsed.success) {
+      warnOnce(`usage-entry:${tool.id}`, `plugin tool "${tool.id}" usage() returned a malformed event (skipped)`);
+      continue;
+    }
+    events.push(parsed.data);
+  }
+  return events;
 }
 
 /** Fail-open resume command builder for a plugin tool. */

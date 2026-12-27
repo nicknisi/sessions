@@ -193,15 +193,12 @@ export async function gatherUsage(
   // User-installed O3 plugins emit UsageEvents directly (deduped via dedupeEvents so
   // forked/replayed responses never double-count).
   await ensurePluginsLoaded();
-  const pluginRaw: UsageEvent[] = [];
+  const pluginEvents: UsageEvent[] = [];
   for (const pluginTool of getPluginTools()) {
     if (!want(pluginTool.id)) continue;
     const rawEvents = await collectPluginUsage(pluginTool, { since: opts.since, offline: opts.offline });
-    for (const ev of rawEvents) {
-      pluginRaw.push({ ...ev, tool: pluginTool.id });
-    }
+    pluginEvents.push(...dedupeEvents(rawEvents.map((ev) => ({ ...ev, tool: pluginTool.id }))));
   }
-  const pluginEvents = dedupeEvents(pluginRaw);
 
   const direct = async (): Promise<GatheredUsage> => ({
     events: [...(await gatherDirect(roots, want, opts.since)), ...opencode, ...pluginEvents],

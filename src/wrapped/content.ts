@@ -598,7 +598,9 @@ export async function computeContentStats(opts: ContentOptions): Promise<
   // Wrapped never searches, so it skips the embedding pass a fresh index would
   // otherwise spend minutes on; the next search refresh fills it in.
   const db = await getIndexDb({ embed: false, onProgress: opts.onProgress });
-  const tool = opts.tool ? (INDEX_TOOL[opts.tool] ?? opts.tool) : null;
+  const tool = opts.tool
+    ? ((Object.hasOwn(INDEX_TOOL, opts.tool) ? INDEX_TOOL[opts.tool] : undefined) ?? opts.tool)
+    : null;
   const params: SqlParams = { $from: opts.from, $to: opts.to };
   let toolWhere = '';
   if (tool) {
