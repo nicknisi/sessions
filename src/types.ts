@@ -1,4 +1,5 @@
-export type Tool = 'claude' | 'pi' | 'codex' | 'opencode';
+export type BuiltinTool = 'claude' | 'pi' | 'codex' | 'opencode';
+export type Tool = BuiltinTool | (string & {});
 
 /** A search match localized to one message inside a session. */
 export interface MessageHit {

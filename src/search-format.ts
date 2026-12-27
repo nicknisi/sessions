@@ -1,6 +1,9 @@
 // src/search-format.ts
 import { basename } from 'node:path';
 import type { MessageHit, SessionResult, Tool } from './types';
+import { buildPluginResumeCommand, findPluginTool } from './plugins/registry';
+import { extractNormalizedResumeCommand } from './plugins/normalize';
+import { readSessionLines } from './session-io';
 
 /** What a resume command needs from a session — a SessionResult satisfies it as-is. */
 export interface ResumeTarget {
@@ -34,6 +37,18 @@ export function buildResumeCommand(s: ResumeTarget, opts: { fork?: boolean } = {
       // The index's codex id is the file stem, `rollout-<timestamp>-<uuid>`; the CLI takes the uuid.
       const id = TRAILING_UUID.exec(s.sessionId)?.[0];
       return id ? `${cd} && codex ${fork ? 'fork' : 'resume'} ${id}` : cd;
+    }
+    default: {
+      const pluginTool = findPluginTool(s.tool);
+      if (pluginTool) {
+        const custom = buildPluginResumeCommand(pluginTool, s, opts);
+        if (custom) return custom;
+      }
+      // Fall back to a per-session resumeCommand embedded in the normalized header
+      // (keeps cloud session URLs working even when read from the vault).
+      const embedded = extractNormalizedResumeCommand(readSessionLines(s.filePath, s.tool));
+      if (embedded) return embedded;
+      return cd;
     }
   }
 }

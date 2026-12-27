@@ -8,16 +8,31 @@
 // stale, or corrupt index degrades to "no intent", never to an error.
 import { Database } from 'bun:sqlite';
 import { getDbPath } from '../cache.ts';
-import type { ToolId } from './types.ts';
+import type { BuiltinToolId, ToolId } from './types.ts';
 
 // The report and the index name the same tool differently ('claude-code' is the
-// usage-contract id, 'claude' is the index's).
+// usage-contract id, 'claude' is the index's). Plugin tools share one id across both.
 const INDEX_TOOL = {
   'claude-code': 'claude',
   pi: 'pi',
   codex: 'codex',
   opencode: 'opencode',
-} satisfies Record<ToolId, string>;
+} satisfies Record<BuiltinToolId, string>;
+
+function indexToolOf(id: ToolId): string {
+  switch (id) {
+    case 'claude-code':
+      return INDEX_TOOL['claude-code'];
+    case 'pi':
+      return INDEX_TOOL.pi;
+    case 'codex':
+      return INDEX_TOOL.codex;
+    case 'opencode':
+      return INDEX_TOOL.opencode;
+    default:
+      return id;
+  }
+}
 
 export interface SessionKey {
   tool: ToolId;
@@ -73,7 +88,7 @@ export function lookupIntents(keys: SessionKey[]): Map<string, string> {
     }
 
     for (const k of keys) {
-      const row = best.get(keyOf(INDEX_TOOL[k.tool], k.sessionId));
+      const row = best.get(keyOf(indexToolOf(k.tool), k.sessionId));
       const intent = row?.custom_title || row?.first_prompt;
       if (intent) out.set(keyOf(k.tool, k.sessionId), tidy(intent));
     }

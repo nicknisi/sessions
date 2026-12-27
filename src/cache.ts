@@ -36,6 +36,15 @@ import { extractErrors } from './extract-errors';
 import { extractThinking } from './extract-thinking';
 import { extractCustomContext } from './extract-custom';
 import { discoverOpencodeSessions, collectOpencodeSubagentText, closeOpencodeDb, opencodeStat } from './opencode';
+import {
+  closePluginTools,
+  collectPluginSubagentText,
+  discoverFromPluginTool,
+  ensurePluginsLoaded,
+  findPluginTool,
+  getPluginTools,
+  statPluginSession,
+} from './plugins/registry';
 import { readSessionLines, resolveSubagentsDir, statSession } from './session-io';
 import {
   archiveFile,
@@ -170,6 +179,7 @@ export function closeDb(): void {
   _lastRefreshAt = 0;
   _lastRefreshResult = { total: 0, updated: 0 };
   closeOpencodeDb();
+  closePluginTools();
 }
 
 /** The index must be rebuilt by `sessions index` (external mode). A distinct type so
@@ -450,6 +460,14 @@ async function discoverFiles(): Promise<FileEntry[]> {
   // Returns [] when the DB is absent.
   entries.push(...discoverOpencodeSessions());
 
+  // User-installed O3 plugins (src/plugins/). Loaded lazily once per plugins dir.
+  await ensurePluginsLoaded();
+  for (const pluginTool of getPluginTools()) {
+    for (const s of await discoverFromPluginTool(pluginTool)) {
+      entries.push({ path: s.path, tool: pluginTool.id });
+    }
+  }
+
   // Vault-only sessions: transcripts whose live source is gone but whose archived
   // copy survives. Appended under their ORIGINAL path so they re-index with the same
   // identity; parsing reads through the session-io vault fallback. Skip any path a
@@ -489,6 +507,8 @@ function collectSubagentContent(filePath: string): string {
 function collectSubagentText(filePath: string, tool: Tool): string {
   if (tool === 'claude') return collectSubagentContent(filePath);
   if (tool === 'opencode') return collectOpencodeSubagentText(filePath);
+  const pluginTool = findPluginTool(tool);
+  if (pluginTool) return collectPluginSubagentText(pluginTool, filePath);
   return '';
 }
 
@@ -521,6 +541,8 @@ function tryArchive(ctx: RefreshCtx, write: () => void): void {
 // session (source gone) is served from the vault and must never be re-archived.
 function liveSourcePresent(filePath: string, tool: Tool): boolean {
   if (tool === 'opencode') return opencodeStat(filePath) !== null;
+  const pluginTool = findPluginTool(tool);
+  if (pluginTool) return statPluginSession(pluginTool, filePath) !== null;
   return existsSync(filePath);
 }
 

@@ -20,6 +20,8 @@ interface JsonLine {
   timestamp?: string;
   sessionId?: string;
   gitBranch?: string;
+  /** Normalized plugin session headers carry optional branch metadata here. */
+  branch?: string;
   customTitle?: string;
   /** Pi `session_info` entries: the session's name (`pi --name`, `/name`). */
   name?: string;
@@ -100,11 +102,12 @@ export function extractSessionMetadata(lines: string[], tool: Tool): SessionMeta
     if (!cwd) {
       if (tool === 'claude' && d.cwd) {
         cwd = d.cwd;
-      } else if ((tool === 'pi' || tool === 'opencode') && d.type === 'session' && d.cwd) {
-        cwd = d.cwd;
       } else if (tool === 'codex' && d.type === 'session_meta') {
         const value = asJsonString(d.payload?.cwd);
         if (value) cwd = value;
+      } else if (tool !== 'claude' && tool !== 'codex' && d.type === 'session' && d.cwd) {
+        // Pi's native shape; OpenCode and normalized plugins emit the same session header.
+        cwd = d.cwd;
       }
     }
 
@@ -140,6 +143,9 @@ export function extractSessionMetadata(lines: string[], tool: Tool): SessionMeta
       if (b) branch = b;
     } else if (tool === 'codex' && !branch && d.type === 'session_meta') {
       const b = asJsonString(asJsonObject(d.payload?.git)?.branch);
+      if (b) branch = b;
+    } else if (tool !== 'claude' && tool !== 'codex' && !branch && d.type === 'session') {
+      const b = asJsonString(d.branch);
       if (b) branch = b;
     }
   }
@@ -182,14 +188,14 @@ export function getCwdFromSession(lines: string[], tool: Tool): string {
 
     if (tool === 'claude') {
       if (d.cwd) return d.cwd;
-    } else if (tool === 'pi' || tool === 'opencode') {
-      // Pi's native shape; OpenCode synthesizes the same session line (see src/opencode.ts).
-      if (d.type === 'session' && d.cwd) return d.cwd;
     } else if (tool === 'codex') {
       if (d.type === 'session_meta') {
         const cwd = asJsonString(d.payload?.cwd);
         if (cwd) return cwd;
       }
+    } else {
+      // Pi's native shape; OpenCode and normalized plugins synthesize the same session line.
+      if (d.type === 'session' && d.cwd) return d.cwd;
     }
   }
   return '';
@@ -220,7 +226,13 @@ export function sessionBranch(lines: string[], tool: Tool): string {
     }
     return branch;
   }
-  return ''; // pi, opencode: no git metadata in logs
+  for (const line of lines) {
+    const d = tryParseJson(line);
+    if (d?.type !== 'session') continue;
+    const b = asJsonString(d.branch);
+    if (b) return b;
+  }
+  return ''; // pi, opencode, and plugins without branch metadata
 }
 
 function clean(text: string): string {

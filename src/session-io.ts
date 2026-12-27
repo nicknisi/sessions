@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { type Tool } from './types';
 import { isOpencodePath, readOpencodeSession, opencodeStat } from './opencode';
+import { findPluginTool, findPluginToolForPath, readPluginSessionLines, statPluginSession } from './plugins/registry';
 import {
   getArchiveDir,
   getManifestPath,
@@ -54,10 +55,16 @@ export function readSessionLines(filePath: string, tool?: Tool): string[] {
     if (lines.length > 0) return lines;
     // DB row (or the whole DB) is gone — fall back to the vault export below.
   } else {
-    try {
-      return readFileSync(filePath, 'utf-8').trimEnd().split('\n');
-    } catch {
-      // Live source missing — fall back to the vault copy below.
+    const pluginTool = tool !== undefined ? findPluginTool(tool) : findPluginToolForPath(filePath);
+    if (pluginTool) {
+      const lines = readPluginSessionLines(pluginTool, filePath);
+      if (lines.length > 0) return lines;
+    } else {
+      try {
+        return readFileSync(filePath, 'utf-8').trimEnd().split('\n');
+      } catch {
+        // Live source missing — fall back to the vault copy below.
+      }
     }
   }
   const entry = vaultEntry(filePath);
@@ -69,17 +76,23 @@ export function readSessionLines(filePath: string, tool?: Tool): string[] {
   return [];
 }
 
-/** Cache-invalidation signal for a session: filesystem stat for JSONL tools, DB metadata for OpenCode. */
+/** Cache-invalidation signal for a session: filesystem stat for JSONL tools, DB/plugin metadata for OpenCode and plugins. */
 export function statSession(filePath: string, tool: Tool): { mtimeMs: number; size: number } | null {
   if (tool === 'opencode') {
     const s = opencodeStat(filePath);
     if (s) return s;
   } else {
-    try {
-      const s = statSync(filePath);
-      return { mtimeMs: s.mtimeMs, size: s.size };
-    } catch {
-      // Live source missing — fall back to the vault copy below.
+    const pluginTool = findPluginTool(tool);
+    if (pluginTool) {
+      const s = statPluginSession(pluginTool, filePath);
+      if (s) return s;
+    } else {
+      try {
+        const s = statSync(filePath);
+        return { mtimeMs: s.mtimeMs, size: s.size };
+      } catch {
+        // Live source missing — fall back to the vault copy below.
+      }
     }
   }
   const entry = vaultEntry(filePath);

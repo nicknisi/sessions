@@ -28,6 +28,7 @@ import { z } from 'zod';
 import { type Tool } from '../types';
 import { getArchiveDir } from '../paths';
 import { serializeOpencodeSession } from '../opencode';
+import { findPluginTool, readPluginSessionLines } from '../plugins/registry';
 
 export { getArchiveDir };
 
@@ -66,7 +67,7 @@ function encodePath(originalPath: string): string {
  * untouched by the manifest being unreadable.
  */
 const vaultEntrySchema = z.object({
-  tool: z.enum(['claude', 'pi', 'codex', 'opencode']),
+  tool: z.string().min(1),
   cwd: z.string(),
   sessionId: z.string(),
   mtime: z.number(),
@@ -140,7 +141,12 @@ export function archiveFile(
   if (entry.tool === 'opencode') {
     writeFileSync(vaultPath, serializeOpencodeSession(entry.path));
   } else {
-    copyFileSync(entry.path, vaultPath);
+    const pluginTool = findPluginTool(entry.tool);
+    if (pluginTool) {
+      writeFileSync(vaultPath, readPluginSessionLines(pluginTool, entry.path).join('\n'));
+    } else {
+      copyFileSync(entry.path, vaultPath);
+    }
   }
   if (entry.tool === 'claude') copySubagents(subagentsDir(entry.path), subagentsDir(vaultPath));
 

@@ -8,6 +8,7 @@ import {
   jsonStrings,
   type JsonObject,
 } from './extract-util';
+import { extractNormalizedFilesEdited, extractNormalizedFilesRead } from './plugins/normalize';
 
 /** Upper bound on stored edited-file paths per session (bounds the indexed column). */
 export const MAX_FILES = 50;
@@ -144,6 +145,7 @@ export function extractFiles(lines: string[], tool: Tool): string[] {
   else if (tool === 'codex') extractCodex(lines, push);
   else if (tool === 'pi') extractPi(lines, push);
   else if (tool === 'opencode') extractOpencode(lines, push);
+  else extractNormalizedFilesEdited(lines, push);
 
   return out;
 }
@@ -196,6 +198,7 @@ export function extractFilesRead(lines: string[], tool: Tool): string[] {
   if (tool === 'claude') extractClaudeRead(lines, push);
   else if (tool === 'pi') extractPiRead(lines, push);
   else if (tool === 'opencode') extractOpencodeRead(lines, push);
+  else if (tool !== 'codex') extractNormalizedFilesRead(lines, push);
   return out;
 }
 

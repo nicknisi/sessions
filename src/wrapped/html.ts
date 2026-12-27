@@ -1187,9 +1187,11 @@ ${heatmap(d.rhythm.heat, d.rhythm.peakHour, d.rhythm.peakWeekday)}
         const p = Math.round(share * 100);
         return share > 0 && p < 1 ? '<1%' : `${p}%`;
       };
+      const toolPillMetric = (t: { share: number; sessions: number }): string =>
+        t.share > 0 || t.sessions === 0 ? sharePct(t.share) : `${t.sessions} sess`;
       const toolStrip =
         d.tools.length > 1
-          ? `<div class="pills">${d.tools.map((t) => `<span class="pill">${esc(t.label)} ${sharePct(t.share)}</span>`).join('')}</div>`
+          ? `<div class="pills">${d.tools.map((t) => `<span class="pill">${esc(t.label)} ${toolPillMetric(t)}</span>`).join('')}</div>`
           : '';
       cards.push({
         id: 'models',

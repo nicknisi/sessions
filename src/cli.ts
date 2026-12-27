@@ -1,9 +1,8 @@
 import { C, disableColors } from './colors';
-import { type Tool, type CliArgs } from './types';
+import { type CliArgs } from './types';
 import type { SearchOptions } from './cache';
 import { resolveRepo } from './repo';
-
-const VALID_TOOLS = new Set<string>(['claude', 'codex', 'pi', 'opencode']);
+import { getPluginCommands, isValidTool, validToolIds } from './plugins/registry';
 
 function usage(): never {
   process.stderr.write(`${C.bold}sessions${C.reset} — find and resume AI coding sessions
@@ -18,7 +17,7 @@ ${C.bold}Usage:${C.reset}
 
 ${C.bold}Options:${C.reset}
   --here           Scope to current git repo (default: all projects)
-  --tool <name>    Filter: claude, codex, pi, opencode
+  --tool <name>    Filter: claude, codex, pi, opencode (or plugin tool)
   --errored        Only sessions that hit an error
   --file <path>    Only sessions that touched or read this path (substring
                    match; repeatable — every path must match). Newest first
@@ -79,6 +78,7 @@ ${C.bold}Commands:${C.reset}
   setup            Install plugin and configure MCP for detected tools
                    --hooks opts in to SessionStart auto-injection (off by
                    default); without it, an interactive prompt asks when on a TTY
+  plugin           Manage local JS/TS plugins (list, add <path>, remove <name>)
   uninstall        Remove plugin, MCP config, and the SessionStart hook
   cleanup          Uninstall plugin + clear search index (full reset)
 
@@ -87,7 +87,16 @@ ${C.bold}Search:${C.reset}
   With an argument, greps across session content for matching
   sessions, then opens fzf with the results.
 `);
+  const pluginHelp = formatPluginCommandsHelp();
+  if (pluginHelp) process.stderr.write(pluginHelp);
   process.exit(0);
+}
+
+function formatPluginCommandsHelp(): string {
+  const cmds = getPluginCommands();
+  if (cmds.length === 0) return '';
+  const lines = cmds.map((c) => `  ${c.name.padEnd(16)} ${c.description}`);
+  return `\n${C.bold}Plugin commands:${C.reset}\n${lines.join('\n')}\n`;
 }
 
 function die(msg: string): never {
@@ -107,11 +116,10 @@ export function parseArgs(argv: string[]): CliArgs {
         usage();
       case '--tool':
         i++;
-        if (!argv[i] || !VALID_TOOLS.has(argv[i]!)) {
-          die(`--tool requires one of: claude, codex, pi, opencode`);
+        if (!argv[i] || !isValidTool(argv[i]!)) {
+          die(`--tool requires one of: ${validToolIds().join(', ')}`);
         }
-        // SAFETY: VALID_TOOLS.has() above proves argv[i] is a Tool.
-        args.toolFilter = argv[i] as Tool;
+        args.toolFilter = argv[i]!;
         break;
       case '--here':
         args.scopeHere = true;
