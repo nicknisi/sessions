@@ -1,0 +1,429 @@
+namespace sessions_blood
+
+pub const RRF_K: u64 = 60
+pub const DEFAULT_ABSTENTION_THRESHOLD: f64 = 0.45
+priv const EMBED_BATCH_SIZE: u64 = 16
+priv const EMBED_DOC_MAX: u64 = 2000
+
+pub struct EmbedderConfig {
+    pub provider: str  // "ollama" | "openai" | "tei"
+    pub id: str        // "ollama:<model>" | "openai:<model>" | "tei:<model>"
+    pub base_url: str
+    pub model: str
+    pub api_key: str
+}
+
+pub struct StoredVectorRow {
+    pub file_path: str
+    pub dim: u64
+    pub vec: Vec<f64>
+}
+
+pub struct SimilarHit {
+    pub file_path: str
+    pub sim: f64
+}
+
+pub fn abstention_threshold() -> f64 needs { std.sys.Env } {
+    let raw = (std.sys.Env.var("SESSIONS_EMBED_THRESHOLD") ?? "").trim()
+    if raw.is_empty() { return DEFAULT_ABSTENTION_THRESHOLD }
+    let parsed: Option<f64> = try std.num.parse_f64(raw)
+    match parsed {
+        .Some(v) if v > 0.0 && v < 1.0 => v
+        _ => DEFAULT_ABSTENTION_THRESHOLD
+    }
+}
+
+pub fn cosine_similarity(a: [f64], b: [f64]) -> f64 needs { Sqlite } {
+    if a.len() != b.len() || a.len() == 0 { return 0.0 }
+    let dot: f64 = 0.0
+    let na: f64 = 0.0
+    let nb: f64 = 0.0
+    let i: u64 = 0
+    while i < a.len() {
+        let x = a[i]
+        let y = b[i]
+        dot += x * y
+        na += x * x
+        nb += y * y
+        i += 1
+    }
+    if na == 0.0 || nb == 0.0 { return 0.0 }
+    dot / (math_sqrt(na) * math_sqrt(nb))
+}
+
+pub fn top_k_similar(query: [f64], rows: [StoredVectorRow], k: u64) -> Vec<SimilarHit> needs { Sqlite } {
+    let scored: Vec<SimilarHit> = []
+    for r in rows {
+        if r.dim != query.len() { continue }
+        let sim = cosine_similarity(query, r.vec.view_of())
+        scored.push(SimilarHit { file_path: r.file_path.clone(), sim })
+    }
+    scored.sort_by { a, b =>
+        if a.sim > b.sim { .Less }
+        else if a.sim < b.sim { .Greater }
+        else { .Equal }
+    }
+    if scored.len() > k { scored.slice(0, k) } else { move scored }
+}
+
+pub fn fuse_rrf(lexical: [str], semantic: [str], k: u64) -> Map<str, f64> {
+    let scores: Map<str, f64> = Map.new()
+    let i: u64 = 0
+    while i < lexical.len() {
+        let id = lexical[i]
+        let prev = scores.lookup(id) ?? 0.0
+        scores.insert(id.clone(), prev + 1.0 / (k + i + 1).to_f64())
+        i += 1
+    }
+    i = 0
+    while i < semantic.len() {
+        let id = semantic[i]
+        let prev = scores.lookup(id) ?? 0.0
+        scores.insert(id.clone(), prev + 1.0 / (k + i + 1).to_f64())
+        i += 1
+    }
+    move scores
+}
+
+// ——— HTTP via system curl (avoids Blood pre-alpha TLS, honors system trust store) ———
+
+priv fn curl_get(url: str, api_key: str, max_secs: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-sSf")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, max_secs)
+    if !api_key.is_empty() {
+        std.sys.arg(mut cmd, "-H")
+        std.sys.arg(mut cmd, "Authorization: Bearer $api_key")
+    }
+    std.sys.arg(mut cmd, url)
+    let out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match out {
+        .Some(o) => .Some(move o.stdout)
+        .None => .None
+    }
+}
+
+priv fn curl_post_json(url: str, body: str, api_key: str, max_secs: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-sSf")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, max_secs)
+    std.sys.arg(mut cmd, "-X")
+    std.sys.arg(mut cmd, "POST")
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "Content-Type: application/json")
+    if !api_key.is_empty() {
+        std.sys.arg(mut cmd, "-H")
+        std.sys.arg(mut cmd, "Authorization: Bearer $api_key")
+    }
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, "@-")
+    std.sys.arg(mut cmd, url)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if (try child.write_all(std.bytes.of_str(body).view_of())) is .Err(_) {
+        child.abort()
+        return .None
+    }
+    child.close_stdin()
+    let out_buf = std.bytes.Bytes.new()
+    while true {
+        let n = child.read_stdout_some(mut out_buf) catch { std.sys.IoError { .. } => break }
+        if n == 0 { break }
+    }
+    let exit = child.close_exit() catch { std.sys.IoError { .. } => return .None }
+    match exit {
+        .Code { code } if code == 0 => .Some(out_buf.to_str() ?? "")
+        _ => .None
+    }
+}
+
+priv fn model_name_matches(listed: str, want: str) -> bool {
+    listed == want || listed.starts_with("$want:") || want.starts_with("$listed:")
+}
+
+priv fn valid_http_url(raw: str) -> Option<str> {
+    let t = trim_trailing_slashes(raw.trim())
+    if t.starts_with("http://") || t.starts_with("https://") {
+        .Some(move t)
+    } else {
+        .None
+    }
+}
+
+pub fn detect_embedder() -> Option<EmbedderConfig> needs { std.sys.Env, std.sys.Process } {
+    if (std.sys.Env.var("SESSIONS_DISABLE_EMBED") ?? "") == "1" { return .None }
+    let prov = (std.sys.Env.var("SESSIONS_EMBED_PROVIDER") ?? "ollama").trim()
+    if prov.is_empty() || prov == "ollama" {
+        let raw_url = std.sys.Env.var("SESSIONS_OLLAMA_URL") ?? "http://localhost:11434"
+        let .Some(base) = valid_http_url(raw_url) else { return .None }
+        let model = std.sys.Env.var("SESSIONS_OLLAMA_MODEL") ?? "nomic-embed-text"
+        let .Some(tags_raw) = curl_get("$base/api/tags", "", "0.25") else { return .None }
+        let val = std.json.Value.parse(tags_raw) catch { std.json.Bad { .. } => return .None }
+        let .Some(models) = val.get_view("models") else { return .None }
+        if !models.is_array() { return .None }
+        let listed = false
+        let i: u64 = 0
+        while i < models.len() {
+            if models.at_view(i) is .Some(m) {
+                if m.get_view("name") is .Some(nv) {
+                    if nv.as_str() is .Some(name) && model_name_matches(name, model) {
+                        listed = true
+                        break
+                    }
+                }
+            }
+            i += 1
+        }
+        if !listed { return .None }
+        return .Some(EmbedderConfig {
+            provider: "ollama",
+            id: "ollama:$model",
+            base_url: move base,
+            model: move model,
+            api_key: "",
+        })
+    }
+    if prov == "openai" {
+        let raw_url = std.sys.Env.var("SESSIONS_EMBED_URL") ?? "https://api.openai.com/v1"
+        let .Some(base) = valid_http_url(raw_url) else { return .None }
+        let model = std.sys.Env.var("SESSIONS_EMBED_MODEL") ?? "text-embedding-3-small"
+        let key = std.sys.Env.var("SESSIONS_EMBED_API_KEY") ?? ""
+        if key.is_empty() && base == "https://api.openai.com/v1" {
+            key = std.sys.Env.var("OPENAI_API_KEY") ?? ""
+        }
+        if key.is_empty() && base == "https://api.openai.com/v1" { return .None }
+        return .Some(EmbedderConfig {
+            provider: "openai",
+            id: "openai:$model",
+            base_url: move base,
+            model: move model,
+            api_key: move key,
+        })
+    }
+    if prov == "tei" {
+        let raw_url = std.sys.Env.var("SESSIONS_EMBED_URL") ?? "http://localhost:8080"
+        let .Some(base) = valid_http_url(raw_url) else { return .None }
+        let key = std.sys.Env.var("SESSIONS_EMBED_API_KEY") ?? ""
+        let .Some(info_raw) = curl_get("$base/info", key, "0.25") else { return .None }
+        let val = std.json.Value.parse(info_raw) catch { std.json.Bad { .. } => return .None }
+        let .Some(mid_v) = val.get_view("model_id") else { return .None }
+        let .Some(mid) = mid_v.as_str() else { return .None }
+        if mid.is_empty() { return .None }
+        return .Some(EmbedderConfig {
+            provider: "tei",
+            id: "tei:$mid",
+            base_url: move base,
+            model: move mid,
+            api_key: move key,
+        })
+    }
+    .None
+}
+
+@derive(std.Json)
+priv struct OllamaEmbedReq {
+    model: str
+    input: Vec<str>
+}
+
+@derive(std.Json)
+priv struct OpenAiEmbedReq {
+    model: str
+    input: Vec<str>
+    encoding_format: str
+}
+
+@derive(std.Json)
+priv struct TeiEmbedReq {
+    inputs: Vec<str>
+    truncate: bool
+}
+
+priv fn parse_vec_array(arr: std.json.Value) -> Option<Vec<f64>> {
+    if !arr.is_array() || arr.len() == 0 { return .None }
+    let out: Vec<f64> = Vec.with_capacity(arr.len())
+    let i: u64 = 0
+    while i < arr.len() {
+        let .Some(el) = arr.at_view(i) else { return .None }
+        let .Some(f) = el.as_f64() else { return .None }
+        out.push(f)
+        i += 1
+    }
+    .Some(move out)
+}
+
+pub fn embed_texts(cfg: EmbedderConfig, texts: [str], timeout_secs: str) -> Option<Vec<Vec<f64>>> needs { std.sys.Process } {
+    let inputs: Vec<str> = []
+    for t in texts { inputs.push(t.clone()) }
+    if inputs.is_empty() { return .Some([]) }
+
+    if cfg.provider == "ollama" {
+        let req_body = std.json.encode(OllamaEmbedReq { model: cfg.model.clone(), input: move inputs })
+        let .Some(resp_raw) = curl_post_json("${cfg.base_url}/api/embed", req_body, "", timeout_secs) else { return .None }
+        let val = std.json.Value.parse(resp_raw) catch { std.json.Bad { .. } => return .None }
+        let .Some(embs) = val.get_view("embeddings") else { return .None }
+        if !embs.is_array() || embs.len() != texts.len() { return .None }
+        let out: Vec<Vec<f64>> = Vec.with_capacity(embs.len())
+        let i: u64 = 0
+        while i < embs.len() {
+            let .Some(ev) = embs.at_view(i) else { return .None }
+            let .Some(vec) = parse_vec_array(ev) else { return .None }
+            out.push(move vec)
+            i += 1
+        }
+        return .Some(move out)
+    }
+
+    if cfg.provider == "openai" {
+        let req_body = std.json.encode(OpenAiEmbedReq { model: cfg.model.clone(), input: move inputs, encoding_format: "float" })
+        let .Some(resp_raw) = curl_post_json("${cfg.base_url}/embeddings", req_body, cfg.api_key, timeout_secs) else { return .None }
+        let val = std.json.Value.parse(resp_raw) catch { std.json.Bad { .. } => return .None }
+        let .Some(data) = val.get_view("data") else { return .None }
+        if !data.is_array() || data.len() != texts.len() { return .None }
+        let by_idx: Map<u64, Vec<f64>> = Map.new()
+        let i: u64 = 0
+        while i < data.len() {
+            let .Some(item) = data.at_view(i) else { return .None }
+            let .Some(idx_v) = item.get_view("index") else { return .None }
+            let .Some(idx) = idx_v.as_u64() else { return .None }
+            let .Some(emb_v) = item.get_view("embedding") else { return .None }
+            let .Some(vec) = parse_vec_array(emb_v) else { return .None }
+            by_idx.insert(idx, move vec)
+            i += 1
+        }
+        let out: Vec<Vec<f64>> = Vec.with_capacity(texts.len())
+        i = 0
+        while i < texts.len() {
+            let .Some(v) = by_idx.remove(i) else { return .None }
+            out.push(move v)
+            i += 1
+        }
+        return .Some(move out)
+    }
+
+    if cfg.provider == "tei" {
+        let req_body = std.json.encode(TeiEmbedReq { inputs: move inputs, truncate: true })
+        let .Some(resp_raw) = curl_post_json("${cfg.base_url}/embed", req_body, cfg.api_key, timeout_secs) else { return .None }
+        let val = std.json.Value.parse(resp_raw) catch { std.json.Bad { .. } => return .None }
+        if !val.is_array() || val.len() != texts.len() { return .None }
+        let out: Vec<Vec<f64>> = Vec.with_capacity(val.len())
+        let i: u64 = 0
+        while i < val.len() {
+            let .Some(ev) = val.at_view(i) else { return .None }
+            let .Some(vec) = parse_vec_array(ev) else { return .None }
+            out.push(move vec)
+            i += 1
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+pub fn has_any_session_vectors(db: Db) -> bool needs { Sqlite } {
+    let st = db.prepare("SELECT 1 FROM session_vectors LIMIT 1") catch { SqlError { .. } => return false }
+    defer st.finalize()
+    st.step() ?? false
+}
+
+pub fn load_session_vectors_for_model(db: Db, model_id: str) -> Vec<StoredVectorRow> needs { Sqlite } {
+    let out: Vec<StoredVectorRow> = []
+    let st = db.prepare("SELECT file_path, dim, vec FROM session_vectors WHERE model = ?") catch {
+        SqlError { .. } => return move out
+    }
+    defer st.finalize()
+    if (try st.bind_text(1, model_id)) is .Err(_) { return move out }
+    while st.step() ?? false {
+        let fp = st.col_str(0)
+        let dim_raw = st.col_i64(1)
+        let blob = st.col_blob(2)
+        if dim_raw <= 0 || blob.len() < (dim_raw.to_u64() * 4) { continue }
+        let vec = f32_blob_to_f64s(blob.view_of())
+        out.push(StoredVectorRow { file_path: move fp, dim: dim_raw.to_u64(), vec: move vec })
+    }
+    move out
+}
+
+priv struct EmbedCand {
+    file_path: str
+    mtime: f64
+    size: i64
+    doc: str
+}
+
+/// Embed any sessions missing/stale in `session_vectors` when an embedder is available.
+/// Fail-open: silently no-ops when no embedder is configured/running.
+pub fn embed_missing_vectors(db: Db) needs { Sqlite, std.sys.Env, std.sys.Process } {
+    let .Some(cfg) = detect_embedder() else { return }
+    let stale: Vec<EmbedCand> = []
+    if (try db.prepare("""
+        SELECT s.file_path, s.mtime, s.size, s.custom_title, s.first_prompt, s.files_touched, s.closing_user, s.closing_assistant
+        FROM sessions s
+        LEFT JOIN session_vectors v ON v.file_path = s.file_path
+        WHERE v.file_path IS NULL OR v.model != ? OR v.mtime != s.mtime OR v.size != s.size
+    """)) is .Ok(st) {
+        defer st.finalize()
+        if (try st.bind_text(1, cfg.id)) is .Ok(_) {
+            while st.step() ?? false {
+                let fp = st.col_str(0)
+                let mt = st.col_f64(1)
+                let sz = st.col_i64(2)
+                let ct = st.col_str(3)
+                let first_p = st.col_str(4)
+                let ft = parse_json_str_array(st.col_str(5))
+                let cu = st.col_str(6)
+                let ca = st.col_str(7)
+                let parts: Vec<str> = []
+                if !ct.is_empty() { parts.push(move ct) }
+                if !first_p.is_empty() { parts.push(move first_p) }
+                if !ft.is_empty() { parts.push("files: ${std.text.join(ft, ", ")}") }
+                if !cu.is_empty() { parts.push(move cu) }
+                if !ca.is_empty() { parts.push(move ca) }
+                let doc = cap_str(std.text.join(parts, "\n"), EMBED_DOC_MAX)
+                if !doc.is_empty() {
+                    stale.push(EmbedCand { file_path: move fp, mtime: mt, size: sz, doc: move doc })
+                }
+            }
+        }
+    }
+    if stale.is_empty() { return }
+
+    let st_ins = db.prepare(
+        "INSERT OR REPLACE INTO session_vectors (file_path, model, dim, vec, mtime, size) VALUES (?, ?, ?, ?, ?, ?)",
+    ) catch { SqlError { .. } => return }
+    defer st_ins.finalize()
+
+    let i: u64 = 0
+    while i < stale.len() {
+        let end = i + EMBED_BATCH_SIZE
+        if end > stale.len() { end = stale.len() }
+        let docs: Vec<str> = []
+        let j = i
+        while j < end {
+            docs.push(stale[j].doc.clone())
+            j += 1
+        }
+        let .Some(vecs) = embed_texts(cfg, docs.view_of(), "10") else { return }
+        if vecs.len() != docs.len() { return }
+        if (try db.exec("BEGIN IMMEDIATE")) is .Err(_) { return }
+        let k: u64 = 0
+        while k < vecs.len() {
+            let row = stale[i + k]
+            let blob = f64s_to_f32_blob(vecs[k].view_of())
+            st_ins.reset()
+            let _ = try st_ins.bind_text(1, row.file_path)
+            let _ = try st_ins.bind_text(2, cfg.id)
+            let _ = try st_ins.bind_i64(3, vecs[k].len().to_i64())
+            let _ = try st_ins.bind_blob(4, blob.view_of())
+            let _ = try st_ins.bind_f64(5, row.mtime)
+            let _ = try st_ins.bind_i64(6, row.size)
+            let _ = try st_ins.step()
+            k += 1
+        }
+        let _ = try db.exec("COMMIT")
+        i = end
+    }
+}

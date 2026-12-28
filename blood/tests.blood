@@ -358,10 +358,20 @@ export default {
             assert sr.results[0].files.len() == 1
             assert sr.results[0].files[0] == "src/bridge.ts"
 
-            // Remove the Pi file and confirm pruning drops it!
+            // Remove the live Pi file: vault copy must keep it alive (pruned == 0)!
             std.sys.Fs.remove(pi_file)?
             let r3 = refresh_index(true)?
-            assert r3.pruned == 1
+            assert r3.pruned == 0
+            let vs = vault_status_report(archive_dir())
+            assert vs.contains("vault-only (source gone): 1")
+
+            // Once the vault copy is also removed, refresh_index prunes the vanished row.
+            let vm = load_vault_manifest(archive_dir())
+            if vm.get_view(pi_file) is .Some(ve) {
+                std.sys.Fs.remove(ve.vault_path)?
+            }
+            let r4 = refresh_index(true)?
+            assert r4.pruned == 1
         }
     }
 }
@@ -646,4 +656,176 @@ test "Plugin genuine:false preserves non-genuine marker and extract_session read
     let piex = extract_session(std.bytes.of_str(pi_custom).view_of(), "pi")
     assert piex.custom_context.contains("Decided on FTS5 bigrams")
     assert piex.custom_context.contains("SQLite FTS5")
+}
+
+test "phase 1: build_resume_command_fork" {
+    let cl = build_resume_command_fork("claude", "", "abc-123", "", true)
+    assert cl.contains("--resume abc-123")
+    assert cl.contains("--fork-session")
+    let px = build_resume_command_fork("pi", "", "p1", "/tmp/x.jsonl", true)
+    assert px.contains("--fork")
+    assert px.contains("/tmp/x.jsonl")
+    let cx = build_resume_command_fork("codex", "/tmp", "01900000-0000-7000-8000-000000000001", "", false)
+    assert cx.contains("codex resume 01900000-0000-7000-8000-000000000001")
+    let cxf = build_resume_command_fork("codex", "/tmp", "01900000-0000-7000-8000-000000000001", "", true)
+    assert cxf.contains("codex fork 01900000-0000-7000-8000-000000000001")
+}
+
+test "phase 2: vault archive and codex TOML merge/remove" {
+    provide { std.sys.Host } {
+    provide { Sqlite } {
+        let dir = std.r#test.TempDir.with_prefix("sessions-blood-vault-test-")?
+        defer { let _ = try dir.close() }
+        let src = std.path.join(dir.path(), "sess-1.jsonl")
+        let adir = std.path.join(dir.path(), "archive")
+        let body = "{\"type\":\"user\",\"sessionId\":\"s1\",\"timestamp\":\"2026-05-01T10:00:00Z\",\"message\":{\"content\":\"hi\"}}\n"
+        std.sys.write_text(src, body)?
+        let manifest = load_vault_manifest(adir)
+        let ok = archive_file_to_vault(src, "claude", dir.path(), "s1", 1000.0, body.len().to_i64(), std.bytes.of_str(body).view_of(), mut manifest, adir)
+        assert ok
+        save_vault_manifest(adir, manifest)
+        let m2 = load_vault_manifest(adir)
+        assert m2.contains(src)
+
+        let orig = "model = \"o3\"\n\n[mcp_servers.other]\ncommand = \"other\"\n"
+        let merged_res = merge_codex_config(orig, "/usr/local/bin/sessions")
+        assert merged_res is .Ok(_)
+        if merged_res is .Ok((merged, changed)) {
+            assert changed
+            assert merged.contains("[mcp_servers.sessions]")
+            assert merged.contains("command = \"/usr/local/bin/sessions\"")
+            assert merged.contains("[mcp_servers.other]")
+            let cleaned_res = remove_codex_config(merged)
+            assert cleaned_res is .Ok(_)
+            if cleaned_res is .Ok((cleaned, rm_changed)) {
+                assert rm_changed
+                assert !cleaned.contains("[mcp_servers.sessions]")
+                assert cleaned.contains("[mcp_servers.other]")
+            }
+        }
+    }
+    }
+}
+
+test "phase 3: memory schema and candidate upsert dedup" {
+    provide { std.sys.Host } {
+    provide { Sqlite } {
+        let dir = std.r#test.TempDir.with_prefix("sessions-blood-mem-test-")?
+        defer { let _ = try dir.close() }
+        let mdb = std.path.join(dir.path(), "memory.db")
+        let patch = std.sys.EnvPatch.new().set("SESSIONS_DATA_DIR", dir.path())?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let rec1 = MemoryRecordOut {
+                v: 1,
+                id: "m-test-1",
+                text: "Always run blood check before committing",
+                kind: "preference",
+                scope: MemoryScopeOut { kind: "repo", key: dir.path() },
+                author: "sessions-mined",
+                evidence: MemoryEvidenceOut {
+                    distinct_phrasings: 1,
+                    sessions: ["s1"],
+                    first_seen: "2026-05-01",
+                    last_seen: "2026-05-01",
+                },
+                state: "pending",
+                snoozed_until: .None,
+                always_on: false,
+                merged_into: .None,
+            }
+            let rec2 = MemoryRecordOut {
+                v: 1,
+                id: "m-test-1",
+                text: "Always run blood check before committing",
+                kind: "preference",
+                scope: MemoryScopeOut { kind: "repo", key: dir.path() },
+                author: "sessions-mined",
+                evidence: MemoryEvidenceOut {
+                    distinct_phrasings: 1,
+                    sessions: ["s2"],
+                    first_seen: "2026-05-01",
+                    last_seen: "2026-05-02",
+                },
+                state: "pending",
+                snoozed_until: .None,
+                always_on: false,
+                merged_into: .None,
+            }
+            upsert_memory_candidates([move rec1])?
+            upsert_memory_candidates([move rec2])?
+            let db = Db.open_ro(mdb)?
+            defer db.close()
+            let st = db.prepare("SELECT COUNT(*), evidence FROM memory WHERE state = 'pending'")?
+            defer st.finalize()
+            assert st.step()?
+            assert st.col_i64(0) == 1
+            assert st.col_str(1).contains("s2")
+        }
+    }
+    }
+}
+
+test "phase 4: Float32 BLOB round-trip, cosine similarity, and RRF fusion" {
+    provide { Sqlite } {
+        let v1: Vec<f64> = [1.0, 0.0, 0.5, -0.25]
+        let blob = f64s_to_f32_blob(v1.view_of())
+        assert blob.len() == 16
+        let back = f32_blob_to_f64s(blob.view_of())
+        assert back.len() == 4
+        assert (back[0] - 1.0) < 0.0001 && (back[0] - 1.0) > -0.0001
+        assert (back[3] + 0.25) < 0.0001 && (back[3] + 0.25) > -0.0001
+
+        let sim_self = cosine_similarity(v1.view_of(), v1.view_of())
+        assert sim_self > 0.999
+        let orth: Vec<f64> = [0.0, 1.0, 0.0, 0.0]
+        let sim_orth = cosine_similarity(v1.view_of(), orth.view_of())
+        assert sim_orth < 0.0001 && sim_orth > -0.0001
+
+        let fused = fuse_rrf(["a", "b", "c"], ["b", "d", "a"], 60u64)
+        assert fused.len() == 4
+        assert (fused.lookup("a") ?? 0.0) > (fused.lookup("c") ?? 0.0)
+        assert (fused.lookup("b") ?? 0.0) > (fused.lookup("d") ?? 0.0)
+    }
+}
+
+test "phase 5: report pricing, periods, project resolution" {
+    provide { Sqlite } {
+        assert resolve_report_project(.Some("/Users/nicknisi/Developer/cli/graphql-client")) == "cli"
+        assert resolve_report_project(.Some("/opt/work/my-app/")) == "my-app"
+        assert resolve_report_project(.None) == "unknown"
+
+        let pe = PricingEngine.new()
+        let c_std = pe.compute_cost("claude-opus-4-8", 1_000_000, 100_000, 0, 0, 0, .None, true)
+        assert c_std > 7.49 && c_std < 7.51
+        let c_fast = pe.compute_cost("claude-opus-4-8", 1_000_000, 100_000, 0, 0, 0, .Some("fast"), true)
+        assert c_fast > 14.99 && c_fast < 15.01
+        let c_est = pe.compute_cost("claude-opus-9-9", 1_000_000, 0, 0, 0, 0, .None, true)
+        assert c_est > 4.99 && c_est < 5.01
+        let warns = pe.drain_warnings()
+        assert warns.len() == 1 && warns[0].priced_as == .Some("claude-opus-4-8")
+
+        let per = resolve_report_period("month", .Some("2026-02"), "2026-05-01")
+        assert per is .Ok(("2026-02-01", "2026-02-28", .None))
+    }
+}
+
+test "phase 6: wrapped model canonicalization, streaks/gaps, and extras" {
+    provide { Sqlite } {
+        assert pretty_model("anthropic/claude-opus-4-8[1m]:thinking") == "Opus 4.8"
+        assert pretty_model("claude-haiku-4-5-20251001") == "Haiku 4.5"
+        assert pretty_model("openai/gpt-5.4") == "GPT-5.4"
+        assert !is_real_model("<synthetic>")
+        assert is_junk_cwd(.Some("/var/folders/xx/eval-1"))
+        assert is_junk_cwd(.Some("/Users/x/ClaudeProbe"))
+        assert !is_junk_cwd(.Some("/Users/nicknisi/Developer/sessions"))
+
+        let dates: Vec<str> = ["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-10", "2026-01-11"]
+        let st = longest_streak_range(dates.view_of())
+        assert st is .Some(s) && s.days == 3 && s.from == "2026-01-01" && s.to == "2026-01-03"
+        let gp = longest_gap_range(dates.view_of())
+        assert gp is .Some(g) && g.days == 6 && g.from == "2026-01-04" && g.to == "2026-01-09"
+
+        let ex = coerce_wrapped_extras("```json\n[{\"title\":\"Boss\",\"headline\":\"Shipped at 4am\",\"subline\":\"Again\"}]\n```")
+        assert ex.len() == 1 && ex[0].headline == "Shipped at 4am"
+    }
 }

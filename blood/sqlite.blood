@@ -35,6 +35,15 @@ pub extern service Sqlite {
     fn parse_iso_ms(@ptr s: [u8], len: i32) -> i64 = "sessions_sql_parse_iso_ms"
     fn local_hour(epoch_ms: i64) -> i32 = "sessions_sql_local_hour"
     fn epoch_ms_to_iso(epoch_ms: i64, @ptr mut dst: [u8], cap: i32) -> i32 = "sessions_sql_epoch_ms_to_iso"
+    fn isatty(fd: i32) -> i32 = "sessions_sql_isatty"
+    fn chdir(path: std.ffi.CStr) -> i32 = "sessions_sql_chdir"
+    fn self_exe(@ptr mut dst: [u8], cap: i32) -> i32 = "sessions_sql_self_exe"
+    fn bind_blob(st: u64, idx: i32, @ptr data: [u8], len: i32) -> i32 = "sessions_sql_bind_blob"
+    fn col_blob_copy(st: u64, col: i32, @ptr mut dst: [u8], cap: i32) -> i32 = "sessions_sql_col_blob_copy"
+    fn math_sqrt(x: f64) -> f64 = "sessions_sql_sqrt"
+    fn f64_to_f32_le(v: f64, @ptr mut dst: [u8]) -> () = "sessions_sql_f64_to_f32_le"
+    fn f32_le_to_f64(@ptr src: [u8]) -> f64 = "sessions_sql_f32_le_to_f64"
+    fn local_parts(epoch_ms: i64, tz: std.ffi.CStr, @ptr mut out5: [i32]) -> i32 = "sessions_sql_local_parts"
 }
 
 @derive(Copy)
@@ -228,4 +237,93 @@ pub fn epoch_ms_to_iso(epoch_ms: i64) -> str needs { Sqlite } {
 pub fn today_iso_date() -> str needs { Sqlite } {
     let iso = epoch_ms_to_iso(now_epoch_ms())
     if iso.len() >= 10 { iso[0..10].clone() } else { "1970-01-01" }
+}
+
+pub fn Stmt.bind_blob(st: Stmt, idx: i32, data: [u8]) needs { Sqlite } fails { SqlError } {
+    let rc = Sqlite.bind_blob(st.handle, idx, data, data.len().to_i32())
+    if rc != 0 { fail SqlError { code: rc, message: "sqlite bind_blob failed" } }
+}
+
+pub fn Stmt.col_blob(st: Stmt, col: i32) -> Vec<u8> needs { Sqlite } {
+    let n = Sqlite.col_len(st.handle, col)
+    if n <= 0 { return [] }
+    let len = n.to_u64()
+    let buf = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0
+    while i < len { buf.push_byte(0u8); i += 1 }
+    let copied = Sqlite.col_blob_copy(st.handle, col, mut buf.slice_mut(0, len), n)
+    if copied <= 0 { return [] }
+    let raw = std.bytes.Bytes.into_vec(move buf)
+    raw.slice(0, copied.to_u64())
+}
+
+pub fn fd_is_tty(fd: i32) -> bool needs { Sqlite } {
+    Sqlite.isatty(fd) == 1
+}
+
+pub fn process_chdir(path: str) -> bool needs { Sqlite } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return false }
+        Sqlite.chdir(cs) == 0
+    }
+}
+
+pub fn self_executable_path() -> str needs { Sqlite } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let i: u64 = 0
+    while i < 4096 { buf.push_byte(0u8); i += 1 }
+    let n = Sqlite.self_exe(mut buf.slice_mut(0, 4096), 4096)
+    if n <= 0 { return "sessions-blood" }
+    std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? "sessions-blood"
+}
+
+pub fn math_sqrt(x: f64) -> f64 needs { Sqlite } {
+    Sqlite.math_sqrt(x)
+}
+
+pub fn f64s_to_f32_blob(vals: [f64]) -> Vec<u8> needs { Sqlite } {
+    let out: Vec<u8> = Vec.with_capacity(vals.len() * 4)
+    let tmp: Vec<u8> = Vec.filled(4, 0u8)
+    for v in vals {
+        Sqlite.f64_to_f32_le(v, mut tmp.items.slice_mut(0, 4))
+        out.push(tmp[0])
+        out.push(tmp[1])
+        out.push(tmp[2])
+        out.push(tmp[3])
+    }
+    move out
+}
+
+pub fn f32_blob_to_f64s(blob: [u8]) -> Vec<f64> needs { Sqlite } {
+    let count = blob.len() / 4
+    let out: Vec<f64> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        let off = i * 4
+        out.push(Sqlite.f32_le_to_f64(blob[off..(off + 4)]))
+        i += 1
+    }
+    move out
+}
+
+pub struct LocalDateParts {
+    pub year: i32
+    pub month: i32
+    pub day: i32
+    pub weekday: i32 // 0 = Sunday .. 6 = Saturday
+    pub hour: i32    // 0..23
+    pub minute: i32  // 0..59
+}
+
+pub fn local_parts_for_ms(epoch_ms: i64, tz: str) -> LocalDateParts needs { Sqlite } {
+    let out: Vec<i32> = Vec.filled(6, 0i32)
+    let ok = provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(tz) catch { std.Malformed { .. } => c"" }
+        Sqlite.local_parts(epoch_ms, cs, mut out.items.slice_mut(0, 6))
+    }
+    if ok == 1 {
+        LocalDateParts { year: out[0], month: out[1], day: out[2], weekday: out[3], hour: out[4], minute: out[5] }
+    } else {
+        LocalDateParts { year: 1970, month: 1, day: 1, weekday: 4, hour: 0, minute: 0 }
+    }
 }

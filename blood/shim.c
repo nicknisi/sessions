@@ -1,7 +1,9 @@
+#include <stdlib.h>
 #include <sqlite3.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <math.h>
 
 // Minimal C shim over system libsqlite3 so Blood gets full FTS5 (UNINDEXED,
 // porter unicode61, bm25, snippet) and WAL compatibility with existing
@@ -124,6 +126,10 @@ int32_t sessions_sql_errmsg(uint64_t db_h, uint8_t *dst, int32_t cap) {
 }
 
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+
 int32_t sessions_sql_getcwd(uint8_t *dst, int32_t cap) {
     if (!dst || cap <= 0) return 0;
     if (!getcwd((char *)dst, (size_t)cap)) return 0;
@@ -208,4 +214,92 @@ int32_t sessions_sql_epoch_ms_to_iso(int64_t epoch_ms, uint8_t *dst, int32_t cap
         ut.tm_year + 1900, ut.tm_mon + 1, ut.tm_mday,
         ut.tm_hour, ut.tm_min, ut.tm_sec, ms
     );
+}
+
+int32_t sessions_sql_isatty(int32_t fd) {
+    return isatty(fd) ? 1 : 0;
+}
+
+int32_t sessions_sql_chdir(const char *path) {
+    return chdir(path);
+}
+
+int32_t sessions_sql_self_exe(uint8_t *dst, int32_t cap) {
+    if (!dst || cap <= 1) return 0;
+#ifdef __APPLE__
+    uint32_t size = (uint32_t)cap;
+    if (_NSGetExecutablePath((char *)dst, &size) != 0) return 0;
+    size_t n = strlen((const char *)dst);
+    return (int32_t)n;
+#else
+    ssize_t n = readlink("/proc/self/exe", (char *)dst, (size_t)(cap - 1));
+    if (n <= 0) return 0;
+    dst[n] = '\0';
+    return (int32_t)n;
+#endif
+}
+
+int32_t sessions_sql_bind_blob(uint64_t st_h, int32_t idx, const uint8_t *data, int32_t len) {
+    return sqlite3_bind_blob((sqlite3_stmt *)(uintptr_t)st_h, idx, (const void *)data, len, SQLITE_TRANSIENT);
+}
+
+int32_t sessions_sql_col_blob_copy(uint64_t st_h, int32_t col, uint8_t *dst, int32_t cap) {
+    sqlite3_stmt *st = (sqlite3_stmt *)(uintptr_t)st_h;
+    const void *p = sqlite3_column_blob(st, col);
+    if (!p) return 0;
+    int n = sqlite3_column_bytes(st, col);
+    if (n > cap) n = cap;
+    if (n > 0) memcpy(dst, p, (size_t)n);
+    return n;
+}
+
+double sessions_sql_sqrt(double x) {
+    return x > 0.0 ? sqrt(x) : 0.0;
+}
+
+void sessions_sql_f64_to_f32_le(double v, uint8_t *dst) {
+    float f = (float)v;
+    uint32_t bits = 0;
+    memcpy(&bits, &f, 4);
+    dst[0] = (uint8_t)(bits & 0xFFu);
+    dst[1] = (uint8_t)((bits >> 8) & 0xFFu);
+    dst[2] = (uint8_t)((bits >> 16) & 0xFFu);
+    dst[3] = (uint8_t)((bits >> 24) & 0xFFu);
+}
+
+double sessions_sql_f32_le_to_f64(const uint8_t *src) {
+    uint32_t bits = ((uint32_t)src[0])
+        | ((uint32_t)src[1] << 8)
+        | ((uint32_t)src[2] << 16)
+        | ((uint32_t)src[3] << 24);
+    float f = 0.0f;
+    memcpy(&f, &bits, 4);
+    return (double)f;
+}
+
+static char s_cached_tz[128] = "";
+
+int32_t sessions_sql_local_parts(int64_t epoch_ms, const char *tz, int32_t *out6) {
+    if (!out6) return 0;
+    time_t secs = (time_t)(epoch_ms / 1000);
+    struct tm tm_buf;
+    struct tm *res = NULL;
+    if (tz && (strcmp(tz, "UTC") == 0 || strcmp(tz, "GMT") == 0)) {
+        res = gmtime_r(&secs, &tm_buf);
+    } else {
+        if (tz && tz[0] != '\0' && strcmp(s_cached_tz, tz) != 0) {
+            setenv("TZ", tz, 1);
+            tzset();
+            snprintf(s_cached_tz, sizeof(s_cached_tz), "%s", tz);
+        }
+        res = localtime_r(&secs, &tm_buf);
+    }
+    if (!res) return 0;
+    out6[0] = tm_buf.tm_year + 1900;
+    out6[1] = tm_buf.tm_mon + 1;
+    out6[2] = tm_buf.tm_mday;
+    out6[3] = tm_buf.tm_wday;
+    out6[4] = tm_buf.tm_hour;
+    out6[5] = tm_buf.tm_min;
+    return 1;
 }

@@ -1,0 +1,252 @@
+namespace sessions_blood
+
+pub fn html_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+pub fn json_for_script_tag(json_str: str) -> str {
+    json_str.replace("<", "\\u003c")
+}
+
+/// Self-contained interactive HTML usage report dashboard (zero external requests,
+/// dark/light toggle, 6 OKLCH accents, SVG charts, breakdowns, and 1200x630 PNG share card).
+pub fn render_report_html(report: UsageReportOut) -> str {
+    let data_json = json_for_script_tag(std.json.encode(report))
+    let title = "AI Usage Report - ${html_escape(report.period.from)} to ${html_escape(report.period.to)}"
+    let head = """
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>$title</title>
+<style>
+:root{--bg:#0c0d10;--panel:#15171c;--ink:#f4f4f6;--muted:#8b909d;--rule:#262933;--accent:oklch(70% 0.24 350);--accent-soft:oklch(70% 0.24 350 / .16);--mono:ui-monospace,SFMono-Regular,Menlo,monospace;--sans:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+:root[data-theme="light"]{--bg:#f6f6f4;--panel:#ffffff;--ink:#14151a;--muted:#5c6170;--rule:#e3e4e8;--accent-soft:oklch(55% 0.22 350 / .12)}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);line-height:1.5}
+.shell{max-width:1120px;margin:0 auto;padding:28px 20px 64px}
+.top{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;border-bottom:1px solid var(--rule);padding-bottom:16px;margin-bottom:28px}
+.brand{font-family:var(--mono);font-weight:800;font-size:15px;letter-spacing:.08em;text-transform:uppercase;color:var(--ink);text-decoration:none}
+.controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.pill{font-family:var(--mono);font-size:12px;color:var(--muted);padding:6px 10px;border:1px solid var(--rule);border-radius:8px;background:var(--panel)}
+button{font-family:var(--mono);font-size:12px;padding:6px 12px;border-radius:8px;border:1px solid var(--rule);background:var(--panel);color:var(--ink);cursor:pointer}
+button:hover{border-color:var(--accent)}button.primary{background:var(--accent);color:#0b0c0e;border-color:var(--accent);font-weight:700}
+.hero{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;margin-bottom:24px}
+.kpi{background:var(--panel);border:1px solid var(--rule);border-radius:14px;padding:18px 20px}
+.kpi .lbl{font-family:var(--mono);font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted)}
+.kpi .val{font-size:34px;font-weight:800;letter-spacing:-.02em;margin-top:4px;font-variant-numeric:tabular-nums}
+.kpi .val.hi{color:var(--accent)}.kpi .sub{font-size:12px;color:var(--muted);margin-top:4px;font-family:var(--mono)}
+.card{background:var(--panel);border:1px solid var(--rule);border-radius:14px;padding:20px 22px;margin-bottom:18px}
+.card h2{margin:0 0 14px;font-size:14px;font-family:var(--mono);text-transform:uppercase;letter-spacing:.08em;color:var(--muted);display:flex;justify-content:space-between;align-items:center}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:18px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:8px 6px;border-bottom:1px solid var(--rule);text-align:left}
+th{font-family:var(--mono);font-size:11px;text-transform:uppercase;color:var(--muted);font-weight:600}
+td.num,th.num{text-align:right;font-family:var(--mono);font-variant-numeric:tabular-nums}
+.barwrap{height:7px;background:var(--rule);border-radius:4px;overflow:hidden;margin-top:4px}
+.bar{height:100%;background:var(--accent);border-radius:4px}
+.warn{background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.4);color:var(--ink);padding:12px 16px;border-radius:10px;margin-bottom:18px;font-size:13px}
+svg{width:100%;height:auto;display:block}
+canvas{width:100%;max-width:760px;height:auto;border-radius:12px;border:1px solid var(--rule);display:block;margin-bottom:12px}
+footer{margin-top:36px;padding-top:16px;border-top:1px solid var(--rule);display:flex;flex-wrap:wrap;justify-content:space-between;gap:12px;font-family:var(--mono);font-size:12px;color:var(--muted)}
+</style></head><body><div class="shell">
+<div class="top">
+  <span class="brand">sessions usage report</span>
+  <div class="controls">
+    <span class="pill" id="period-pill"></span>
+    <button id="accent-btn" type="button">accent: magenta</button>
+    <button id="theme-btn" type="button">toggle theme</button>
+  </div>
+</div>
+<div id="warn-host"></div>
+<div class="hero" id="hero"></div>
+<div id="burn-host"></div>
+<div class="card"><h2><span>Daily Spend &amp; Volume</span><span id="daily-sub"></span></h2><div id="daily-chart"></div></div>
+<div class="grid2">
+  <div class="card"><h2><span>Activity by Local Hour</span><span id="hour-sub"></span></h2><div id="hour-chart"></div></div>
+  <div class="card"><h2><span>Activity by Weekday</span><span id="wd-sub"></span></h2><div id="wd-chart"></div></div>
+</div>
+<div class="grid2">
+  <div class="card"><h2><span>By Tool</span></h2><div id="tool-tbl"></div></div>
+  <div class="card"><h2><span>By Model</span></h2><div id="model-tbl"></div></div>
+</div>
+<div class="grid2">
+  <div class="card"><h2><span>By Project</span></h2><div id="proj-tbl"></div></div>
+  <div class="card"><h2><span>Prompt Cache &amp; Subagents</span></h2><div id="cache-box"></div></div>
+</div>
+<div class="card"><h2><span>Most Expensive Sessions</span><span id="sess-sub"></span></h2><div id="sess-tbl"></div></div>
+<div class="card" id="share"><h2><span>Shareable Card (1200x630)</span></h2>
+  <canvas id="share-cv" width="1200" height="630"></canvas>
+  <div class="controls"><button class="primary" id="dl-png" type="button">Download PNG</button><button id="cp-txt" type="button">Copy summary</button><span id="flash" class="pill" style="display:none"></span></div>
+</div>
+<footer><span>sessions-blood native report</span><span>computed locally · no telemetry</span></footer>
+</div>
+<script type="application/json" id="report-data">
+"""
+    let tail = """
+</script>
+<script>
+(function(){
+  const R = JSON.parse(document.getElementById('report-data').textContent);
+  const ACCENTS = [
+    ['magenta','oklch(70% 0.24 350)'],['lime','oklch(86% 0.23 132)'],
+    ['cyan','oklch(80% 0.14 200)'],['cobalt','oklch(70% 0.17 262)'],
+    ['tangerine','oklch(76% 0.18 50)'],['red','oklch(68% 0.21 25)']
+  ];
+  let ai = 0;
+  const fmtUSD = n => '$' + Number(n||0).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
+  const fmtTok = n => n>=1e9?(n/1e9).toFixed(2)+'B':n>=1e6?(n/1e6).toFixed(1)+'M':n>=1e3?(n/1e3).toFixed(1)+'K':String(n||0);
+  const fmtInt = n => Number(n||0).toLocaleString('en-US');
+  const fmtPct = f => (Number(f||0)*100).toFixed(1)+'%';
+  const hrLbl = h => h===0?'12a':h===12?'12p':h<12?h+'a':(h-12)+'p';
+  const el = (tag, cls, txt) => { const e=document.createElement(tag); if(cls)e.className=cls; if(txt!==undefined)e.textContent=txt; return e; };
+
+  document.getElementById('period-pill').textContent = R.period.from + ' -> ' + R.period.to + ' · local only';
+
+  if (R.warnings && R.warnings.length) {
+    const w = el('div','warn');
+    w.textContent = 'Pricing notice: ' + R.warnings.map(x => x.model + (x.pricedAs ? ' (estimated as '+x.pricedAs+')' : ' (unpriced)')).join(', ');
+    document.getElementById('warn-host').appendChild(w);
+  }
+
+  const hero = document.getElementById('hero');
+  const kpis = [
+    ['Total Spend', fmtUSD(R.summary.totalCostUSD), true, R.summary.activeDays + ' active days · streak ' + R.summary.currentStreakDays + 'd (max ' + R.summary.longestStreakDays + 'd)'],
+    ['Tokens Processed', fmtTok(R.summary.totalTokens), false, fmtInt(R.summary.sessions) + ' sessions · ' + fmtInt(R.summary.messages) + ' messages'],
+    ['Cache Hit Rate', fmtPct(R.cache.hitRate), false, 'saved ' + fmtUSD(R.cache.savedUSD) + ' (' + fmtTok(R.cache.cacheReadTokens) + ' read)'],
+    ['Top Model', R.summary.favoriteModel.label, false, 'peak hour ' + hrLbl(R.summary.peakHourLocal) + ' · subagents ' + fmtPct(R.subagents.shareOfCost)]
+  ];
+  kpis.forEach(([l,v,hi,sub]) => {
+    const k = el('div','kpi');
+    k.appendChild(el('div','lbl',l));
+    k.appendChild(el('div','val'+(hi?' hi':''),v));
+    k.appendChild(el('div','sub',sub));
+    hero.appendChild(k);
+  });
+
+  if (R.burn) {
+    const b = R.burn;
+    const card = el('div','card');
+    const h2 = el('h2'); h2.appendChild(el('span','','Pace & Comparison')); card.appendChild(h2);
+    const p = el('div','sub');
+    p.style.fontFamily='var(--mono)'; p.style.fontSize='13px';
+    let s = 'Daily mean: ' + fmtUSD(b.dailyMeanUSD);
+    if (b.inProgress) s += ' · Projected (' + b.elapsedDays + '/' + b.periodDays + 'd): ' + fmtUSD(b.projectedUSD);
+    if (b.priorPeriodUSD !== null && b.priorPeriodUSD !== undefined) {
+      const ch = b.changePct !== null && b.changePct !== undefined ? ' (' + (b.changePct>=0?'+':'') + Math.round(b.changePct*100) + '%)' : '';
+      s += ' · Prior ' + b.periodDays + 'd: ' + fmtUSD(b.priorPeriodUSD) + ch;
+    }
+    p.textContent = s;
+    card.appendChild(p);
+    document.getElementById('burn-host').appendChild(card);
+  }
+
+  function barSvg(items, valFn, lblFn, height) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const W = 800, H = height || 150, padB = 22, maxV = Math.max(1e-9, ...items.map(valFn));
+    const svg = document.createElementNS(ns,'svg');
+    svg.setAttribute('viewBox', '0 0 '+W+' '+H);
+    const step = W / Math.max(1, items.length);
+    items.forEach((it, i) => {
+      const v = valFn(it);
+      const bh = Math.max(v > 0 ? 2 : 0, (v / maxV) * (H - padB - 10));
+      const rect = document.createElementNS(ns,'rect');
+      rect.setAttribute('x', (i*step + 1).toFixed(1));
+      rect.setAttribute('y', (H - padB - bh).toFixed(1));
+      rect.setAttribute('width', Math.max(2, step - 2).toFixed(1));
+      rect.setAttribute('height', bh.toFixed(1));
+      rect.setAttribute('rx', '2');
+      rect.setAttribute('fill', 'var(--accent)');
+      const title = document.createElementNS(ns,'title');
+      title.textContent = lblFn(it);
+      rect.appendChild(title);
+      svg.appendChild(rect);
+    });
+    return svg;
+  }
+
+  document.getElementById('daily-sub').textContent = R.daily.length + ' active days';
+  if (R.daily.length) {
+    document.getElementById('daily-chart').appendChild(barSvg(R.daily, d => d.costUSD, d => d.date + ': ' + fmtUSD(d.costUSD) + ' (' + fmtTok(d.tokens) + ')', 160));
+  }
+  const hrs = (R.insights.hourCounts||[]).map((c,i)=>({i,c}));
+  document.getElementById('hour-sub').textContent = 'peak ' + hrLbl(R.summary.peakHourLocal);
+  document.getElementById('hour-chart').appendChild(barSvg(hrs, x => x.c, x => hrLbl(x.i) + ': ' + fmtInt(x.c) + ' msgs', 120));
+  const wds = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].map((n,i)=>({n,c:(R.insights.weekdayCounts||[])[i]||0}));
+  document.getElementById('wd-chart').appendChild(barSvg(wds, x => x.c, x => x.n + ': ' + fmtInt(x.c) + ' msgs', 120));
+
+  function renderTable(hostId, cols, rows) {
+    const tbl = document.createElement('table');
+    const thead = document.createElement('thead'); const tr = document.createElement('tr');
+    cols.forEach(([lbl, num]) => tr.appendChild(el('th', num?'num':'', lbl)));
+    thead.appendChild(tr); tbl.appendChild(thead);
+    const tb = document.createElement('tbody');
+    rows.forEach(r => {
+      const rtr = document.createElement('tr');
+      r.forEach((cell, idx) => rtr.appendChild(el('td', cols[idx][1]?'num':'', cell)));
+      tb.appendChild(rtr);
+    });
+    tbl.appendChild(tb);
+    document.getElementById(hostId).appendChild(tbl);
+  }
+
+  renderTable('tool-tbl', [['Tool',false],['Spend',true],['Tokens',true],['Sessions',true]],
+    R.byTool.map(t => [t.label, fmtUSD(t.costUSD), fmtTok(t.tokens), fmtInt(t.sessions)]));
+  renderTable('model-tbl', [['Model',false],['Spend',true],['Tokens',true],['Msgs',true]],
+    R.byModel.slice(0,10).map(m => [m.label, fmtUSD(m.costUSD), fmtTok(m.tokens), fmtInt(m.messages)]));
+  renderTable('proj-tbl', [['Project',false],['Spend',true],['Tokens',true],['Sessions',true]],
+    R.byProject.slice(0,10).map(p => [p.label, fmtUSD(p.costUSD), fmtTok(p.tokens), fmtInt(p.sessions)]));
+
+  const cb = document.getElementById('cache-box');
+  renderTable('cache-box', [['Metric',false],['Value',true]], [
+    ['Cache read / write', fmtTok(R.cache.cacheReadTokens) + ' / ' + fmtTok(R.cache.cacheWriteTokens)],
+    ['Input / output', fmtTok(R.cache.inputTokens) + ' / ' + fmtTok(R.cache.outputTokens)],
+    ['Subagent spend', fmtUSD(R.subagents.costUSD) + ' (' + fmtPct(R.subagents.shareOfCost) + ', ' + R.subagents.dispatches + ' dispatches)'],
+    ['Session median / p90 / max', fmtUSD(R.sessionDistribution.medianUSD) + ' / ' + fmtUSD(R.sessionDistribution.p90USD) + ' / ' + fmtUSD(R.sessionDistribution.maxUSD)]
+  ]);
+
+  document.getElementById('sess-sub').textContent = 'top ' + R.topSessions.length + ' of ' + fmtInt(R.totalSessions);
+  renderTable('sess-tbl', [['Session / Intent',false],['Project',false],['Date',false],['Spend',true],['Tokens',true]],
+    R.topSessions.map(s => [s.intent || s.sessionId.slice(0,10), s.project + (s.branch ? ' · '+s.branch : ''), s.date, fmtUSD(s.costUSD), fmtTok(s.tokens)]));
+
+  function drawCard() {
+    const cv = document.getElementById('share-cv'), ctx = cv.getContext('2d');
+    const dark = document.documentElement.getAttribute('data-theme') !== 'light';
+    ctx.fillStyle = dark ? '#0c0d10' : '#f6f6f4'; ctx.fillRect(0,0,1200,630);
+    ctx.strokeStyle = dark ? '#262933' : '#d4d6dc'; ctx.lineWidth = 2; ctx.strokeRect(24,24,1152,582);
+    ctx.fillStyle = dark ? '#8b909d' : '#5c6170'; ctx.font = '700 20px ui-monospace,monospace';
+    ctx.fillText('SESSIONS USAGE REPORT · ' + R.period.from + ' -> ' + R.period.to, 64, 88);
+    ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
+    ctx.font = '900 112px system-ui,sans-serif';
+    ctx.fillText(fmtUSD(R.summary.totalCostUSD), 64, 232);
+    ctx.fillStyle = dark ? '#f4f4f6' : '#14151a'; ctx.font = '700 36px system-ui,sans-serif';
+    ctx.fillText(fmtTok(R.summary.totalTokens) + ' tokens · ' + fmtInt(R.summary.sessions) + ' sessions · ' + R.summary.activeDays + ' active days', 64, 305);
+    ctx.font = '600 24px ui-monospace,monospace'; ctx.fillStyle = dark ? '#8b909d' : '#5c6170';
+    ctx.fillText('CACHE SAVED: ' + fmtUSD(R.cache.savedUSD) + ' (' + fmtPct(R.cache.hitRate) + ')   TOP MODEL: ' + R.summary.favoriteModel.label, 64, 410);
+    ctx.fillText('sessions-blood · computed locally', 64, 565);
+  }
+  drawCard();
+
+  document.getElementById('theme-btn').onclick = () => {
+    const cur = document.documentElement.getAttribute('data-theme');
+    document.documentElement.setAttribute('data-theme', cur === 'light' ? 'dark' : 'light');
+    drawCard();
+  };
+  document.getElementById('accent-btn').onclick = () => {
+    ai = (ai + 1) % ACCENTS.length;
+    document.documentElement.style.setProperty('--accent', ACCENTS[ai][1]);
+    document.getElementById('accent-btn').textContent = 'accent: ' + ACCENTS[ai][0];
+    drawCard();
+  };
+  document.getElementById('dl-png').onclick = () => {
+    const a = document.createElement('a'); a.download = 'ai-usage-' + R.period.to + '.png';
+    a.href = document.getElementById('share-cv').toDataURL('image/png'); a.click();
+  };
+  document.getElementById('cp-txt').onclick = () => {
+    const txt = 'AI usage ('+R.period.from+' -> '+R.period.to+'): '+fmtUSD(R.summary.totalCostUSD)+', '+fmtTok(R.summary.totalTokens)+' tokens across '+fmtInt(R.summary.sessions)+' sessions ('+fmtPct(R.cache.hitRate)+' cache hit, '+fmtUSD(R.cache.savedUSD)+' saved).';
+    if (navigator.clipboard) navigator.clipboard.writeText(txt);
+    const fl = document.getElementById('flash'); fl.textContent = 'copied'; fl.style.display='inline';
+    setTimeout(()=>{ fl.style.display='none'; }, 1600);
+  };
+})();
+</script></body></html>
+"""
+    "$head$data_json$tail"
+}

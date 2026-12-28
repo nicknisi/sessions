@@ -356,12 +356,12 @@ priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
 
 priv const INDEX_REFRESH_TTL_MS: i64 = 5000
 
-priv struct IndexHandle {
-    db: Option<Db>
-    last_refresh_ms: i64
+pub struct IndexHandle {
+    pub db: Option<Db>
+    pub last_refresh_ms: i64
 }
 
-priv fn ensure_index_db(mut handle: IndexHandle) -> Result<Db, SqlError> needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn ensure_index_db(mut handle: IndexHandle) -> Result<Db, SqlError> needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let external = (std.sys.Env.var("SESSIONS_REFRESH") ?? "") == "external"
     if external {
         if handle.db is .Some(db) { return .Ok(db) }
@@ -404,7 +404,7 @@ priv fn ensure_index_db(mut handle: IndexHandle) -> Result<Db, SqlError> needs {
 
 /// Read session bytes from OpenCode SQLite, plugin reader (for plugin-owned files),
 /// live transcript disk, or vault archive.
-priv fn read_session_any(
+pub fn read_session_any(
     file_path: str,
     plugins: [InstalledPlugin],
     mut index_db: IndexHandle,
@@ -517,6 +517,7 @@ priv fn handle_tool_call(
             .Ok(d) => d
             .Err(e) => return mcp.Tool.Result.error("index unavailable: ${e.message}")
         }
+        if args.limit is .Some(l) && l > 50 { args.limit = .Some(50) }
         let own = identify_own_session(db, client_name, server_start_ms, process_cwd())
         match try search_sessions_with_exclude(db, args, own) {
             .Ok(payload) => {
@@ -899,69 +900,137 @@ priv fn run_plugin_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.s
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let args = std.os.args()
-    if args.len() > 0 {
-        let cmd = args[0]
-        if cmd == "--version" || cmd == "-v" {
-            return try {
-                std.sys.Stdio.write_out(std.bytes.of_str("sessions-blood $VERSION\n").view_of())?
-                0
-            } catch { std.sys.IoError { .. } => 1 }
-        }
-        if cmd == "index" {
-            let no_plugins = for a in args {
-                if a == "--no-plugins" { break true }
-            } else { false }
-            return provide { Sqlite } {
-                match try refresh_index(!no_plugins) {
-                    .Ok(res) => try {
-                        let out = "indexed ${res.updated} changed of ${res.total} transcript files (pruned ${res.pruned})\n"
-                        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
-                        0
-                    } catch { std.sys.IoError { .. } => 1 }
-                    .Err(e) => {
-                        std.sys.Stdio.eprintln("sessions-blood index: ${e.message}")
-                        1
-                    }
+    let has_mcp_flag = false
+    for a in args {
+        if a == "--mcp" { has_mcp_flag = true }
+    }
+    if !has_mcp_flag {
+        if args.len() > 0 {
+            let cmd = args[0]
+            if cmd == "--version" || cmd == "-v" {
+                let s = "sessions $VERSION (blood)\n"
+                return try { std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?; 0 } catch { std.sys.IoError { .. } => 1 }
+            }
+            if cmd == "--clear-cache" {
+                return run_clear_cache()
+            }
+            if cmd == "--preview" && args.len() >= 2 {
+                let target = args[1]
+                let plugins = load_installed_plugins(false)
+                return provide { Sqlite } {
+                    let index_db = IndexHandle { db: .None, last_refresh_ms: 0 }
+                    defer { if index_db.db is .Some(db) { db.close() } }
+                    write_stdout("${render_preview_text(target, plugins.view_of(), mut index_db)}\n")
+                    0
                 }
             }
-        }
-        if cmd == "plugin" {
-            return run_plugin_cli(args.view_of()[1..args.len()])
-        }
-        if cmd == "digest" && args.len() >= 2 {
-            let target = args[1]
-            let plugins = load_installed_plugins(false)
-            return provide { Sqlite } {
-                let index_db = IndexHandle { db: .None, last_refresh_ms: 0 }
-                defer { if index_db.db is .Some(db) { db.close() } }
-                let fp = target.clone()
-                if !(std.sys.Fs.exists(fp) ?? false) {
-                    if ensure_index_db(mut index_db) is .Ok(db) {
-                        if (resolve_session_file(db, target) ?? .None) is .Some(resolved) {
-                            fp = move resolved
+            if cmd == "index" {
+                let include_plugins = true
+                for a in args {
+                    if a == "--no-plugins" { include_plugins = false }
+                }
+                return provide { Sqlite } {
+                    match try refresh_index(include_plugins) {
+                        .Ok(r) => try {
+                            let out = "indexed ${r.updated} changed of ${r.total} transcript files\n"
+                            std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+                            0
+                        } catch { std.sys.IoError { .. } => 1 }
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("sessions index: ${e.message}")
+                            1
                         }
                     }
                 }
-                let .Some(raw) = read_session_any(fp, plugins.view_of(), mut index_db) else {
-                    std.sys.Stdio.eprintln("error: could not read session: $target")
-                    return 1
-                }
-                let md = render_digest_markdown(build_session_digest(raw.view_of()), basename_of(fp))
-                try {
-                    std.sys.Stdio.write_out(std.bytes.of_str(md).view_of())?
-                    0
-                } catch { std.sys.IoError { .. } => 1 }
             }
-        }
-        if cmd != "--mcp" && !cmd.starts_with("-") {
-            let plugins = load_installed_plugins(false)
-            for p in plugins {
-                for pc in p.manifest.commands {
-                    if pc.name == cmd {
-                        return run_plugin_command_tty(p, cmd, args.view_of()[1..args.len()])
+            if cmd == "plugin" {
+                return run_plugin_cli(args.view_of()[1..args.len()])
+            }
+            if cmd == "context" {
+                return provide { Sqlite } {
+                    let index_db = IndexHandle { db: .None, last_refresh_ms: 0 }
+                    defer { if index_db.db is .Some(db) { db.close() } }
+                    run_context_cli(args.view_of()[1..args.len()], mut index_db)
+                }
+            }
+            if cmd == "digest" {
+                let plugins = load_installed_plugins(false)
+                return provide { Sqlite } {
+                    let index_db = IndexHandle { db: .None, last_refresh_ms: 0 }
+                    defer { if index_db.db is .Some(db) { db.close() } }
+                    run_digest_cli(args.view_of()[1..args.len()], plugins.view_of(), mut index_db)
+                }
+            }
+            if cmd == "continue" {
+                let plugins = load_installed_plugins(false)
+                return provide { Sqlite } {
+                    let index_db = IndexHandle { db: .None, last_refresh_ms: 0 }
+                    defer { if index_db.db is .Some(db) { db.close() } }
+                    run_continue_cli(args.view_of()[1..args.len()], plugins.view_of(), mut index_db)
+                }
+            }
+            if cmd == "why" {
+                return provide { Sqlite } {
+                    let index_db = IndexHandle { db: .None, last_refresh_ms: 0 }
+                    defer { if index_db.db is .Some(db) { db.close() } }
+                    run_why_cli(args.view_of()[1..args.len()], mut index_db)
+                }
+            }
+            if cmd == "wrapped" {
+                return provide { Sqlite } {
+                    run_wrapped_cli(args.view_of()[1..args.len()])
+                }
+            }
+            if cmd == "report" {
+                return provide { Sqlite } {
+                    run_report_cli(args.view_of()[1..args.len()])
+                }
+            }
+            if cmd == "memory" {
+                return provide { Sqlite } {
+                    let index_db = IndexHandle { db: .None, last_refresh_ms: 0 }
+                    defer { if index_db.db is .Some(db) { db.close() } }
+                    run_memory_cli(args.view_of()[1..args.len()], mut index_db)
+                }
+            }
+            if cmd == "vault" {
+                return provide { Sqlite } {
+                    run_vault_cli(args.view_of()[1..args.len()])
+                }
+            }
+            if cmd == "setup" {
+                return provide { Sqlite } {
+                    run_setup_cli(args.view_of()[1..args.len()])
+                }
+            }
+            if cmd == "uninstall" {
+                return provide { Sqlite } {
+                    run_uninstall_cli()
+                }
+            }
+            if cmd == "cleanup" {
+                return provide { Sqlite } {
+                    let _ = run_uninstall_cli()
+                    run_clear_cache()
+                }
+            }
+            if !cmd.starts_with("-") {
+                let plugins = load_installed_plugins(false)
+                for p in plugins {
+                    for pc in p.manifest.commands {
+                        if pc.name == cmd {
+                            return run_plugin_command_tty(p, cmd, args.view_of()[1..args.len()])
+                        }
                     }
                 }
             }
+        }
+        // Default: interactive fuzzy session picker (matches Bun `sessions [query] [flags]`).
+        let plugins = load_installed_plugins(false)
+        return provide { Sqlite } {
+            let index_db = IndexHandle { db: .None, last_refresh_ms: 0 }
+            defer { if index_db.db is .Some(db) { db.close() } }
+            run_interactive_picker(args.view_of(), plugins.view_of(), mut index_db)
         }
     }
 

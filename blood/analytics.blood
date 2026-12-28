@@ -901,7 +901,7 @@ priv fn normalize_why_file_rel(raw: str, cwd: str, worktree: str) -> str {
     raw.clone()
 }
 
-pub fn run_why(db: Db, args: WhyArgs, default_cwd: str) -> Result<(WhyPayload, Option<str>), str> needs { Sqlite, std.sys.Fs, std.sys.Process } {
+pub fn run_why(db: Db, args: WhyArgs, default_cwd: str) -> Result<(WhyPayload, Option<str>), str> needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let cwd = match args.cwd {
         .Some(c) if !c.is_empty() => c.clone()
         _ => default_cwd.clone()

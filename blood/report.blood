@@ -1,0 +1,1683 @@
+namespace sessions_blood
+
+priv const TOP_SESSIONS_CAP: u64 = 15
+priv const TOP_DISPATCHES_CAP: u64 = 20
+
+// ——— Report output schema (matches src/report/schema.ts v1) ———
+
+@derive(std.Json, Eq, Show)
+pub struct ModelRefOut {
+    pub tool: str
+    pub provider: str
+    pub id: str
+    pub label: str
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ToolBreakdownOut {
+    pub id: str
+    pub label: str
+    pub tokens: u64
+    @std.Json(rename: "costUSD")
+    pub cost_usd: f64
+    pub sessions: u64
+    pub messages: u64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ProviderBreakdownOut {
+    pub id: str
+    pub label: str
+    pub tokens: u64
+    @std.Json(rename: "costUSD")
+    pub cost_usd: f64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ModelBreakdownOut {
+    pub tool: str
+    pub provider: str
+    pub id: str
+    pub label: str
+    pub tokens: u64
+    @std.Json(rename: "costUSD")
+    pub cost_usd: f64
+    pub sessions: u64
+    pub messages: u64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ProjectBreakdownOut {
+    pub label: str
+    pub tokens: u64
+    @std.Json(rename: "costUSD")
+    pub cost_usd: f64
+    pub sessions: u64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ToolDailySlotOut {
+    pub tokens: u64
+    @std.Json(rename: "costUSD")
+    pub cost_usd: f64
+    pub sessions: u64
+    pub messages: u64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ProviderDailySlotOut {
+    pub tokens: u64
+    @std.Json(rename: "costUSD")
+    pub cost_usd: f64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ModelDailySlotOut {
+    pub tool: str
+    pub provider: str
+    pub id: str
+    pub tokens: u64
+    @std.Json(rename: "costUSD")
+    pub cost_usd: f64
+    pub sessions: u64
+    pub messages: u64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ProjectDailySlotOut {
+    pub tokens: u64
+    @std.Json(rename: "costUSD")
+    pub cost_usd: f64
+    pub sessions: u64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct DailyEntryOut {
+    pub date: str
+    pub tokens: u64
+    @std.Json(rename: "costUSD")
+    pub cost_usd: f64
+    pub sessions: u64
+    pub messages: u64
+    pub hour_counts: Vec<u64>
+    pub by_tool: Map<str, ToolDailySlotOut>
+    pub by_provider: Map<str, ProviderDailySlotOut>
+    pub by_model: Vec<ModelDailySlotOut>
+    pub by_project: Map<str, ProjectDailySlotOut>
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct UsageWeekToolOut {
+    pub tokens: u64
+    @std.Json(rename: "costUSD")
+    pub cost_usd: f64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct UsageWeekOut {
+    pub week_ending: str
+    pub tokens: u64
+    @std.Json(rename: "costUSD")
+    pub cost_usd: f64
+    pub sessions: u64
+    pub messages: u64
+    pub by_tool: Map<str, UsageWeekToolOut>
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct UsageInsightsOut {
+    pub weekly: Vec<UsageWeekOut>
+    pub hour_counts: Vec<u64>
+    pub weekday_counts: Vec<u64>
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct UsageSummaryOut {
+    @std.Json(rename: "totalCostUSD")
+    pub total_cost_usd: f64
+    pub total_tokens: u64
+    pub sessions: u64
+    pub messages: u64
+    pub active_days: u64
+    pub current_streak_days: u64
+    pub longest_streak_days: u64
+    pub peak_hour_local: u64
+    pub favorite_model: ModelRefOut
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct CacheStatsOut {
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub cache_write_tokens: u64
+    pub cache_read_tokens: u64
+    pub hit_rate: f64
+    @std.Json(rename: "savedUSD")
+    pub saved_usd: f64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct SubagentTypeOut {
+    pub agent_type: str
+    pub tokens: u64
+    @std.Json(rename: "costUSD")
+    pub cost_usd: f64
+    pub dispatches: u64
+    pub messages: u64
+    @std.Json(rename: "costPerDispatchUSD")
+    pub cost_per_dispatch_usd: f64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct SubagentDispatchOut {
+    pub agent_id: str
+    pub agent_type: str
+    pub project: str
+    pub date: str
+    pub tokens: u64
+    @std.Json(rename: "costUSD")
+    pub cost_usd: f64
+    pub messages: u64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct SubagentReportOut {
+    @std.Json(rename: "costUSD")
+    pub cost_usd: f64
+    pub tokens: u64
+    pub dispatches: u64
+    pub share_of_cost: f64
+    pub by_type: Vec<SubagentTypeOut>
+    pub top_dispatches: Vec<SubagentDispatchOut>
+    pub total_dispatches: u64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct SessionCostOut {
+    pub tool: str
+    pub session_id: str
+    pub project: str
+    pub branch: Option<str> = .None
+    pub date: str
+    pub tokens: u64
+    @std.Json(rename: "costUSD")
+    pub cost_usd: f64
+    pub messages: u64
+    @std.Json(rename: "subagentCostUSD")
+    pub subagent_cost_usd: f64
+    pub intent: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct SessionDistOut {
+    pub count: u64
+    @std.Json(rename: "medianUSD")
+    pub median_usd: f64
+    @std.Json(rename: "p90USD")
+    pub p90_usd: f64
+    @std.Json(rename: "maxUSD")
+    pub max_usd: f64
+    @std.Json(rename: "meanUSD")
+    pub mean_usd: f64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ModelWeekOut {
+    pub week_ending: str
+    @std.Json(rename: "totalUSD")
+    pub total_usd: f64
+    pub by_model: Map<str, f64>
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct BurnStatsOut {
+    pub period_days: u64
+    pub elapsed_days: u64
+    @std.Json(rename: "spentUSD")
+    pub spent_usd: f64
+    @std.Json(rename: "dailyMeanUSD")
+    pub daily_mean_usd: f64
+    @std.Json(rename: "projectedUSD")
+    pub projected_usd: f64
+    pub in_progress: bool
+    @std.Json(rename: "priorPeriodUSD")
+    pub prior_period_usd: Option<f64> = .None
+    pub change_pct: Option<f64> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PeriodBoundsOut {
+    pub from: str
+    pub to: str
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct UsageReportOut {
+    pub generator: str
+    pub version: i64
+    pub generated_at: str
+    pub period: PeriodBoundsOut
+    pub summary: UsageSummaryOut
+    pub by_tool: Vec<ToolBreakdownOut>
+    pub by_provider: Vec<ProviderBreakdownOut>
+    pub by_model: Vec<ModelBreakdownOut>
+    pub by_project: Vec<ProjectBreakdownOut>
+    pub daily: Vec<DailyEntryOut>
+    pub insights: UsageInsightsOut
+    pub warnings: Vec<PricingWarningOut>
+    pub cache: CacheStatsOut
+    pub subagents: SubagentReportOut
+    pub top_sessions: Vec<SessionCostOut>
+    pub total_sessions: u64
+    pub session_distribution: SessionDistOut
+    pub model_weekly: Vec<ModelWeekOut>
+    pub model_order: Vec<str>
+    pub burn: Option<BurnStatsOut> = .None
+}
+
+// ——— Date / formatting / rounding helpers ———
+
+pub fn round2(n: f64) -> f64 {
+    let scaled = n * 100.0
+    let rounded: i64 = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
+    rounded.to_f64() / 100.0
+}
+
+pub fn round4(n: f64) -> f64 {
+    let scaled = n * 10000.0
+    let rounded: i64 = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
+    rounded.to_f64() / 10000.0
+}
+
+priv fn pad2_i32(n: i32) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+pub fn local_ymd_for_iso(ts: str, tz: str) -> str needs { Sqlite } {
+    let .Some(ms) = parse_iso_ms(ts) else {
+        return if ts.len() >= 10 { ts[0..10].clone() } else { "1970-01-01" }
+    }
+    let p = local_parts_for_ms(ms, tz)
+    "${p.year}-${pad2_i32(p.month)}-${pad2_i32(p.day)}"
+}
+
+pub fn local_hour_for_iso(ts: str, tz: str) -> u64 needs { Sqlite } {
+    let .Some(ms) = parse_iso_ms(ts) else { return 0 }
+    let p = local_parts_for_ms(ms, tz)
+    if p.hour >= 0 && p.hour < 24 { p.hour.to_u64() } else { 0 }
+}
+
+pub fn ymd_weekday(ymd: str) -> u64 needs { Sqlite } {
+    let .Some(ms) = parse_iso_ms("${ymd}T12:00:00.000Z") else { return 0 }
+    let p = local_parts_for_ms(ms, "UTC")
+    if p.weekday >= 0 && p.weekday < 7 { p.weekday.to_u64() } else { 0 }
+}
+
+pub fn shift_ymd(ymd: str, delta_days: i64) -> str needs { Sqlite } {
+    let .Some(ms) = parse_iso_ms("${ymd}T12:00:00.000Z") else { return ymd.clone() }
+    let iso = epoch_ms_to_iso(ms + delta_days * 86_400_000i64)
+    if iso.len() >= 10 { iso[0..10].clone() } else { ymd.clone() }
+}
+
+pub fn days_between_ymd(from: str, to: str) -> i64 needs { Sqlite } {
+    let .Some(a) = parse_iso_ms("${from}T00:00:00.000Z") else { return 1 }
+    let .Some(b) = parse_iso_ms("${to}T00:00:00.000Z") else { return 1 }
+    ((b - a) / 86_400_000i64) + 1
+}
+
+/// Local Sunday closing the Monday-to-Sunday week containing `ymd`.
+pub fn week_ending_sunday(ymd: str) -> str needs { Sqlite } {
+    let wd = ymd_weekday(ymd) // 0 = Sun, 1 = Mon .. 6 = Sat
+    let add: i64 = if wd == 0 { 0 } else { (7 - wd).to_i64() }
+    shift_ymd(ymd, add)
+}
+
+priv fn last_day_of_month_num(y: i32, m: i32) -> i32 {
+    if m == 2 {
+        let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+        return if leap { 29 } else { 28 }
+    }
+    if m == 4 || m == 6 || m == 9 || m == 11 { return 30 }
+    31
+}
+
+priv fn parse_ymd_parts(ymd: str) -> (i32, i32, i32) {
+    let ps = ymd.split("-")
+    if ps.len() < 3 { return (1970, 1, 1) }
+    let y: Option<i64> = try std.num.parse_i64(ps[0])
+    let m: Option<i64> = try std.num.parse_i64(ps[1])
+    let d: Option<i64> = try std.num.parse_i64(ps[2])
+    ((y ?? 1970).to_i32(), (m ?? 1).to_i32(), (d ?? 1).to_i32())
+}
+
+pub fn resolve_report_period(preset: str, month_opt: Option<str>, today: str) -> Result<(str, str, Option<str>), str> needs { Sqlite } {
+    let (y, m, _) = parse_ymd_parts(today)
+    if preset == "today" { return .Ok((today.clone(), today.clone(), .None)) }
+    if preset == "this-week" {
+        let wd = ymd_weekday(today)
+        let back: i64 = ((wd + 6) % 7).to_i64()
+        let from = shift_ymd(today, -back)
+        let runs_to = week_ending_sunday(today)
+        return .Ok((move from, today.clone(), .Some(move runs_to)))
+    }
+    if preset == "this-month" {
+        let from = "$y-${pad2_i32(m)}-01"
+        let runs_to = "$y-${pad2_i32(m)}-${pad2_i32(last_day_of_month_num(y, m))}"
+        return .Ok((move from, today.clone(), .Some(move runs_to)))
+    }
+    if preset == "last-month" {
+        let ly = if m == 1 { y - 1 } else { y }
+        let lm = if m == 1 { 12 } else { m - 1 }
+        let from = "$ly-${pad2_i32(lm)}-01"
+        let to = "$ly-${pad2_i32(lm)}-${pad2_i32(last_day_of_month_num(ly, lm))}"
+        return .Ok((move from, move to, .None))
+    }
+    if preset == "this-year" {
+        return .Ok(("$y-01-01", today.clone(), .Some("$y-12-31")))
+    }
+    if preset == "month" {
+        let .Some(ms) = month_opt else { return .Err("--month requires a YYYY-MM value") }
+        let ps = ms.split("-")
+        if ps.len() != 2 || ms.len() != 7 { return .Err("--month requires a YYYY-MM value") }
+        let my_o: Option<i64> = try std.num.parse_i64(ps[0])
+        let mm_o: Option<i64> = try std.num.parse_i64(ps[1])
+        let .Some(my) = my_o else { return .Err("--month requires a YYYY-MM value") }
+        let .Some(mm) = mm_o else { return .Err("--month requires a YYYY-MM value") }
+        if mm < 1 || mm > 12 { return .Err("--month requires a YYYY-MM value") }
+        let ld = last_day_of_month_num(my.to_i32(), mm.to_i32())
+        return .Ok(("$ms-01", "$ms-${pad2_i32(ld)}", .None))
+    }
+    .Err("unknown preset: $preset")
+}
+
+pub fn resolve_report_project(path_opt: Option<str>) -> str {
+    let .Some(p) = path_opt else { return "unknown" }
+    let clean = trim_trailing_slashes(p.trim())
+    if clean.is_empty() { return "unknown" }
+    // Match /^\/[^/]+\/[^/]+\/Developer\/([^/]+)/ -> <repo> (src/report/project.ts)
+    if clean.starts_with("/") {
+        let segs = clean.split("/")
+        // segs[0] == "", segs[1] == Users, segs[2] == nicknisi, segs[3] == Developer, segs[4] == repo
+        if segs.len() >= 5 && !segs[1].is_empty() && !segs[2].is_empty() && segs[3] == "Developer" && !segs[4].is_empty() {
+            return segs[4].clone()
+        }
+    }
+    let bn = basename_of(clean)
+    if bn.is_empty() { "unknown" } else { move bn }
+}
+
+pub fn report_tool_label(tool: str) -> str {
+    if tool == "claude-code" { "Claude Code" }
+    else if tool == "codex" { "Codex" }
+    else if tool == "pi" { "Pi" }
+    else if tool == "opencode" { "OpenCode" }
+    else { tool.clone() }
+}
+
+pub fn report_provider_label(prov: str) -> str {
+    if prov == "anthropic" { "Anthropic" }
+    else if prov == "openai" { "OpenAI" }
+    else if prov == "google" { "Google" }
+    else if prov == "openrouter" { "OpenRouter" }
+    else if prov == "baseten" { "Baseten" }
+    else { prov.clone() }
+}
+
+pub fn fmt_usd_cents(n: f64) -> str {
+    let neg = n < 0.0
+    let abs_v = if neg { -n } else { n }
+    let cents: i64 = (abs_v * 100.0 + 0.5).to_i64()
+    let dollars = cents / 100
+    let rem = cents % 100
+    let rem_s = if rem < 10 { "0$rem" } else { "$rem" }
+    let sign = if neg { "-" } else { "" }
+    "$sign$$${fmt_commas_u64(dollars.to_u64())}.$rem_s"
+}
+
+pub fn fmt_usd_whole(n: f64) -> str {
+    let neg = n < 0.0
+    let abs_v = if neg { -n } else { n }
+    let dollars: u64 = (abs_v + 0.5).to_i64().to_u64()
+    let sign = if neg { "-" } else { "" }
+    "$sign$$${fmt_commas_u64(dollars)}"
+}
+
+pub fn fmt_commas_u64(n: u64) -> str {
+    let s = "$n"
+    if s.len() <= 3 { return move s }
+    let b = std.bytes.of_str(s)
+    let v = b.view_of()
+    let out = std.bytes.Bytes.with_capacity(v.len() + v.len() / 3)
+    let i: u64 = 0
+    while i < v.len() {
+        let rem = v.len() - i
+        if i > 0 && rem % 3 == 0 { out.push_byte(',') }
+        out.push_byte(v[i])
+        i += 1
+    }
+    out.to_str() ?? s
+}
+
+pub fn fmt_tokens_short(n: u64) -> str {
+    if n >= 1_000_000_000 {
+        let x100 = (n * 100 + 500_000_000) / 1_000_000_000
+        let frac = x100 % 100
+        let fs = if frac < 10 { "0$frac" } else { "$frac" }
+        return "${x100 / 100}.${fs}B"
+    }
+    if n >= 1_000_000 {
+        let x10 = (n * 10 + 500_000) / 1_000_000
+        return "${x10 / 10}.${x10 % 10}M"
+    }
+    if n >= 1_000 {
+        let x10 = (n * 10 + 500) / 1_000
+        return "${x10 / 10}.${x10 % 10}K"
+    }
+    "$n"
+}
+
+pub fn fmt_pct_1dp(frac: f64) -> str {
+    let x10: i64 = (frac * 1000.0 + 0.5).to_i64()
+    let whole = x10 / 10
+    let tenths = if x10 % 10 < 0 { -(x10 % 10) } else { x10 % 10 }
+    "$whole.$tenths%"
+}
+
+pub fn hour_label_12h(h: u64) -> str {
+    if h == 0 { "12am" }
+    else if h == 12 { "12pm" }
+    else if h < 12 { "${h}am" }
+    else { "${h - 12}pm" }
+}
+
+// ——— Aggregation + Facets + Burn ———
+
+priv struct EnrichedEv {
+    tool: str
+    provider: str
+    model: str
+    session_id: str
+    project: str
+    branch: Option<str>
+    date: str
+    hour: u64
+    tokens: u64
+    input: u64
+    output: u64
+    cache_read: u64
+    cache_write: u64
+    cost: f64
+    saved_cache: f64
+    agent_id: Option<str>
+    agent_type: Option<str>
+}
+
+priv struct DayAcc {
+    tokens: u64
+    cost: f64
+    messages: u64
+    sess_set: Set<str>
+    hours: Vec<u64>
+    by_tool_tok: Map<str, u64>
+    by_tool_cost: Map<str, f64>
+    by_tool_msg: Map<str, u64>
+    by_tool_sess: Map<str, Set<str>>
+    by_prov_tok: Map<str, u64>
+    by_prov_cost: Map<str, f64>
+    by_proj_tok: Map<str, u64>
+    by_proj_cost: Map<str, f64>
+    by_proj_sess: Map<str, Set<str>>
+    by_mod_tok: Map<str, u64>
+    by_mod_cost: Map<str, f64>
+    by_mod_msg: Map<str, u64>
+    by_mod_sess: Map<str, Set<str>>
+}
+
+priv fn new_day_acc() -> DayAcc {
+    DayAcc {
+        tokens: 0, cost: 0.0, messages: 0,
+        sess_set: Set.new(), hours: Vec.filled(24, 0u64),
+        by_tool_tok: Map.new(), by_tool_cost: Map.new(), by_tool_msg: Map.new(), by_tool_sess: Map.new(),
+        by_prov_tok: Map.new(), by_prov_cost: Map.new(),
+        by_proj_tok: Map.new(), by_proj_cost: Map.new(), by_proj_sess: Map.new(),
+        by_mod_tok: Map.new(), by_mod_cost: Map.new(), by_mod_msg: Map.new(), by_mod_sess: Map.new(),
+    }
+}
+
+priv struct SessAcc {
+    tool: str
+    session_id: str
+    project: str
+    date: str
+    tokens: u64
+    cost: f64
+    messages: u64
+    sub_cost: f64
+    branches: Map<str, f64>
+}
+
+priv struct SubDispAcc {
+    agent_type: str
+    project: str
+    date: str
+    tokens: u64
+    cost: f64
+    messages: u64
+}
+
+priv struct SubTypeAcc {
+    tokens: u64
+    cost: f64
+    messages: u64
+    dispatches: Set<str>
+}
+
+priv fn compute_streaks(active_dates: Set<str>, today: str) -> (u64, u64) needs { Sqlite } {
+    if active_dates.len() == 0 { return (0, 0) }
+    let sorted: Vec<str> = []
+    for d in active_dates.items_view() { sorted.push(d.clone()) }
+    sorted.sort()
+
+    let longest: u64 = 1
+    let run: u64 = 1
+    let i: u64 = 1
+    while i < sorted.len() {
+        let prev_next = shift_ymd(sorted[i - 1], 1)
+        if sorted[i] == prev_next {
+            run += 1
+            if run > longest { longest = run }
+        } else {
+            run = 1
+        }
+        i += 1
+    }
+
+    let current: u64 = 0
+    let cur_day = if active_dates.contains(today) {
+        today.clone()
+    } else if active_dates.contains(shift_ymd(today, -1)) {
+        shift_ymd(today, -1)
+    } else {
+        ""
+    }
+    while !cur_day.is_empty() && active_dates.contains(cur_day) {
+        current += 1
+        cur_day = shift_ymd(cur_day, -1)
+    }
+    (current, longest)
+}
+
+priv fn percentile_f64(sorted: [f64], p: u64) -> f64 {
+    if sorted.len() == 0 { return 0.0 }
+    let rank = (p * sorted.len() + 99) / 100
+    let idx: u64 = if rank == 0 { 0 } else if rank > sorted.len() { sorted.len() - 1 } else { rank - 1 }
+    sorted[idx]
+}
+
+priv fn lookup_session_intents(sessions: [SessionCostOut]) -> Map<str, str> needs { Sqlite, std.sys.Env, std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    if sessions.len() == 0 { return move out }
+    let db_p = index_db_path()
+    if !(std.sys.Fs.exists(db_p) ?? false) { return move out }
+    let db = Db.open_ro(db_p) catch { SqlError { .. } => return move out }
+    defer db.close()
+    if (try db.prepare("SELECT custom_title, first_prompt FROM sessions WHERE tool = ? AND session_id = ? LIMIT 1")) is .Ok(st) {
+        defer st.finalize()
+        for s in sessions {
+            let idx_tool = if s.tool == "claude-code" { "claude" } else { s.tool.clone() }
+            st.reset()
+            if (try st.bind_text(1, idx_tool)) is .Ok(_) && (try st.bind_text(2, s.session_id)) is .Ok(_) && (st.step() ?? false) {
+                let ct = st.col_str(0)
+                let fp = st.col_str(1)
+                let intent = if !ct.is_empty() { move ct } else { move fp }
+                if !intent.is_empty() {
+                    out.insert("${s.tool}|${s.session_id}", move intent)
+                }
+            }
+        }
+    }
+    move out
+}
+
+pub fn build_usage_report(
+    events: [UsageEvent],
+    prior_events: Option<Vec<UsageEvent>>,
+    from_opt: Option<str>,
+    to_opt: Option<str>,
+    runs_to_opt: Option<str>,
+    tz: str,
+    now_iso: str,
+    mut pe: PricingEngine,
+) -> UsageReportOut needs { Sqlite, std.sys.Env, std.sys.Fs } {
+    let today_local = local_ymd_for_iso(now_iso, tz)
+    pe.reset_warnings()
+
+    let enriched: Vec<EnrichedEv> = Vec.with_capacity(events.len())
+    let total_inp: u64 = 0
+    let total_out: u64 = 0
+    let total_cw: u64 = 0
+    let total_cr: u64 = 0
+    let total_saved: f64 = 0.0
+
+    for e in events {
+        let cw1h = e.tokens.cache_write1h ?? 0u64
+        let cost = match e.cost_usd {
+            .Some(c) => c
+            .None => pe.compute_cost(e.model, e.tokens.input, e.tokens.output, e.tokens.cache_read, e.tokens.cache_write, cw1h, e.speed, true)
+        }
+        let saved: f64 = 0.0
+        if e.tokens.cache_read > 0 && (pe.find_pricing(e.model).is_some() || pe.find_family(e.model).is_some()) {
+            let as_read = pe.compute_cost(e.model, 0, 0, e.tokens.cache_read, 0, 0, e.speed, false)
+            let as_in = pe.compute_cost(e.model, e.tokens.cache_read, 0, 0, 0, 0, e.speed, false)
+            if as_in > as_read { saved = as_in - as_read }
+        }
+        total_inp += e.tokens.input
+        total_out += e.tokens.output
+        total_cw += e.tokens.cache_write
+        total_cr += e.tokens.cache_read
+        total_saved += saved
+
+        let day = local_ymd_for_iso(e.timestamp, tz)
+        let hr = local_hour_for_iso(e.timestamp, tz)
+        let proj = resolve_report_project(e.project_path)
+        let (aid, atype) = match e.agent {
+            .Some(a) => (Option<str>.Some(a.id.clone()), Option<str>.Some(a.kind.clone()))
+            .None => (Option<str>.None, Option<str>.None)
+        }
+        enriched.push(EnrichedEv {
+            tool: e.tool.clone(),
+            provider: e.provider.clone(),
+            model: e.model.clone(),
+            session_id: e.session_id.clone(),
+            project: move proj,
+            branch: e.branch.clone(),
+            date: move day,
+            hour: hr,
+            tokens: usage_event_total_tokens(e.tokens),
+            input: e.tokens.input,
+            output: e.tokens.output,
+            cache_read: e.tokens.cache_read,
+            cache_write: e.tokens.cache_write,
+            cost,
+            saved_cache: saved,
+            agent_id: move aid,
+            agent_type: move atype,
+        })
+    }
+    let warnings = pe.drain_warnings()
+
+    // Accumulate daily + session + subagent + weekly model mix in one pass
+    let days: Map<str, DayAcc> = Map.new()
+    let sess_accs: Map<str, SessAcc> = Map.new()
+    let sub_types: Map<str, SubTypeAcc> = Map.new()
+    let sub_disps: Map<str, SubDispAcc> = Map.new()
+    let model_weeks: Map<str, Map<str, f64>> = Map.new()
+    let model_week_totals: Map<str, f64> = Map.new()
+    let total_cost_all: f64 = 0.0
+    let sub_cost_total: f64 = 0.0
+    let sub_tok_total: u64 = 0
+
+    for ev in enriched {
+        total_cost_all += ev.cost
+
+        // Daily
+        let da = days.remove(ev.date) ?? new_day_acc()
+        da.tokens += ev.tokens
+        da.cost += ev.cost
+        da.messages += 1
+        let skey = "${ev.tool}|${ev.session_id}"
+        let _ = da.sess_set.insert(skey.clone())
+        da.hours[ev.hour] = da.hours[ev.hour] + 1
+
+        da.by_tool_tok.insert(ev.tool.clone(), (da.by_tool_tok.lookup(ev.tool) ?? 0u64) + ev.tokens)
+        da.by_tool_cost.insert(ev.tool.clone(), (da.by_tool_cost.lookup(ev.tool) ?? 0.0) + ev.cost)
+        da.by_tool_msg.insert(ev.tool.clone(), (da.by_tool_msg.lookup(ev.tool) ?? 0u64) + 1)
+        let ts = da.by_tool_sess.remove(ev.tool) ?? Set.new()
+        let _ = ts.insert(ev.session_id.clone())
+        da.by_tool_sess.insert(ev.tool.clone(), move ts)
+
+        da.by_prov_tok.insert(ev.provider.clone(), (da.by_prov_tok.lookup(ev.provider) ?? 0u64) + ev.tokens)
+        da.by_prov_cost.insert(ev.provider.clone(), (da.by_prov_cost.lookup(ev.provider) ?? 0.0) + ev.cost)
+
+        da.by_proj_tok.insert(ev.project.clone(), (da.by_proj_tok.lookup(ev.project) ?? 0u64) + ev.tokens)
+        da.by_proj_cost.insert(ev.project.clone(), (da.by_proj_cost.lookup(ev.project) ?? 0.0) + ev.cost)
+        let ps = da.by_proj_sess.remove(ev.project) ?? Set.new()
+        let _ = ps.insert(skey.clone())
+        da.by_proj_sess.insert(ev.project.clone(), move ps)
+
+        let mkey = "${ev.tool}|${ev.provider}|${ev.model}"
+        da.by_mod_tok.insert(mkey.clone(), (da.by_mod_tok.lookup(mkey) ?? 0u64) + ev.tokens)
+        da.by_mod_cost.insert(mkey.clone(), (da.by_mod_cost.lookup(mkey) ?? 0.0) + ev.cost)
+        da.by_mod_msg.insert(mkey.clone(), (da.by_mod_msg.lookup(mkey) ?? 0u64) + 1)
+        let ms = da.by_mod_sess.remove(mkey) ?? Set.new()
+        let _ = ms.insert(ev.session_id.clone())
+        da.by_mod_sess.insert(move mkey, move ms)
+        days.insert(ev.date.clone(), move da)
+
+        // Sessions facet
+        let sa = match sess_accs.remove(skey) {
+            .Some(prev) => move prev
+            .None => SessAcc {
+                tool: ev.tool.clone(), session_id: ev.session_id.clone(), project: ev.project.clone(),
+                date: ev.date.clone(), tokens: 0, cost: 0.0, messages: 0, sub_cost: 0.0, branches: Map.new(),
+            }
+        }
+        sa.tokens += ev.tokens
+        sa.cost += ev.cost
+        sa.messages += 1
+        if ev.agent_id.is_some() { sa.sub_cost += ev.cost }
+        if ev.date < sa.date { sa.date = ev.date.clone() }
+        if ev.branch is .Some(br) && !br.is_empty() {
+            sa.branches.insert(br.clone(), (sa.branches.lookup(br) ?? 0.0) + ev.cost)
+        }
+        sess_accs.insert(move skey, move sa)
+
+        // Subagents facet
+        if ev.agent_id is .Some(aid) {
+            let at = ev.agent_type ?? "unknown"
+            sub_cost_total += ev.cost
+            sub_tok_total += ev.tokens
+            let sta = sub_types.remove(at) ?? SubTypeAcc { tokens: 0, cost: 0.0, messages: 0, dispatches: Set.new() }
+            sta.tokens += ev.tokens
+            sta.cost += ev.cost
+            sta.messages += 1
+            let _ = sta.dispatches.insert(aid.clone())
+            sub_types.insert(at.clone(), move sta)
+
+            let sda = sub_disps.remove(aid) ?? SubDispAcc {
+                agent_type: at.clone(), project: ev.project.clone(), date: ev.date.clone(),
+                tokens: 0, cost: 0.0, messages: 0,
+            }
+            sda.tokens += ev.tokens
+            sda.cost += ev.cost
+            sda.messages += 1
+            if ev.date < sda.date { sda.date = ev.date.clone() }
+            sub_disps.insert(aid.clone(), move sda)
+        }
+
+        // Weekly model mix
+        let wk = week_ending_sunday(ev.date)
+        let wm = model_weeks.remove(wk) ?? Map.new()
+        wm.insert(ev.model.clone(), (wm.lookup(ev.model) ?? 0.0) + ev.cost)
+        model_weeks.insert(move wk, move wm)
+        model_week_totals.insert(ev.model.clone(), (model_week_totals.lookup(ev.model) ?? 0.0) + ev.cost)
+    }
+
+    // Build sorted daily entries and roll up top-level breakdowns
+    let day_keys: Vec<str> = []
+    let active_set: Set<str> = Set.new()
+    for dk in days.keys_view() {
+        day_keys.push(dk.clone())
+        let _ = active_set.insert(dk.clone())
+    }
+    day_keys.sort()
+
+    let daily_out: Vec<DailyEntryOut> = []
+    let tot_tokens: u64 = 0
+    let tot_cost: f64 = 0.0
+    let tot_sessions: u64 = 0
+    let tot_messages: u64 = 0
+    let global_hours: Vec<u64> = Vec.filled(24, 0u64)
+    let weekday_counts: Vec<u64> = Vec.filled(7, 0u64)
+
+    let agg_tool_tok: Map<str, u64> = Map.new()
+    let agg_tool_cost: Map<str, f64> = Map.new()
+    let agg_tool_sess: Map<str, u64> = Map.new()
+    let agg_tool_msg: Map<str, u64> = Map.new()
+
+    let agg_prov_tok: Map<str, u64> = Map.new()
+    let agg_prov_cost: Map<str, f64> = Map.new()
+
+    let agg_proj_tok: Map<str, u64> = Map.new()
+    let agg_proj_cost: Map<str, f64> = Map.new()
+    let agg_proj_sess: Map<str, u64> = Map.new()
+
+    let agg_mod_tok: Map<str, u64> = Map.new()
+    let agg_mod_cost: Map<str, f64> = Map.new()
+    let agg_mod_sess: Map<str, u64> = Map.new()
+    let agg_mod_msg: Map<str, u64> = Map.new()
+
+    let week_tok: Map<str, u64> = Map.new()
+    let week_cost: Map<str, f64> = Map.new()
+    let week_sess: Map<str, u64> = Map.new()
+    let week_msg: Map<str, u64> = Map.new()
+    let week_by_tool: Map<str, Map<str, (u64, f64)>> = Map.new()
+
+    for dk in day_keys {
+        let .Some(da) = days.remove(dk) else { continue }
+        let d_sess = da.sess_set.len()
+        tot_tokens += da.tokens
+        tot_cost += da.cost
+        tot_sessions += d_sess
+        tot_messages += da.messages
+        let h: u64 = 0
+        while h < 24 {
+            global_hours[h] = global_hours[h] + da.hours[h]
+            h += 1
+        }
+        let wd = ymd_weekday(dk)
+        weekday_counts[wd] = weekday_counts[wd] + da.messages
+
+        let wk = week_ending_sunday(dk)
+        week_tok.insert(wk.clone(), (week_tok.lookup(wk) ?? 0u64) + da.tokens)
+        week_cost.insert(wk.clone(), (week_cost.lookup(wk) ?? 0.0) + da.cost)
+        week_sess.insert(wk.clone(), (week_sess.lookup(wk) ?? 0u64) + d_sess)
+        week_msg.insert(wk.clone(), (week_msg.lookup(wk) ?? 0u64) + da.messages)
+
+        let by_tool_map: Map<str, ToolDailySlotOut> = Map.new()
+        let wt_map = week_by_tool.remove(wk) ?? Map.new()
+        for t in da.by_tool_tok.keys_view() {
+            let tk = da.by_tool_tok.lookup(t) ?? 0u64
+            let tc = da.by_tool_cost.lookup(t) ?? 0.0
+            let tm = da.by_tool_msg.lookup(t) ?? 0u64
+            let ts = match da.by_tool_sess.get_view(t) { .Some(st) => st.len(), .None => 0 }
+            by_tool_map.insert(t.clone(), ToolDailySlotOut { tokens: tk, cost_usd: round2(tc), sessions: ts, messages: tm })
+            agg_tool_tok.insert(t.clone(), (agg_tool_tok.lookup(t) ?? 0u64) + tk)
+            agg_tool_cost.insert(t.clone(), (agg_tool_cost.lookup(t) ?? 0.0) + tc)
+            agg_tool_sess.insert(t.clone(), (agg_tool_sess.lookup(t) ?? 0u64) + ts)
+            agg_tool_msg.insert(t.clone(), (agg_tool_msg.lookup(t) ?? 0u64) + tm)
+            let (prev_wt, prev_wc) = wt_map.lookup(t) ?? (0u64, 0.0)
+            wt_map.insert(t.clone(), (prev_wt + tk, prev_wc + tc))
+        }
+        week_by_tool.insert(move wk, move wt_map)
+
+        let by_prov_map: Map<str, ProviderDailySlotOut> = Map.new()
+        for p in da.by_prov_tok.keys_view() {
+            let pk = da.by_prov_tok.lookup(p) ?? 0u64
+            let pc = da.by_prov_cost.lookup(p) ?? 0.0
+            by_prov_map.insert(p.clone(), ProviderDailySlotOut { tokens: pk, cost_usd: round2(pc) })
+            agg_prov_tok.insert(p.clone(), (agg_prov_tok.lookup(p) ?? 0u64) + pk)
+            agg_prov_cost.insert(p.clone(), (agg_prov_cost.lookup(p) ?? 0.0) + pc)
+        }
+
+        let by_proj_map: Map<str, ProjectDailySlotOut> = Map.new()
+        for pr in da.by_proj_tok.keys_view() {
+            let pk = da.by_proj_tok.lookup(pr) ?? 0u64
+            let pc = da.by_proj_cost.lookup(pr) ?? 0.0
+            let ps = match da.by_proj_sess.get_view(pr) { .Some(st) => st.len(), .None => 0 }
+            by_proj_map.insert(pr.clone(), ProjectDailySlotOut { tokens: pk, cost_usd: round2(pc), sessions: ps })
+            agg_proj_tok.insert(pr.clone(), (agg_proj_tok.lookup(pr) ?? 0u64) + pk)
+            agg_proj_cost.insert(pr.clone(), (agg_proj_cost.lookup(pr) ?? 0.0) + pc)
+            agg_proj_sess.insert(pr.clone(), (agg_proj_sess.lookup(pr) ?? 0u64) + ps)
+        }
+
+        let by_mod_vec: Vec<ModelDailySlotOut> = []
+        for mk in da.by_mod_tok.keys_view() {
+            let parts = mk.split("|")
+            if parts.len() < 3 { continue }
+            let mtok = da.by_mod_tok.lookup(mk) ?? 0u64
+            let mcost = da.by_mod_cost.lookup(mk) ?? 0.0
+            let mmsg = da.by_mod_msg.lookup(mk) ?? 0u64
+            let msess = match da.by_mod_sess.get_view(mk) { .Some(st) => st.len(), .None => 0 }
+            by_mod_vec.push(ModelDailySlotOut {
+                tool: parts[0].clone(), provider: parts[1].clone(), id: parts[2].clone(),
+                tokens: mtok, cost_usd: round2(mcost), sessions: msess, messages: mmsg,
+            })
+            agg_mod_tok.insert(mk.clone(), (agg_mod_tok.lookup(mk) ?? 0u64) + mtok)
+            agg_mod_cost.insert(mk.clone(), (agg_mod_cost.lookup(mk) ?? 0.0) + mcost)
+            agg_mod_sess.insert(mk.clone(), (agg_mod_sess.lookup(mk) ?? 0u64) + msess)
+            agg_mod_msg.insert(mk.clone(), (agg_mod_msg.lookup(mk) ?? 0u64) + mmsg)
+        }
+        by_mod_vec.sort_by { a, b =>
+            if a.cost_usd > b.cost_usd { .Less }
+            else if a.cost_usd < b.cost_usd { .Greater }
+            else { std.text.cmp(a.id, b.id) }
+        }
+
+        daily_out.push(DailyEntryOut {
+            date: dk.clone(),
+            tokens: da.tokens,
+            cost_usd: round2(da.cost),
+            sessions: d_sess,
+            messages: da.messages,
+            hour_counts: move da.hours,
+            by_tool: move by_tool_map,
+            by_provider: move by_prov_map,
+            by_model: move by_mod_vec,
+            by_project: move by_proj_map,
+        })
+    }
+
+    let by_tool_out: Vec<ToolBreakdownOut> = []
+    for t in agg_tool_tok.keys_view() {
+        by_tool_out.push(ToolBreakdownOut {
+            id: t.clone(),
+            label: report_tool_label(t),
+            tokens: agg_tool_tok.lookup(t) ?? 0u64,
+            cost_usd: round2(agg_tool_cost.lookup(t) ?? 0.0),
+            sessions: agg_tool_sess.lookup(t) ?? 0u64,
+            messages: agg_tool_msg.lookup(t) ?? 0u64,
+        })
+    }
+    by_tool_out.sort_by { a, b => if a.cost_usd > b.cost_usd { .Less } else if a.cost_usd < b.cost_usd { .Greater } else { std.text.cmp(a.id, b.id) } }
+
+    let by_prov_out: Vec<ProviderBreakdownOut> = []
+    for p in agg_prov_tok.keys_view() {
+        by_prov_out.push(ProviderBreakdownOut {
+            id: p.clone(),
+            label: report_provider_label(p),
+            tokens: agg_prov_tok.lookup(p) ?? 0u64,
+            cost_usd: round2(agg_prov_cost.lookup(p) ?? 0.0),
+        })
+    }
+    by_prov_out.sort_by { a, b => if a.cost_usd > b.cost_usd { .Less } else if a.cost_usd < b.cost_usd { .Greater } else { std.text.cmp(a.id, b.id) } }
+
+    let by_mod_out: Vec<ModelBreakdownOut> = []
+    for mk in agg_mod_tok.keys_view() {
+        let parts = mk.split("|")
+        if parts.len() < 3 { continue }
+        by_mod_out.push(ModelBreakdownOut {
+            tool: parts[0].clone(),
+            provider: parts[1].clone(),
+            id: parts[2].clone(),
+            label: parts[2].clone(),
+            tokens: agg_mod_tok.lookup(mk) ?? 0u64,
+            cost_usd: round2(agg_mod_cost.lookup(mk) ?? 0.0),
+            sessions: agg_mod_sess.lookup(mk) ?? 0u64,
+            messages: agg_mod_msg.lookup(mk) ?? 0u64,
+        })
+    }
+    by_mod_out.sort_by { a, b => if a.cost_usd > b.cost_usd { .Less } else if a.cost_usd < b.cost_usd { .Greater } else { std.text.cmp(a.id, b.id) } }
+
+    let by_proj_out: Vec<ProjectBreakdownOut> = []
+    for pr in agg_proj_tok.keys_view() {
+        by_proj_out.push(ProjectBreakdownOut {
+            label: pr.clone(),
+            tokens: agg_proj_tok.lookup(pr) ?? 0u64,
+            cost_usd: round2(agg_proj_cost.lookup(pr) ?? 0.0),
+            sessions: agg_proj_sess.lookup(pr) ?? 0u64,
+        })
+    }
+    by_proj_out.sort_by { a, b => if a.cost_usd > b.cost_usd { .Less } else if a.cost_usd < b.cost_usd { .Greater } else { std.text.cmp(a.label, b.label) } }
+
+    // Dense weekly insights
+    let wk_keys: Vec<str> = []
+    for wk in week_tok.keys_view() { wk_keys.push(wk.clone()) }
+    wk_keys.sort()
+    let weekly_out: Vec<UsageWeekOut> = []
+    if !wk_keys.is_empty() {
+        let cur_wk = wk_keys[0].clone()
+        let end_wk = wk_keys[wk_keys.len() - 1].clone()
+        while cur_wk <= end_wk {
+            let bt_out: Map<str, UsageWeekToolOut> = Map.new()
+            if week_by_tool.get_view(cur_wk) is .Some(wtm) {
+                for t in wtm.keys_view() {
+                    let (tk, tc) = wtm.lookup(t) ?? (0u64, 0.0)
+                    bt_out.insert(t.clone(), UsageWeekToolOut { tokens: tk, cost_usd: round2(tc) })
+                }
+            }
+            weekly_out.push(UsageWeekOut {
+                week_ending: cur_wk.clone(),
+                tokens: week_tok.lookup(cur_wk) ?? 0u64,
+                cost_usd: round2(week_cost.lookup(cur_wk) ?? 0.0),
+                sessions: week_sess.lookup(cur_wk) ?? 0u64,
+                messages: week_msg.lookup(cur_wk) ?? 0u64,
+                by_tool: move bt_out,
+            })
+            cur_wk = shift_ymd(cur_wk, 7)
+        }
+    }
+
+    // Sessions facet + distribution + intent lookup
+    let all_sess: Vec<SessionCostOut> = []
+    let all_sess_costs: Vec<f64> = []
+    let sess_keys: Vec<str> = []
+    for k in sess_accs.keys_view() { sess_keys.push(k.clone()) }
+    for sk in sess_keys {
+        let .Some(sa) = sess_accs.remove(sk) else { continue }
+        let best_br: Option<str> = .None
+        let best_bc: f64 = -1.0
+        for bn in sa.branches.keys_view() {
+            let bc = sa.branches.lookup(bn) ?? 0.0
+            let better = bc > best_bc || (bc == best_bc && match best_br { .Some(prev) => bn < prev, .None => true })
+            if better {
+                best_bc = bc
+                best_br = .Some(bn.clone())
+            }
+        }
+        let c2 = round2(sa.cost)
+        all_sess_costs.push(c2)
+        all_sess.push(SessionCostOut {
+            tool: move sa.tool,
+            session_id: move sa.session_id,
+            project: move sa.project,
+            branch: move best_br,
+            date: move sa.date,
+            tokens: sa.tokens,
+            cost_usd: c2,
+            messages: sa.messages,
+            subagent_cost_usd: round2(sa.sub_cost),
+            intent: .None,
+        })
+    }
+    all_sess.sort_by { a, b =>
+        if a.cost_usd > b.cost_usd { .Less }
+        else if a.cost_usd < b.cost_usd { .Greater }
+        else { std.text.cmp(a.session_id, b.session_id) }
+    }
+    let total_dist_sessions = all_sess.len()
+    let top_sessions: Vec<SessionCostOut> = if all_sess.len() > TOP_SESSIONS_CAP {
+        let sl: Vec<SessionCostOut> = []
+        let i: u64 = 0
+        while i < TOP_SESSIONS_CAP {
+            let s = all_sess[i]
+            sl.push(SessionCostOut {
+                tool: s.tool.clone(), session_id: s.session_id.clone(), project: s.project.clone(),
+                branch: s.branch.clone(), date: s.date.clone(), tokens: s.tokens, cost_usd: s.cost_usd,
+                messages: s.messages, subagent_cost_usd: s.subagent_cost_usd, intent: .None,
+            })
+            i += 1
+        }
+        move sl
+    } else {
+        move all_sess
+    }
+    let intents = lookup_session_intents(top_sessions.view_of())
+    let si: u64 = 0
+    while si < top_sessions.len() {
+        let key = "${top_sessions[si].tool}|${top_sessions[si].session_id}"
+        if intents.lookup(key) is .Some(it) { top_sessions[si].intent = .Some(move it) }
+        si += 1
+    }
+
+    all_sess_costs.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let cost_sum: f64 = 0.0
+    for c in all_sess_costs { cost_sum += c }
+    let sess_dist = SessionDistOut {
+        count: all_sess_costs.len(),
+        median_usd: round2(percentile_f64(all_sess_costs.view_of(), 50)),
+        p90_usd: round2(percentile_f64(all_sess_costs.view_of(), 90)),
+        max_usd: if all_sess_costs.is_empty() { 0.0 } else { round2(all_sess_costs[all_sess_costs.len() - 1]) },
+        mean_usd: if all_sess_costs.is_empty() { 0.0 } else { round2(cost_sum / all_sess_costs.len().to_f64()) },
+    }
+
+    // Subagents facet
+    let sub_type_out: Vec<SubagentTypeOut> = []
+    let st_keys: Vec<str> = []
+    for k in sub_types.keys_view() { st_keys.push(k.clone()) }
+    for stk in st_keys {
+        let .Some(v) = sub_types.remove(stk) else { continue }
+        let dcnt = v.dispatches.len()
+        let denom: f64 = if dcnt > 0 { dcnt.to_f64() } else { 1.0 }
+        sub_type_out.push(SubagentTypeOut {
+            agent_type: stk.clone(),
+            tokens: v.tokens,
+            cost_usd: round2(v.cost),
+            dispatches: dcnt,
+            messages: v.messages,
+            cost_per_dispatch_usd: round2(v.cost / denom),
+        })
+    }
+    sub_type_out.sort_by { a, b => if a.cost_usd > b.cost_usd { .Less } else if a.cost_usd < b.cost_usd { .Greater } else { std.text.cmp(a.agent_type, b.agent_type) } }
+
+    let sub_disp_all: Vec<SubagentDispatchOut> = []
+    let sd_keys: Vec<str> = []
+    for k in sub_disps.keys_view() { sd_keys.push(k.clone()) }
+    for sdk in sd_keys {
+        let .Some(v) = sub_disps.remove(sdk) else { continue }
+        sub_disp_all.push(SubagentDispatchOut {
+            agent_id: sdk.clone(),
+            agent_type: move v.agent_type,
+            project: move v.project,
+            date: move v.date,
+            tokens: v.tokens,
+            cost_usd: round2(v.cost),
+            messages: v.messages,
+        })
+    }
+    sub_disp_all.sort_by { a, b => if a.cost_usd > b.cost_usd { .Less } else if a.cost_usd < b.cost_usd { .Greater } else { std.text.cmp(a.agent_id, b.agent_id) } }
+    let total_dispatches = sub_disp_all.len()
+    let top_dispatches: Vec<SubagentDispatchOut> = if total_dispatches > TOP_DISPATCHES_CAP {
+        let sl: Vec<SubagentDispatchOut> = []
+        let i: u64 = 0
+        while i < TOP_DISPATCHES_CAP {
+            let d = sub_disp_all[i]
+            sl.push(SubagentDispatchOut {
+                agent_id: d.agent_id.clone(), agent_type: d.agent_type.clone(), project: d.project.clone(),
+                date: d.date.clone(), tokens: d.tokens, cost_usd: d.cost_usd, messages: d.messages,
+            })
+            i += 1
+        }
+        move sl
+    } else {
+        move sub_disp_all
+    }
+    let subagents_out = SubagentReportOut {
+        cost_usd: round2(sub_cost_total),
+        tokens: sub_tok_total,
+        dispatches: total_dispatches,
+        share_of_cost: if total_cost_all > 0.0 { round4(sub_cost_total / total_cost_all) } else { 0.0 },
+        by_type: move sub_type_out,
+        top_dispatches: move top_dispatches,
+        total_dispatches,
+    }
+
+    // Weekly model mix
+    let mw_order_pairs: Vec<(str, f64)> = []
+    for mk in model_week_totals.keys_view() {
+        mw_order_pairs.push((mk.clone(), model_week_totals.lookup(mk) ?? 0.0))
+    }
+    mw_order_pairs.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { std.text.cmp(a.0, b.0) } }
+    let model_order: Vec<str> = []
+    for pair in mw_order_pairs { model_order.push(pair.0.clone()) }
+
+    let mw_keys: Vec<str> = []
+    for k in model_weeks.keys_view() { mw_keys.push(k.clone()) }
+    mw_keys.sort()
+    let model_weekly_out: Vec<ModelWeekOut> = []
+    if !mw_keys.is_empty() {
+        let cur_w = mw_keys[0].clone()
+        let end_w = mw_keys[mw_keys.len() - 1].clone()
+        while cur_w <= end_w {
+            let bm: Map<str, f64> = Map.new()
+            let w_tot: f64 = 0.0
+            if model_weeks.get_view(cur_w) is .Some(slot) {
+                for m in slot.keys_view() {
+                    let c = slot.lookup(m) ?? 0.0
+                    bm.insert(m.clone(), round2(c))
+                    w_tot += c
+                }
+            }
+            model_weekly_out.push(ModelWeekOut { week_ending: cur_w.clone(), total_usd: round2(w_tot), by_model: move bm })
+            cur_w = shift_ymd(cur_w, 7)
+        }
+    }
+
+    // Cache stats
+    let prompt_tot = total_cr + total_inp + total_cw
+    let cache_out = CacheStatsOut {
+        input_tokens: total_inp,
+        output_tokens: total_out,
+        cache_write_tokens: total_cw,
+        cache_read_tokens: total_cr,
+        hit_rate: if prompt_tot > 0 { round4(total_cr.to_f64() / prompt_tot.to_f64()) } else { 0.0 },
+        saved_usd: round2(total_saved),
+    }
+
+    // Streaks, peak hour, favorite model
+    let (cur_streak, long_streak) = compute_streaks(active_set, today_local)
+    let peak_hr: u64 = 0
+    let peak_val: u64 = 0
+    let hi: u64 = 0
+    while hi < 24 {
+        if global_hours[hi] > peak_val {
+            peak_val = global_hours[hi]
+            peak_hr = hi
+        }
+        hi += 1
+    }
+    let fav_model = if !by_mod_out.is_empty() {
+        ModelRefOut {
+            tool: by_mod_out[0].tool.clone(),
+            provider: by_mod_out[0].provider.clone(),
+            id: by_mod_out[0].id.clone(),
+            label: by_mod_out[0].label.clone(),
+        }
+    } else {
+        ModelRefOut { tool: "claude-code", provider: "anthropic", id: "unknown", label: "unknown" }
+    }
+
+    let p_from = match from_opt {
+        .Some(f) => f.clone()
+        .None => if !day_keys.is_empty() { day_keys[0].clone() } else { today_local.clone() }
+    }
+    let p_to = match to_opt {
+        .Some(t) => t.clone()
+        .None => today_local.clone()
+    }
+
+    // Burn stats
+    let burn_out: Option<BurnStatsOut> = match from_opt {
+        .None => .None
+        .Some(bf) => {
+            let end_b = match runs_to_opt { .Some(rt) => rt.clone(), .None => p_to.clone() }
+            let pd_i = days_between_ymd(bf, end_b)
+            let period_days: u64 = if pd_i > 0 { pd_i.to_u64() } else { 1 }
+            let in_progress = today_local >= bf && today_local < end_b
+            let el_i = if in_progress { days_between_ymd(bf, today_local) } else { period_days.to_i64() }
+            let elapsed_days: u64 = if el_i > 0 { el_i.to_u64() } else { 1 }
+            let daily_mean = total_cost_all / elapsed_days.to_f64()
+            let projected = if in_progress { daily_mean * period_days.to_f64() } else { total_cost_all }
+            let prior_usd: Option<f64> = match prior_events {
+                .None => .None
+                .Some(pevs) => {
+                    let ps: f64 = 0.0
+                    for pev in pevs {
+                        let c = match pev.cost_usd {
+                            .Some(v) => v
+                            .None => pe.compute_cost(pev.model, pev.tokens.input, pev.tokens.output, pev.tokens.cache_read, pev.tokens.cache_write, pev.tokens.cache_write1h ?? 0u64, pev.speed, false)
+                        }
+                        ps += c
+                    }
+                    .Some(round2(ps))
+                }
+            }
+            let chg: Option<f64> = match prior_usd {
+                .Some(pu) if pu > 0.0 => .Some(round4((total_cost_all - pu) / pu))
+                _ => .None
+            }
+            .Some(BurnStatsOut {
+                period_days,
+                elapsed_days,
+                spent_usd: round2(total_cost_all),
+                daily_mean_usd: round2(daily_mean),
+                projected_usd: round2(projected),
+                in_progress,
+                prior_period_usd: prior_usd,
+                change_pct: chg,
+            })
+        }
+    }
+
+    UsageReportOut {
+        generator: "sessions",
+        version: 1,
+        generated_at: now_iso.clone(),
+        period: PeriodBoundsOut { from: move p_from, to: move p_to },
+        summary: UsageSummaryOut {
+            total_cost_usd: round2(tot_cost),
+            total_tokens: tot_tokens,
+            sessions: tot_sessions,
+            messages: tot_messages,
+            active_days: active_set.len(),
+            current_streak_days: cur_streak,
+            longest_streak_days: long_streak,
+            peak_hour_local: peak_hr,
+            favorite_model: move fav_model,
+        },
+        by_tool: move by_tool_out,
+        by_provider: move by_prov_out,
+        by_model: move by_mod_out,
+        by_project: move by_proj_out,
+        daily: move daily_out,
+        insights: UsageInsightsOut {
+            weekly: move weekly_out,
+            hour_counts: move global_hours,
+            weekday_counts: move weekday_counts,
+        },
+        warnings: move warnings,
+        cache: move cache_out,
+        subagents: move subagents_out,
+        top_sessions: move top_sessions,
+        total_sessions: total_dist_sessions,
+        session_distribution: move sess_dist,
+        model_weekly: move model_weekly_out,
+        model_order: move model_order,
+        burn: move burn_out,
+    }
+}
+
+// ——— Plain-text report renderer (matches src/report/text.ts) ———
+
+priv fn text_rule(ch: str) -> str {
+    "${std.text.repeat(ch, 66)}\n"
+}
+
+priv fn text_row(name: str, value: str, indent: u64) -> str {
+    let left = "${std.text.repeat(" ", indent)}$name"
+    let pad: u64 = if left.len() + value.len() < 66 { 66 - left.len() - value.len() } else { 1 }
+    "$left${std.text.repeat(" ", pad)}$value\n"
+}
+
+priv fn text_section(title: str) -> str {
+    "${text_rule("-")}  $title\n${text_rule("-")}"
+}
+
+priv fn fit_tail(label: str, max_len: u64) -> str {
+    if label.len() <= max_len { return label.clone() }
+    let start = label.floor_char_boundary(label.len() - (max_len - 1))
+    "…${label[start..label.len()]}"
+}
+
+pub fn render_report_text(r: UsageReportOut) -> str {
+    let s = r.summary
+    let out = "\n${text_rule("=")}"
+    let period = if r.period.from == r.period.to { r.period.from.clone() } else { "${r.period.from} -> ${r.period.to}" }
+    out.push("  sessions usage  $period\n${text_rule("=")}")
+    out.push(text_row("Total cost", fmt_usd_cents(s.total_cost_usd), 2))
+    out.push(text_row("Tokens processed", fmt_tokens_short(s.total_tokens), 2))
+    out.push(text_row("Sessions / messages", "${fmt_commas_u64(s.sessions)} / ${fmt_commas_u64(s.messages)}", 2))
+    out.push(text_row("Active days", "${s.active_days} (streak ${s.current_streak_days}, longest ${s.longest_streak_days})", 2))
+    out.push(text_row("Peak hour", hour_label_12h(s.peak_hour_local), 2))
+
+    if r.burn is .Some(b) {
+        out.push(text_section("Pace"))
+        out.push(text_row("Per active day", fmt_usd_cents(b.daily_mean_usd), 2))
+        if b.in_progress {
+            out.push(text_row("Projected (day ${b.elapsed_days} of ${b.period_days})", fmt_usd_cents(b.projected_usd), 2))
+        }
+        if b.prior_period_usd is .Some(pu) {
+            let delta = match b.change_pct {
+                .Some(cp) => {
+                    let pct_i: i64 = (cp * 100.0 + (if cp >= 0.0 { 0.5 } else { -0.5 })).to_i64()
+                    let sign = if pct_i >= 0 { "+" } else { "" }
+                    "  ($sign$pct_i%)"
+                }
+                .None => ""
+            }
+            out.push(text_row("Prior ${b.period_days} days", "${fmt_usd_cents(pu)}$delta", 2))
+        }
+    }
+
+    out.push(text_section("Cache"))
+    out.push(text_row("Hit rate", fmt_pct_1dp(r.cache.hit_rate), 2))
+    out.push(text_row("Cache read", "${fmt_tokens_short(r.cache.cache_read_tokens)} (saved ${fmt_usd_cents(r.cache.saved_usd)})", 2))
+    out.push(text_row("Cache write", fmt_tokens_short(r.cache.cache_write_tokens), 2))
+    out.push(text_row("Input / output", "${fmt_tokens_short(r.cache.input_tokens)} / ${fmt_tokens_short(r.cache.output_tokens)}", 2))
+
+    if r.subagents.dispatches > 0 {
+        out.push(text_section("Subagents"))
+        out.push(text_row("Spend", "${fmt_usd_cents(r.subagents.cost_usd)} - ${fmt_pct_1dp(r.subagents.share_of_cost)} of total, ${r.subagents.dispatches} dispatches", 2))
+        let i: u64 = 0
+        while i < r.subagents.by_type.len() && i < 8 {
+            let t = r.subagents.by_type[i]
+            out.push(text_row(fit_tail(t.agent_type, 30), "${fmt_usd_cents(t.cost_usd)}  ${t.dispatches}x @ ${fmt_usd_cents(t.cost_per_dispatch_usd)}", 4))
+            i += 1
+        }
+    }
+
+    if r.session_distribution.count > 0 {
+        let d = r.session_distribution
+        out.push(text_section("Session spend"))
+        out.push(text_row("Median / p90 / max", "${fmt_usd_cents(d.median_usd)} / ${fmt_usd_cents(d.p90_usd)} / ${fmt_usd_cents(d.max_usd)}", 2))
+        out.push(text_row("Distinct sessions", fmt_commas_u64(d.count), 2))
+    }
+
+    if !r.top_sessions.is_empty() {
+        out.push(text_section("Most expensive sessions"))
+        let i: u64 = 0
+        while i < r.top_sessions.len() && i < 8 {
+            let ts = r.top_sessions[i]
+            let lbl = match ts.intent {
+                .Some(it) if !it.is_empty() => clip(it, 44)
+                _ => if ts.session_id.len() > 8 { ts.session_id[0..8].clone() } else { ts.session_id.clone() }
+            }
+            out.push(text_row(lbl, fmt_usd_cents(ts.cost_usd), 2))
+            let br_s = match ts.branch { .Some(b) if !b.is_empty() => " · $b", _ => "" }
+            out.push("      ${ts.project}$br_s · ${ts.date}\n")
+            i += 1
+        }
+    }
+
+    if !r.by_model.is_empty() {
+        out.push(text_section("By model"))
+        let i: u64 = 0
+        while i < r.by_model.len() && i < 8 {
+            let m = r.by_model[i]
+            out.push(text_row(fit_tail(m.label, 34), "${fmt_usd_cents(m.cost_usd)}  ${fmt_tokens_short(m.tokens)}", 2))
+            i += 1
+        }
+    }
+
+    if !r.by_project.is_empty() {
+        out.push(text_section("By project"))
+        let i: u64 = 0
+        while i < r.by_project.len() && i < 8 {
+            let p = r.by_project[i]
+            out.push(text_row(fit_tail(p.label, 34), "${fmt_usd_cents(p.cost_usd)}  ${p.sessions} sess", 2))
+            i += 1
+        }
+    }
+
+    if !r.model_weekly.is_empty() {
+        out.push(text_section("Model mix by week"))
+        for w in r.model_weekly {
+            out.push(text_row(w.week_ending, fmt_usd_cents(w.total_usd), 2))
+            let parts: Vec<str> = []
+            for m in r.model_order {
+                if w.by_model.lookup(m) is .Some(c) && c > 0.0 {
+                    let short_m = if m.starts_with("claude-") { m[7..m.len()].clone() } else { m.clone() }
+                    parts.push("$short_m ${fmt_usd_cents(c)}")
+                    if parts.len() >= 4 { break }
+                }
+            }
+            if !parts.is_empty() {
+                out.push("      ${std.text.join(parts, "  ")}\n")
+            }
+        }
+    }
+
+    if !r.warnings.is_empty() {
+        out.push(text_section("Pricing warnings"))
+        for w in r.warnings {
+            let how = match w.priced_as {
+                .Some(pa) => "estimated as $pa"
+                .None => "NOT PRICED - cost understated"
+            }
+            out.push(text_row(fit_tail(w.model, 30), "${fmt_tokens_short(w.tokens)}  $how", 2))
+        }
+    }
+
+    out.push(text_rule("="))
+    move out
+}
+
+// ——— `sessions report` CLI entry point ———
+
+pub fn run_report_cli(argv: [str]) -> u8 needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let format = "html"
+    let out_opt: Option<str> = .None
+    let from_opt: Option<str> = .None
+    let to_opt: Option<str> = .None
+    let days_opt: Option<u64> = .None
+    let preset_opt: Option<str> = .None
+    let month_opt: Option<str> = .None
+    let tool_opt: Option<str> = .None
+    let tz = std.sys.Env.var("TIMEZONE") ?? "America/Chicago"
+    let to_stdout = false
+    let here_flag = false
+    let offline = false
+    let refresh_pricing = false
+    let no_cache = false
+
+    let i: u64 = 0
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "-h" || a == "--help" {
+            std.sys.Stdio.eprintln("""
+sessions report - generate a local usage report (HTML dashboard / JSON / text)
+
+Usage:
+  sessions report [--this-week|--this-month|--last-month|--this-year|--today|--month YYYY-MM]
+  sessions report [--days N | --from YYYY-MM-DD --to YYYY-MM-DD]
+  sessions report [--format html|json|both|text] [--out <path>] [--stdout]
+  sessions report [--here] [--tool claude|codex|pi|opencode] [--tz <IANA>] [--offline] [--refresh-pricing] [--no-cache]
+""")
+            return 0
+        } else if a == "--format" {
+            i += 1
+            if i >= argv.len() { std.sys.Stdio.eprintln("error: --format must be json|html|both|text"); return 1 }
+            let v = argv[i]
+            if v != "json" && v != "html" && v != "both" && v != "text" {
+                std.sys.Stdio.eprintln("error: --format must be json|html|both|text")
+                return 1
+            }
+            format = v.clone()
+        } else if a == "--out" {
+            i += 1
+            if i >= argv.len() { std.sys.Stdio.eprintln("error: --out requires a path"); return 1 }
+            out_opt = .Some(argv[i].clone())
+        } else if a == "--from" {
+            i += 1
+            if i >= argv.len() { std.sys.Stdio.eprintln("error: --from requires YYYY-MM-DD"); return 1 }
+            from_opt = .Some(argv[i].clone())
+        } else if a == "--to" {
+            i += 1
+            if i >= argv.len() { std.sys.Stdio.eprintln("error: --to requires YYYY-MM-DD"); return 1 }
+            to_opt = .Some(argv[i].clone())
+        } else if a == "--days" {
+            i += 1
+            let v: Option<u64> = if i < argv.len() { try std.num.parse_u64(argv[i]) } else { .None }
+            let .Some(n) = v else { std.sys.Stdio.eprintln("error: --days must be a positive integer"); return 1 }
+            if n == 0 { std.sys.Stdio.eprintln("error: --days must be a positive integer"); return 1 }
+            days_opt = .Some(n)
+        } else if a == "--tz" {
+            i += 1
+            if i < argv.len() { tz = argv[i].clone() }
+        } else if a == "--stdout" { to_stdout = true }
+        else if a == "--here" { here_flag = true }
+        else if a == "--offline" { offline = true }
+        else if a == "--refresh-pricing" { refresh_pricing = true }
+        else if a == "--no-cache" { no_cache = true }
+        else if a == "--tool" {
+            i += 1
+            if i >= argv.len() { std.sys.Stdio.eprintln("error: --tool must be claude|codex|pi|opencode"); return 1 }
+            let t = argv[i]
+            if t == "claude" { tool_opt = .Some("claude-code") }
+            else if t == "codex" { tool_opt = .Some("codex") }
+            else if t == "pi" { tool_opt = .Some("pi") }
+            else if t == "opencode" { tool_opt = .Some("opencode") }
+            else { std.sys.Stdio.eprintln("error: --tool must be claude|codex|pi|opencode"); return 1 }
+        } else if a == "--today" || a == "--this-week" || a == "--this-month" || a == "--last-month" || a == "--this-year" {
+            preset_opt = .Some(a[2..a.len()].clone())
+        } else if a == "--month" {
+            i += 1
+            if i >= argv.len() { std.sys.Stdio.eprintln("error: --month requires YYYY-MM"); return 1 }
+            preset_opt = .Some("month")
+            month_opt = .Some(argv[i].clone())
+        } else {
+            std.sys.Stdio.eprintln("error: unknown option: $a")
+            return 1
+        }
+        i += 1
+    }
+
+    let now_iso = epoch_ms_to_iso(now_epoch_ms())
+    let today_local = local_ymd_for_iso(now_iso, tz)
+    let eff_from = from_opt
+    let eff_to = to_opt
+    let runs_to: Option<str> = .None
+    if preset_opt is .Some(pr) {
+        match resolve_report_period(pr, month_opt, today_local) {
+            .Ok((pf, pt, rt)) => {
+                eff_from = .Some(move pf)
+                eff_to = .Some(move pt)
+                runs_to = move rt
+            }
+            .Err(msg) => { std.sys.Stdio.eprintln("error: $msg"); return 1 }
+        }
+    } else if days_opt is .Some(d) {
+        eff_from = .Some(shift_ymd(today_local, -(d.to_i64() - 1)))
+    }
+
+    let prior_from: Option<str> = match eff_from {
+        .Some(f) => {
+            let end_d = eff_to ?? today_local.clone()
+            let span = days_between_ymd(f, end_d)
+            .Some(shift_ymd(f, -span))
+        }
+        .None => .None
+    }
+
+    let gather_since: Option<str> = match prior_from { .Some(pf) => .Some(pf.clone()), .None => eff_from.clone() }
+    let gathered = gather_all_usage(tool_opt, gather_since, no_cache)
+
+    let here_proj: Option<str> = if here_flag {
+        .Some(resolve_report_project(.Some(process_cwd())))
+    } else {
+        .None
+    }
+
+    let in_range: Vec<UsageEvent> = []
+    let prior_vec: Vec<UsageEvent> = []
+    let track_prior = prior_from.is_some() && eff_from.is_some()
+    for e in gathered.events {
+        if here_proj is .Some(hp) && resolve_report_project(e.project_path) != hp { continue }
+        let d = local_ymd_for_iso(e.timestamp, tz)
+        let after_from = match eff_from { .Some(f) => d >= f, .None => true }
+        let before_to = match eff_to { .Some(t) => d <= t, .None => true }
+        if after_from && before_to {
+            in_range.push(clone_usage_event(e))
+        } else if track_prior {
+            if prior_from is .Some(pf) && eff_from is .Some(ef) && d >= pf && d < ef {
+                prior_vec.push(clone_usage_event(e))
+            }
+        }
+    }
+
+    if in_range.is_empty() {
+        let sc = match here_proj { .Some(hp) => " for project $hp", .None => "" }
+        std.sys.Stdio.eprintln("warning: no usage events in range$sc; report is empty")
+    }
+
+    let pe = PricingEngine.new()
+    if !offline {
+        pe.load_runtime_cache(refresh_pricing)
+    }
+
+    let prior_opt: Option<Vec<UsageEvent>> = if track_prior { .Some(move prior_vec) } else { .None }
+    let report = build_usage_report(in_range.view_of(), prior_opt, eff_from, eff_to, runs_to, tz, now_iso, mut pe)
+
+    if !report.warnings.is_empty() {
+        let est_n: u64 = 0
+        let zero_n: u64 = 0
+        for w in report.warnings {
+            if w.priced_as.is_some() { est_n += 1 } else { zero_n += 1 }
+        }
+        if est_n > 0 { std.sys.Stdio.eprintln("warning: $est_n model(s) priced at a same-family estimate") }
+        if zero_n > 0 { std.sys.Stdio.eprintln("warning: $zero_n model(s) had no pricing - cost is understated") }
+    }
+
+    if format == "text" {
+        write_stdout(render_report_text(report))
+        spawn_background_index()
+        return 0
+    }
+
+    let json = std.json.format_pretty(std.json.encode(report)) ?? std.json.encode(report)
+    let want_json = format == "json" || format == "both"
+    let want_html = format == "html" || format == "both"
+
+    let out_dir = match out_opt {
+        .Some(o) => o.clone()
+        .None => {
+            let tmp_root = std.sys.Env.var("TMPDIR") ?? "/tmp"
+            let d = std.path.join(tmp_root, "sessions-report-${now_epoch_ms()}")
+            let _ = try std.sys.Fs.make_dir_all(d)
+            move d
+        }
+    }
+
+    if to_stdout {
+        write_stdout("$json\n")
+    } else if want_json {
+        let jp = if format == "both" || out_opt.is_none() { std.path.join(out_dir, "usage-report.json") } else { out_dir.clone() }
+        if (try std.sys.write_text(jp, json)) is .Ok(_) {
+            std.sys.Stdio.eprintln("wrote $jp")
+        }
+    }
+
+    if want_html {
+        let hp = if format == "both" || out_opt.is_none() { std.path.join(out_dir, "report.html") } else { out_dir.clone() }
+        let html = render_report_html(report)
+        if (try std.sys.write_text(hp, html)) is .Ok(_) {
+            if !to_stdout { std.sys.Stdio.eprintln("wrote $hp") }
+            if out_opt.is_none() && !to_stdout { open_in_browser(hp) }
+        }
+    }
+
+    spawn_background_index()
+    0
+}

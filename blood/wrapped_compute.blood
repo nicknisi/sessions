@@ -1,0 +1,2262 @@
+namespace sessions_blood
+
+pub const SITTING_GAP_MS: i64 = 1_800_000   // 30 minutes
+priv const ACTIVE_BURST_GAP_MS: i64 = 300_000 // 5 minutes
+
+// ——— WrappedData v1 JSON schema (matches src/wrapped/types.ts) ———
+
+@derive(std.Json, Eq, Show)
+pub struct WrappedDayRangeOut {
+    pub days: u64
+    pub from: str
+    pub to: str
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WrappedTotalsOut {
+    pub tokens: u64
+    pub cache_read_tokens: u64
+    @std.Json(rename: "costUSD")
+    pub cost_usd: f64
+    pub sessions: u64
+    pub messages: u64
+    pub active_days: u64
+    pub longest_streak: Option<WrappedDayRangeOut> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WrappedLatestNightOut {
+    pub date: str
+    pub clock: str
+    pub weekday: u64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WrappedRhythmOut {
+    pub heat: Vec<Vec<u64>>
+    pub peak_hour: u64
+    pub peak_weekday: u64
+    pub nights_past_midnight: u64
+    pub latest_night: Option<WrappedLatestNightOut> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WrappedDayOut {
+    pub date: str
+    pub tokens: u64
+    pub messages: u64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WrappedBiggestDayOut {
+    pub date: str
+    pub tokens: u64
+    pub messages: u64
+    pub median_tokens: f64
+    pub median_messages: f64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WrappedProjectOut {
+    pub name: str
+    pub tokens: u64
+    @std.Json(rename: "costUSD")
+    pub cost_usd: f64
+    pub sessions: u64
+    pub share: f64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WrappedModelOut {
+    pub id: str
+    pub label: str
+    pub messages: u64
+    pub tokens: u64
+    pub share: f64
+    pub first_seen: str
+    pub first_top_day: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WrappedToolOut {
+    pub id: str
+    pub label: str
+    pub sessions: u64
+    pub tokens: u64
+    pub share: f64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WrappedLongestSessionOut {
+    pub duration_ms: i64
+    pub replies: u64
+    pub date: str
+    pub project: str
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WrappedLongestLoopOut {
+    pub duration_ms: i64
+    pub steps: u64
+    pub tokens: u64
+    pub date: str
+    pub start_clock: str
+    pub project: str
+    pub prompt: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WrappedLoopsOut {
+    pub longest: WrappedLongestLoopOut
+    pub count: u64
+    pub median_ms: f64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WrappedSessionOfYearOut {
+    pub title: str
+    pub project: str
+    pub date: str
+    pub message_count: u64
+    pub files_touched: u64
+    pub shipped: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WrappedPhraseStatOut {
+    pub id: str
+    pub count: u64
+    pub role: str
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WrappedThinkingOut {
+    pub sessions: u64
+    pub chars: u64
+    pub gossip_user: u64
+    pub felt_stuck: u64
+    pub admitted_confused: u64
+    pub secret_oops: u64
+    pub called_ugly: u64
+    pub caught_overengineering: u64
+    pub sensed_frustration: u64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WrappedMannersOut {
+    pub please_short: u64
+    pub thanks_short: u64
+    pub beg_to_thank_ratio: Option<f64> = .None
+    pub polite_closings: u64
+    pub total_closings: u64
+    pub ghosted_edits: u64
+    pub ended_on_error: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WrappedShortCmdOut {
+    pub text: str
+    pub count: u64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WrappedPromptHabitsOut {
+    pub total_user: u64
+    pub one_word: u64
+    pub caveman_under15: u64
+    pub wall_over2k: u64
+    pub all_caps_rage: u64
+    pub multi_q: u64
+    pub bro_dude: u64
+    pub sorry_after_esc: u64
+    pub swears_short: u64
+    pub night_swear_rate: Option<f64> = .None
+    pub day_swear_rate: Option<f64> = .None
+    pub top_caveman: Vec<WrappedShortCmdOut>
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WrappedReboundsOut {
+    pub within15m: u64
+    pub two_timing_days: u64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WrappedBranchesOut {
+    pub tracked: u64
+    pub on_main: u64
+    pub worktrees: u64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WrappedFilesReadOut {
+    pub total_read: u64
+    pub total_touched: u64
+    pub read_only_sessions: u64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WrappedPiForksOut {
+    pub sessions: u64
+    pub branches: u64
+    pub max_in_session: u64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WrappedFastModeOut {
+    pub events: u64
+    pub tokens: u64
+    pub share_of_claude: f64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WrappedSubagentTopTypeOut {
+    @std.Json(rename: "type")
+    pub kind: str
+    pub dispatches: u64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WrappedSubagentsOut {
+    pub dispatches: u64
+    pub replies: u64
+    pub share_of_replies: f64
+    pub top_types: Vec<WrappedSubagentTopTypeOut>
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WrappedParallelOut {
+    pub active_hours: f64
+    pub two_plus_hours: f64
+    pub three_plus_hours: f64
+    pub pct_multitasking: f64
+    pub peak_concurrent: u64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WrappedTicsOut {
+    pub famous_just: u64
+    pub again_loop: u64
+    pub guardrails: u64
+    pub trust_check: u64
+    pub hard_no: u64
+    pub commit_orders: u64
+    pub ship_orders: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WrappedEraOut {
+    pub phase: str
+    pub title: str
+    pub summary: str
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WrappedMonologueOut {
+    pub user_avg: u64
+    pub assistant_avg: u64
+    pub longest_user: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WrappedDriveBysOut {
+    pub count: u64
+    pub total: u64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WrappedAbandonedOut {
+    pub name: str
+    pub sessions: u64
+    pub last_seen: str
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WrappedErrorsOut {
+    pub sessions_errored: u64
+    pub total_errors: u64
+    pub cursed_weekday: Option<u64> = .None
+    pub cursed_count: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WrappedNamedCountOut {
+    pub name: str
+    pub sessions: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WrappedWordCountOut {
+    pub word: str
+    pub count: u64
+    pub sessions: u64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WrappedContentOut {
+    pub indexed_sessions: u64
+    pub phrases: Vec<WrappedPhraseStatOut>
+    pub monologue: Option<WrappedMonologueOut> = .None
+    pub drive_bys: Option<WrappedDriveBysOut> = .None
+    pub abandoned: Option<WrappedAbandonedOut> = .None
+    pub errors: Option<WrappedErrorsOut> = .None
+    pub top_files: Vec<WrappedNamedCountOut>
+    pub top_commands: Vec<WrappedNamedCountOut>
+    pub words: Vec<WrappedWordCountOut>
+    pub depth_median: Option<f64> = .None
+    pub thinking: Option<WrappedThinkingOut> = .None
+    pub manners: Option<WrappedMannersOut> = .None
+    pub prompts: Option<WrappedPromptHabitsOut> = .None
+    pub rebounds: Option<WrappedReboundsOut> = .None
+    pub branches: Option<WrappedBranchesOut> = .None
+    pub files_read: Option<WrappedFilesReadOut> = .None
+    pub pi_forks: Option<WrappedPiForksOut> = .None
+    pub tics: Option<WrappedTicsOut> = .None
+    pub verbatim_quotes: Vec<str>
+    pub leaked_thoughts: Vec<str>
+    pub all_projects: Vec<str>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WrappedFunStatOut {
+    pub big: str
+    pub label: str
+    @std.Json(omit_empty: true)
+    pub sub: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WrappedFunCardOut {
+    pub id: str
+    pub kicker: str
+    pub title: str
+    pub stats: Vec<WrappedFunStatOut>
+    @std.Json(omit_empty: true)
+    pub footnote: Option<str> = .None
+    pub score: f64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WrappedPersonaAxisOut {
+    pub label: str
+    pub value: str
+    pub lean: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WrappedPersonaOut {
+    pub name: str
+    pub tagline: str
+    pub axes: Vec<WrappedPersonaAxisOut>
+    pub flavor: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WrappedExtraOut {
+    @std.Json(omit_empty: true)
+    pub title: Option<str> = .None
+    pub headline: str
+    @std.Json(omit_empty: true)
+    pub subline: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub footnote: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WrappedWordOfYearOut {
+    pub word: str
+    pub count: u64
+    pub sessions: u64
+    pub runners_up: Vec<str>
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WrappedDataOut {
+    pub generator: str
+    pub version: i64
+    pub generated_at: str
+    pub year: i32
+    pub period: PeriodBoundsOut
+    pub data_begins: Option<str> = .None
+    pub tz: str
+    pub warnings: Vec<PricingWarningOut>
+    pub totals: WrappedTotalsOut
+    pub rhythm: WrappedRhythmOut
+    pub daily: Vec<WrappedDayOut>
+    pub biggest_day: Option<WrappedBiggestDayOut> = .None
+    pub longest_gap: Option<WrappedDayRangeOut> = .None
+    pub projects: Vec<WrappedProjectOut>
+    pub models: Vec<WrappedModelOut>
+    pub models_tried: u64
+    pub tools: Vec<WrappedToolOut>
+    pub cache_hit_rate: Option<f64> = .None
+    pub longest_session: Option<WrappedLongestSessionOut> = .None
+    pub loops: Option<WrappedLoopsOut> = .None
+    pub fast_mode: Option<WrappedFastModeOut> = .None
+    pub subagents: Option<WrappedSubagentsOut> = .None
+    pub parallel: Option<WrappedParallelOut> = .None
+    pub session_of_year: Option<WrappedSessionOfYearOut> = .None
+    pub content: Option<WrappedContentOut> = .None
+    pub fun: Vec<WrappedFunCardOut>
+    pub word_of_year: Option<WrappedWordOfYearOut> = .None
+    pub eras: Vec<WrappedEraOut>
+    pub persona: Option<WrappedPersonaOut> = .None
+    pub extras: Vec<WrappedExtraOut>
+}
+
+// ——— Model naming & junk exclusion ———
+
+pub fn is_real_model(id: str) -> bool {
+    !id.is_empty() && !id.starts_with("<")
+}
+
+priv fn strip_model_prefix_suffix(id: str) -> str {
+    let s = id.clone()
+    if (try s.find("/")) is .Ok(sl) {
+        s = s[(sl + 1)..s.len()].clone()
+    }
+    loop {
+        let changed = false
+        if s.ends_with("]") {
+            if (try s.rfind("[")) is .Ok(bi) {
+                s = s[0..bi].clone()
+                changed = true
+            }
+        }
+        if (try s.rfind(":")) is .Ok(ci) {
+            s = s[0..ci].clone()
+            changed = true
+        }
+        if !changed { break }
+    }
+    s.trim().clone()
+}
+
+pub fn pretty_model(id: str) -> str {
+    let norm = strip_model_prefix_suffix(id)
+    let lo = ascii_lower(norm)
+    if lo.starts_with("claude-") {
+        let rest = lo[7..lo.len()].clone()
+        let parts = rest.split("-")
+        if parts.len() >= 2 {
+            let fam = parts[0]
+            if fam == "opus" || fam == "sonnet" || fam == "haiku" || fam == "fable" || fam == "mythos" {
+                let maj_o: Option<u64> = try std.num.parse_u64(parts[1])
+                if maj_o is .Some(maj) {
+                    let cap_f = if fam == "opus" { "Opus" }
+                        else if fam == "sonnet" { "Sonnet" }
+                        else if fam == "haiku" { "Haiku" }
+                        else if fam == "fable" { "Fable" }
+                        else { "Mythos" }
+                    if parts.len() >= 3 && parts[2].len() <= 2 {
+                        let min_o: Option<u64> = try std.num.parse_u64(parts[2])
+                        if min_o is .Some(mn) { return "$cap_f $maj.$mn" }
+                    }
+                    return "$cap_f $maj"
+                }
+            }
+        }
+    }
+    if lo.starts_with("gpt-") && norm.len() > 4 {
+        return "GPT-${norm[4..norm.len()]}"
+    }
+    move norm
+}
+
+pub fn is_junk_cwd(cwd_opt: Option<str>) -> bool {
+    let .Some(c) = cwd_opt else { return false }
+    if c.is_empty() { return false }
+    let p = c.replace("\\", "/")
+    p.contains("/var/folders/")
+        || p.contains("/.pi/agent/subagent-worktrees/")
+        || p.starts_with("/private/tmp/")
+        || p.starts_with("/tmp/")
+        || p.ends_with("/ClaudeProbe")
+}
+
+pub fn junk_cwd_sql(col: str) -> str {
+    let norm = "replace($col, char(92), '/')"
+    " AND $norm NOT LIKE '%/var/folders/%' AND $norm NOT LIKE '%/.pi/agent/subagent-worktrees/%' AND $norm NOT LIKE '/private/tmp/%' AND $norm NOT LIKE '/tmp/%' AND $norm NOT LIKE '%/ClaudeProbe'"
+}
+
+pub fn local_clock_12h(epoch_ms: i64, tz: str) -> str needs { Sqlite } {
+    let p = local_parts_for_ms(epoch_ms, tz)
+    let hr12 = if p.hour == 0 { 12i32 } else if p.hour > 12 { p.hour - 12 } else { p.hour }
+    let ap = if p.hour < 12 { "AM" } else { "PM" }
+    let ms = if p.minute < 10 { "0${p.minute}" } else { "${p.minute}" }
+    "$hr12:$ms $ap"
+}
+
+// ——— Event-pass analytics (src/wrapped/compute.ts) ———
+
+pub struct ModelFirstsEntry {
+    pub first_seen: str
+    pub first_top_day: Option<str>
+}
+
+pub struct WrappedEventStats {
+    pub distinct_sessions: u64
+    pub rhythm: WrappedRhythmOut
+    pub cache_read_tokens: u64
+    pub cache_hit_rate: Option<f64>
+    pub longest_session: Option<WrappedLongestSessionOut>
+    pub median_replies: f64
+    pub sessions_by_tool: Map<str, u64>
+    pub sessions_by_project: Map<str, u64>
+    pub model_firsts: Map<str, ModelFirstsEntry>
+    pub night_share: f64
+    pub fast_mode: Option<WrappedFastModeOut>
+    pub subagents: Option<WrappedSubagentsOut>
+    pub parallel: Option<WrappedParallelOut>
+}
+
+priv struct EvSessAcc {
+    tool: str
+    project: Option<str>
+    ts_ms: Vec<i64>
+    replies: u64
+}
+
+priv fn median_u64(sorted: [u64]) -> f64 {
+    if sorted.len() == 0 { return 0.0 }
+    let mid = sorted.len() / 2
+    if sorted.len() % 2 == 1 { sorted[mid].to_f64() } else { (sorted[mid - 1] + sorted[mid]).to_f64() / 2.0 }
+}
+
+priv fn median_i64(sorted: [i64]) -> f64 {
+    if sorted.len() == 0 { return 0.0 }
+    let mid = sorted.len() / 2
+    if sorted.len() % 2 == 1 { sorted[mid].to_f64() } else { (sorted[mid - 1] + sorted[mid]).to_f64() / 2.0 }
+}
+
+priv fn round1(n: f64) -> f64 {
+    let s = n * 10.0
+    let r: i64 = if s >= 0.0 { (s + 0.5).to_i64() } else { (s - 0.5).to_i64() }
+    r.to_f64() / 10.0
+}
+
+pub fn compute_wrapped_event_stats(events: [UsageEvent], tz: str) -> WrappedEventStats needs { Sqlite } {
+    let heat: Vec<Vec<u64>> = []
+    let wdi: u64 = 0
+    while wdi < 7 { heat.push(Vec.filled(24, 0u64)); wdi += 1 }
+
+    let night_dates: Set<str> = Set.new()
+    let latest_night: Option<WrappedLatestNightOut> = .None
+    let latest_key: i32 = -1
+    let cache_read: u64 = 0
+    let cacheable_in: u64 = 0
+    let sessions: Map<str, EvSessAcc> = Map.new()
+    let day_model: Map<str, Map<str, u64>> = Map.new()
+    let model_firsts: Map<str, ModelFirstsEntry> = Map.new()
+    let night_msgs: u64 = 0
+    let claude_events: u64 = 0
+    let fast_events: u64 = 0
+    let fast_tokens: u64 = 0
+    let sub_replies: u64 = 0
+    let sub_dispatches: Set<str> = Set.new()
+    let sub_types: Map<str, u64> = Map.new()
+    let main_sess_ts: Map<str, Vec<i64>> = Map.new()
+
+    for e in events {
+        let .Some(tms) = parse_iso_ms(e.timestamp) else { continue }
+        let lp = local_parts_for_ms(tms, tz)
+        let ms_str = if lp.month < 10 { "0${lp.month}" } else { "${lp.month}" }
+        let ds_str = if lp.day < 10 { "0${lp.day}" } else { "${lp.day}" }
+        let date = "${lp.year}-$ms_str-$ds_str"
+        let hr: u64 = if lp.hour >= 0 && lp.hour < 24 { lp.hour.to_u64() } else { 0 }
+        let wd: u64 = if lp.weekday >= 0 && lp.weekday < 7 { lp.weekday.to_u64() } else { 0 }
+
+        heat[wd][hr] = heat[wd][hr] + 1
+        if hr >= 22 || hr <= 5 { night_msgs += 1 }
+        if e.tool == "claude-code" { claude_events += 1 }
+        if e.speed == .Some("fast") {
+            fast_events += 1
+            fast_tokens += e.tokens.input + e.tokens.output + e.tokens.cache_write
+        }
+        if e.agent is .Some(ag) {
+            sub_replies += 1
+            let dk = "${e.tool}|${e.session_id}|${ag.id}"
+            if sub_dispatches.insert(move dk) {
+                sub_types.insert(ag.kind.clone(), (sub_types.lookup(ag.kind) ?? 0u64) + 1)
+            }
+        } else if !is_junk_cwd(e.project_path) {
+            let skm = "${e.tool}|${e.session_id}"
+            let arr = main_sess_ts.remove(skm) ?? []
+            arr.push(tms)
+            main_sess_ts.insert(move skm, move arr)
+        }
+
+        if hr <= 4 {
+            let _ = night_dates.insert(date.clone())
+            let key = lp.hour * 60 + lp.minute
+            if key > latest_key {
+                latest_key = key
+                latest_night = .Some(WrappedLatestNightOut {
+                    date: date.clone(),
+                    clock: local_clock_12h(tms, tz),
+                    weekday: wd,
+                })
+            }
+        }
+
+        cache_read += e.tokens.cache_read
+        cacheable_in += e.tokens.input + e.tokens.cache_read
+
+        let sk = "${e.tool}|${e.session_id}"
+        let sa = match sessions.remove(sk) {
+            .Some(prev) => move prev
+            .None => EvSessAcc { tool: e.tool.clone(), project: e.project_path.clone(), ts_ms: [], replies: 0 }
+        }
+        sa.ts_ms.push(tms)
+        sa.replies += 1
+        if sa.project.is_none() { sa.project = e.project_path.clone() }
+        sessions.insert(move sk, move sa)
+
+        if is_real_model(e.model) {
+            let canon = pretty_model(e.model)
+            let dm = day_model.remove(date) ?? Map.new()
+            dm.insert(canon.clone(), (dm.lookup(canon) ?? 0u64) + 1)
+            day_model.insert(date.clone(), move dm)
+
+            match model_firsts.remove(canon) {
+                .Some(prev) => {
+                    let fs = if date < prev.first_seen { date.clone() } else { prev.first_seen.clone() }
+                    model_firsts.insert(move canon, ModelFirstsEntry { first_seen: move fs, first_top_day: prev.first_top_day.clone() })
+                }
+                .None => {
+                    model_firsts.insert(move canon, ModelFirstsEntry { first_seen: date.clone(), first_top_day: .None })
+                }
+            }
+        }
+    }
+
+    // Adoption dates
+    let dm_days: Vec<str> = []
+    for d in day_model.keys_view() { dm_days.push(d.clone()) }
+    dm_days.sort()
+    for d in dm_days {
+        let .Some(mm) = day_model.get_view(d) else { continue }
+        let top_m = ""
+        let top_c: u64 = 0
+        let found = false
+        for m in mm.keys_view() {
+            let c = mm.lookup(m) ?? 0u64
+            if !found || c > top_c || (c == top_c && m < top_m) {
+                top_m = m.clone()
+                top_c = c
+                found = true
+            }
+        }
+        if found {
+            if model_firsts.remove(top_m) is .Some(mf) {
+                let ftd: Option<str> = match mf.first_top_day {
+                    .Some(prev) => .Some(prev.clone())
+                    .None => .Some(d.clone())
+                }
+                model_firsts.insert(move top_m, ModelFirstsEntry { first_seen: mf.first_seen.clone(), first_top_day: move ftd })
+            }
+        }
+    }
+
+    // Longest continuous sitting + distinct sessions by tool & project
+    let longest_sess: Option<WrappedLongestSessionOut> = .None
+    let reply_counts: Vec<u64> = []
+    let sessions_by_tool: Map<str, u64> = Map.new()
+    let sessions_by_project: Map<str, u64> = Map.new()
+    let distinct_sessions = sessions.len()
+
+    let sess_keys: Vec<str> = []
+    for k in sessions.keys_view() { sess_keys.push(k.clone()) }
+    for sk in sess_keys {
+        let .Some(sa) = sessions.remove(sk) else { continue }
+        reply_counts.push(sa.replies)
+        sessions_by_tool.insert(sa.tool.clone(), (sessions_by_tool.lookup(sa.tool) ?? 0u64) + 1)
+        let proj = resolve_report_project(sa.project)
+        sessions_by_project.insert(proj.clone(), (sessions_by_project.lookup(proj) ?? 0u64) + 1)
+
+        sa.ts_ms.sort()
+        let run_start: u64 = 0
+        let i: u64 = 1
+        while i <= sa.ts_ms.len() {
+            if i == sa.ts_ms.len() || (sa.ts_ms[i] - sa.ts_ms[i - 1]) > SITTING_GAP_MS {
+                let dur = sa.ts_ms[i - 1] - sa.ts_ms[run_start]
+                let better = match longest_sess {
+                    .None => true
+                    .Some(cur) => dur > cur.duration_ms
+                }
+                if better {
+                    longest_sess = .Some(WrappedLongestSessionOut {
+                        duration_ms: dur,
+                        replies: i - run_start,
+                        date: local_ymd_for_iso(epoch_ms_to_iso(sa.ts_ms[run_start]), tz),
+                        project: proj.clone(),
+                    })
+                }
+                run_start = i
+            }
+            i += 1
+        }
+    }
+    reply_counts.sort()
+
+    // Marginal peak hour & weekday
+    let hour_tot: Vec<u64> = Vec.filled(24, 0u64)
+    let wd_tot: Vec<u64> = Vec.filled(7, 0u64)
+    let w: u64 = 0
+    while w < 7 {
+        let h: u64 = 0
+        while h < 24 {
+            let v = heat[w][h]
+            hour_tot[h] = hour_tot[h] + v
+            wd_tot[w] = wd_tot[w] + v
+            h += 1
+        }
+        w += 1
+    }
+    let peak_hour: u64 = 0
+    let ph_v: u64 = 0
+    let hi: u64 = 0
+    while hi < 24 { if hour_tot[hi] > ph_v { ph_v = hour_tot[hi]; peak_hour = hi }; hi += 1 }
+    let peak_wd: u64 = 0
+    let pw_v: u64 = 0
+    let wi: u64 = 0
+    while wi < 7 { if wd_tot[wi] > pw_v { pw_v = wd_tot[wi]; peak_wd = wi }; wi += 1 }
+
+    // Sweep-line parallel multitasking
+    let sweep: Vec<(i64, i32)> = []
+    let ms_keys: Vec<str> = []
+    for k in main_sess_ts.keys_view() { ms_keys.push(k.clone()) }
+    for mk in ms_keys {
+        let .Some(ts) = main_sess_ts.remove(mk) else { continue }
+        if ts.is_empty() { continue }
+        ts.sort()
+        let start = ts[0]
+        let prev = ts[0]
+        let i: u64 = 1
+        while i <= ts.len() {
+            if i == ts.len() || (ts[i] - prev) > ACTIVE_BURST_GAP_MS {
+                if prev > start {
+                    sweep.push((start, 1i32))
+                    sweep.push((prev, -1i32))
+                }
+                if i < ts.len() { start = ts[i]; prev = ts[i] }
+            } else {
+                prev = ts[i]
+            }
+            i += 1
+        }
+    }
+    sweep.sort_by { a, b =>
+        if a.0 < b.0 { .Less }
+        else if a.0 > b.0 { .Greater }
+        else if a.1 < b.1 { .Less }
+        else if a.1 > b.1 { .Greater }
+        else { .Equal }
+    }
+    let conc: i32 = 0
+    let peak_conc: u64 = 0
+    let active_ms: i64 = 0
+    let two_ms: i64 = 0
+    let three_ms: i64 = 0
+    let last_t: i64 = 0
+    for sw in sweep {
+        if last_t > 0 {
+            let span = sw.0 - last_t
+            if conc >= 1 { active_ms += span }
+            if conc >= 2 { two_ms += span }
+            if conc >= 3 { three_ms += span }
+        }
+        conc += sw.1
+        if conc > 0 && conc.to_u64() > peak_conc { peak_conc = conc.to_u64() }
+        last_t = sw.0
+    }
+
+    let fast_out: Option<WrappedFastModeOut> = if fast_events > 0 {
+        .Some(WrappedFastModeOut {
+            events: fast_events,
+            tokens: fast_tokens,
+            share_of_claude: if claude_events > 0 { fast_events.to_f64() / claude_events.to_f64() } else { 0.0 },
+        })
+    } else { .None }
+
+    let sub_out: Option<WrappedSubagentsOut> = if sub_dispatches.len() > 0 {
+        let top_t: Vec<WrappedSubagentTopTypeOut> = []
+        for k in sub_types.keys_view() {
+            top_t.push(WrappedSubagentTopTypeOut { kind: k.clone(), dispatches: sub_types.lookup(k) ?? 0u64 })
+        }
+        top_t.sort_by { a, b => if a.dispatches > b.dispatches { .Less } else if a.dispatches < b.dispatches { .Greater } else { std.text.cmp(a.kind, b.kind) } }
+        let capped: Vec<WrappedSubagentTopTypeOut> = []
+        let ti: u64 = 0
+        while ti < top_t.len() && ti < 6 {
+            capped.push(WrappedSubagentTopTypeOut { kind: top_t[ti].kind.clone(), dispatches: top_t[ti].dispatches })
+            ti += 1
+        }
+        .Some(WrappedSubagentsOut {
+            dispatches: sub_dispatches.len(),
+            replies: sub_replies,
+            share_of_replies: if events.len() > 0 { sub_replies.to_f64() / events.len().to_f64() } else { 0.0 },
+            top_types: move capped,
+        })
+    } else { .None }
+
+    let par_out: Option<WrappedParallelOut> = if active_ms > 0 {
+        .Some(WrappedParallelOut {
+            active_hours: round1(active_ms.to_f64() / 3_600_000.0),
+            two_plus_hours: round1(two_ms.to_f64() / 3_600_000.0),
+            three_plus_hours: round1(three_ms.to_f64() / 3_600_000.0),
+            pct_multitasking: round1((two_ms.to_f64() / active_ms.to_f64()) * 100.0),
+            peak_concurrent: peak_conc,
+        })
+    } else { .None }
+
+    WrappedEventStats {
+        distinct_sessions,
+        rhythm: WrappedRhythmOut {
+            heat: move heat,
+            peak_hour,
+            peak_weekday: peak_wd,
+            nights_past_midnight: night_dates.len(),
+            latest_night: move latest_night,
+        },
+        cache_read_tokens: cache_read,
+        cache_hit_rate: if cacheable_in > 0 { .Some(cache_read.to_f64() / cacheable_in.to_f64()) } else { .None },
+        longest_session: move longest_sess,
+        median_replies: median_u64(reply_counts.view_of()),
+        sessions_by_tool: move sessions_by_tool,
+        sessions_by_project: move sessions_by_project,
+        model_firsts: move model_firsts,
+        night_share: if events.len() > 0 { night_msgs.to_f64() / events.len().to_f64() } else { 0.0 },
+        fast_mode: move fast_out,
+        subagents: move sub_out,
+        parallel: move par_out,
+    }
+}
+
+// ——— Coding Eras ———
+
+priv fn season_for_month_num(m: i32) -> str {
+    if m == 3 || m == 4 || m == 5 { "SPRING" }
+    else if m == 6 || m == 7 || m == 8 { "SUMMER" }
+    else if m == 9 || m == 10 || m == 11 { "AUTUMN" }
+    else { "WINTER" }
+}
+
+priv struct EraItem {
+    ms: i64
+    date: str
+    hr: u64
+    tool: str
+    session_id: str
+    model: str
+    has_agent: bool
+    is_fast: bool
+}
+
+pub fn compute_coding_eras(events: [UsageEvent], tz: str) -> Vec<WrappedEraOut> needs { Sqlite } {
+    if events.len() < 30 { return [] }
+    let items: Vec<EraItem> = []
+    let day_set: Set<str> = Set.new()
+    for e in events {
+        let .Some(ms) = parse_iso_ms(e.timestamp) else { continue }
+        let lp = local_parts_for_ms(ms, tz)
+        let ms_s = if lp.month < 10 { "0${lp.month}" } else { "${lp.month}" }
+        let ds_s = if lp.day < 10 { "0${lp.day}" } else { "${lp.day}" }
+        let d = "${lp.year}-$ms_s-$ds_s"
+        let _ = day_set.insert(d.clone())
+        items.push(EraItem {
+            ms, date: move d, hr: if lp.hour >= 0 && lp.hour < 24 { lp.hour.to_u64() } else { 0 },
+            tool: e.tool.clone(), session_id: e.session_id.clone(), model: e.model.clone(),
+            has_agent: e.agent.is_some(), is_fast: e.speed == .Some("fast"),
+        })
+    }
+    if day_set.len() < 18 { return [] }
+    items.sort_by { a, b => if a.ms < b.ms { .Less } else if a.ms > b.ms { .Greater } else { .Equal } }
+    let days: Vec<str> = []
+    for d in day_set.items_view() { days.push(d.clone()) }
+    days.sort()
+    let third = if days.len() / 3 > 0 { days.len() / 3 } else { 1 }
+    let cut1 = days[third].clone()
+    let cut2 = days[if third * 2 < days.len() { third * 2 } else { days.len() - 1 }].clone()
+
+    let used: Set<str> = Set.new()
+    let out: Vec<WrappedEraOut> = []
+    let ei: u64 = 0
+    while ei < 3 {
+        let b_models: Map<str, u64> = Map.new()
+        let b_tools: Set<str> = Set.new()
+        let b_sess: Set<str> = Set.new()
+        let b_dates: Vec<str> = []
+        let b_cnt: u64 = 0
+        let night: u64 = 0
+        let sub: u64 = 0
+        let fast: u64 = 0
+        for it in items {
+            let in_b = if ei == 0 { it.date < cut1 }
+                else if ei == 1 { it.date >= cut1 && it.date < cut2 }
+                else { it.date >= cut2 }
+            if !in_b { continue }
+            b_cnt += 1
+            b_dates.push(it.date.clone())
+            let _ = b_sess.insert("${it.tool}|${it.session_id}")
+            let _ = b_tools.insert(it.tool.clone())
+            if is_real_model(it.model) {
+                let cm = pretty_model(it.model)
+                b_models.insert(cm.clone(), (b_models.lookup(cm) ?? 0u64) + 1)
+            }
+            if it.hr >= 22 || it.hr <= 4 { night += 1 }
+            if it.has_agent { sub += 1 }
+            if it.is_fast { fast += 1 }
+        }
+        if b_cnt == 0 { ei += 1; continue }
+        let mid_date = b_dates[b_dates.len() / 2]
+        let m_opt: Option<i64> = if mid_date.len() >= 7 { try std.num.parse_i64(mid_date[5..7]) } else { .None }
+        let m_num: i32 = (m_opt ?? 1).to_i32()
+        let phase = "ERA 0${ei + 1} · ${season_for_month_num(m_num)}"
+
+        let top_m = "Your AI"
+        let top_mc: u64 = 0
+        for m in b_models.keys_view() {
+            let c = b_models.lookup(m) ?? 0u64
+            if c > top_mc { top_mc = c; top_m = m.clone() }
+        }
+        let ns = night.to_f64() / b_cnt.to_f64()
+        let ss = sub.to_f64() / b_cnt.to_f64()
+        let fs = fast.to_f64() / b_cnt.to_f64()
+        let sess_s = fmt_commas_u64(b_sess.len())
+
+        let title = "The $top_m Chapter"
+        let summary = "$top_m ran the show across $sess_s sessions while you settled into a groove."
+        if ns >= 0.22 && !used.contains("night") {
+            let _ = used.insert("night")
+            title = "The 3 AM $top_m Spiral"
+            let pct = (ns * 100.0 + 0.5).to_i64()
+            summary = "$pct% of your turns landed after dark with $top_m keeping the lights on across $sess_s sessions."
+        } else if ss >= 0.08 && !used.contains("sub") {
+            let _ = used.insert("sub")
+            title = "The Haunted Call Center"
+            let pct = (ss * 100.0 + 0.5).to_i64()
+            summary = "Subagents took over $pct% of your replies while $top_m juggled parallel terminals you barely read."
+        } else if fs >= 0.12 && !used.contains("fast") {
+            let _ = used.insert("fast")
+            title = "The 2x Impatience Era"
+            let pct = (fs * 100.0 + 0.5).to_i64()
+            summary = "You paid the Fast-mode tax on $pct% of turns because waiting four seconds felt like a personal insult."
+        } else if b_tools.len() >= 3 && !used.contains("multi") {
+            let _ = used.insert("multi")
+            title = "The Multi-Agent Shopping Spree"
+            summary = "You bounced between ${b_tools.len()} different coding tools across $sess_s sessions, testing every engine that promised less friction."
+        } else if !used.contains("sprint") {
+            let _ = used.insert("sprint")
+            title = if ei == 2 { "The $top_m Endgame" } else { "The $top_m Deep Dive" }
+            summary = "$sess_s sessions deep with $top_m leading the way, shipping faster than anyone was reviewing."
+        }
+        out.push(WrappedEraOut { phase: move phase, title: move title, summary: move summary })
+        ei += 1
+    }
+    move out
+}
+
+// ——— Autonomous Loops (Claude Code only) ———
+
+priv fn clean_wrapped_prompt(raw: str) -> Option<str> {
+    let cleaned = raw.replace("`", " ").replace("#", " ").replace("*", " ").replace(">", " ").replace("|", " ")
+    let norm = collapse_ws(cleaned).trim()
+    if norm.is_empty() { return .None }
+    .Some(clip(norm, 90))
+}
+
+priv struct LoopSessAcc {
+    evs: Vec<(i64, u64)>
+    project: Option<str>
+}
+
+pub fn compute_wrapped_loops(
+    events: [UsageEvent],
+    raw_turns: [ClaudeUserTurn],
+    tz: str,
+) -> Option<WrappedLoopsOut> needs { Sqlite } {
+    // Group genuine human turns by `claude-code|sessionId`, deduped by timestamp
+    let by_sess_map: Map<str, Map<i64, str>> = Map.new()
+    for t in raw_turns {
+        let key = "claude-code|${t.session_id}"
+        let m = by_sess_map.remove(key) ?? Map.new()
+        if !m.contains(t.at) { m.insert(t.at, t.text.clone()) }
+        by_sess_map.insert(move key, move m)
+    }
+    let user_turns: Map<str, Vec<(i64, str)>> = Map.new()
+    let bsm_keys: Vec<str> = []
+    for k in by_sess_map.keys_view() { bsm_keys.push(k.clone()) }
+    for k in bsm_keys {
+        let .Some(m) = by_sess_map.remove(k) else { continue }
+        let vec: Vec<(i64, str)> = []
+        for at in m.keys_view() {
+            if m.lookup(at) is .Some(tx) { vec.push((at, move tx)) }
+        }
+        vec.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+        user_turns.insert(k.clone(), move vec)
+    }
+
+    let sess: Map<str, LoopSessAcc> = Map.new()
+    for e in events {
+        let key = "${e.tool}|${e.session_id}"
+        if !user_turns.contains(key) || is_junk_cwd(e.project_path) { continue }
+        let .Some(at) = parse_iso_ms(e.timestamp) else { continue }
+        let toks = e.tokens.input + e.tokens.output + e.tokens.cache_write
+        let sa = sess.remove(key) ?? LoopSessAcc { evs: [], project: e.project_path.clone() }
+        if sa.project.is_none() { sa.project = e.project_path.clone() }
+        sa.evs.push((at, toks))
+        sess.insert(move key, move sa)
+    }
+
+    let longest: Option<WrappedLongestLoopOut> = .None
+    let durations: Vec<i64> = []
+    let skeys: Vec<str> = []
+    for k in sess.keys_view() { skeys.push(k.clone()) }
+    for k in skeys {
+        let .Some(sa) = sess.remove(k) else { continue }
+        let .Some(turns) = user_turns.get_view(k) else { continue }
+        if sa.evs.is_empty() { continue }
+        sa.evs.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+
+        let sp: u64 = 0
+        let tp: u64 = 0
+        let run_start: u64 = 0
+        let run_toks: u64 = 0
+        while sp < turns.len() && turns[sp].0 <= sa.evs[0].0 { sp += 1 }
+        let trig_at: Option<i64> = if sp > 0 { .Some(turns[sp - 1].0) } else { .None }
+        let trig_tx: Option<str> = if sp > 0 { .Some(turns[sp - 1].1.clone()) } else { .None }
+
+        let i: u64 = 1
+        while i <= sa.evs.len() {
+            run_toks += sa.evs[i - 1].1
+            while tp < turns.len() && turns[tp].0 <= sa.evs[i - 1].0 { tp += 1 }
+            let split = i == sa.evs.len()
+                || (sa.evs[i].0 - sa.evs[i - 1].0) > SITTING_GAP_MS
+                || (tp < turns.len() && turns[tp].0 <= sa.evs[i].0)
+            if !split { i += 1; continue }
+
+            let first_at = sa.evs[run_start].0
+            let last_at = sa.evs[i - 1].0
+            let anchor_at = match trig_at {
+                .Some(ta) if (first_at - ta) <= SITTING_GAP_MS => ta
+                _ => first_at
+            }
+            let dur = last_at - anchor_at
+            durations.push(dur)
+            let better = match longest { .None => true, .Some(cur) => dur > cur.duration_ms }
+            if better {
+                let pr_opt: Option<str> = match trig_tx { .Some(tx) => clean_wrapped_prompt(tx), .None => .None }
+                longest = .Some(WrappedLongestLoopOut {
+                    duration_ms: dur,
+                    steps: i - run_start,
+                    tokens: run_toks,
+                    date: local_ymd_for_iso(epoch_ms_to_iso(anchor_at), tz),
+                    start_clock: local_clock_12h(anchor_at, tz),
+                    project: resolve_report_project(sa.project),
+                    prompt: move pr_opt,
+                })
+            }
+            if i < sa.evs.len() {
+                run_start = i
+                run_toks = 0
+                while sp < turns.len() && turns[sp].0 <= sa.evs[i].0 { sp += 1 }
+                trig_at = if sp > 0 { .Some(turns[sp - 1].0) } else { .None }
+                trig_tx = if sp > 0 { .Some(turns[sp - 1].1.clone()) } else { .None }
+            }
+            i += 1
+        }
+    }
+
+    let .Some(win) = longest else { return .None }
+    durations.sort()
+    .Some(WrappedLoopsOut {
+        longest: move win,
+        count: durations.len(),
+        median_ms: median_i64(durations.view_of()),
+    })
+}
+
+// ——— Streak & gap ranges ———
+
+pub fn longest_streak_range(active_dates: [str]) -> Option<WrappedDayRangeOut> needs { Sqlite } {
+    let set: Set<str> = Set.new()
+    for d in active_dates { let _ = set.insert(d.clone()) }
+    if set.len() == 0 { return .None }
+    let dates: Vec<str> = []
+    for d in set.items_view() { dates.push(d.clone()) }
+    dates.sort()
+    let best_days: u64 = 1
+    let best_from = dates[0].clone()
+    let best_to = dates[0].clone()
+    let run_from = dates[0].clone()
+    let run_days: u64 = 1
+    let i: u64 = 1
+    while i < dates.len() {
+        if dates[i] == shift_ymd(dates[i - 1], 1) {
+            run_days += 1
+        } else {
+            run_from = dates[i].clone()
+            run_days = 1
+        }
+        if run_days > best_days {
+            best_days = run_days
+            best_from = run_from.clone()
+            best_to = dates[i].clone()
+        }
+        i += 1
+    }
+    .Some(WrappedDayRangeOut { days: best_days, from: move best_from, to: move best_to })
+}
+
+pub fn longest_gap_range(active_dates: [str]) -> Option<WrappedDayRangeOut> needs { Sqlite } {
+    let set: Set<str> = Set.new()
+    for d in active_dates { let _ = set.insert(d.clone()) }
+    if set.len() < 2 { return .None }
+    let dates: Vec<str> = []
+    for d in set.items_view() { dates.push(d.clone()) }
+    dates.sort()
+    let best_days: u64 = 0
+    let best_from = ""
+    let best_to = ""
+    let i: u64 = 1
+    while i < dates.len() {
+        let diff = days_between_ymd(dates[i - 1], dates[i]) - 2 // strictly between
+        if diff > 0 && diff.to_u64() > best_days {
+            best_days = diff.to_u64()
+            best_from = shift_ymd(dates[i - 1], 1)
+            best_to = shift_ymd(dates[i - 1], diff)
+        }
+        i += 1
+    }
+    if best_days == 0 { .None } else { .Some(WrappedDayRangeOut { days: best_days, from: move best_from, to: move best_to }) }
+}
+
+// ——— Content-pass analytics (src/wrapped/content.ts) ———
+
+priv fn build_stopwords() -> Set<str> {
+    let raw = "the and for that this with have from what when where which will would could should there their they them then than been being because before after about above below into over under again further once here both each more most other some such only same very just also them these those your yours ours mine hers his its our you are was were has had does did doing done can cannot cant dont wont isnt arent wasnt didnt doesnt shouldnt couldnt wouldnt not but who whom why how all any few nor too own so as of in on at by to up if or an is it be do we me my no us am let lets like want need make makes made making sure look looks looking looked see seen saw says said say going goes went get gets got getting give gives gave take takes took keep keeps kept still right left good great okay yes yeah nope now new old one two three first second next last thing things something anything everything nothing way ways use uses used using work works worked working well better best actually please thanks thank sorry wait maybe probably think thought know known knows knew come comes came back down out off between through during without within instead really always never sometimes often already currently point start starts started end ends ended run runs ran running file files code test tests testing function functions error errors bug bugs fix fixes fixed line lines change changes changed update updates updated add adds added remove removes removed delete deleted create creates created build builds built command commands branch commit commits push pull merge main master repo repository project projects folder directory path paths name names type types value values string number list array object data component components page pages user users server client api call calls called check checks checked version case issue issues problem problems result results output input example examples question questions answer time times true false null undefined const import export return async await class method methods module script json html css text item items set sets setting settings config options option flag flags default logic implement implementation implemented feature features support supported supports current existing based instead different single multiple able available actual specific proper properly correct correctly wrong empty missing invalid valid every each read write edit grep bash tool tools agent agents subagent skill skills task tasks context summary session sessions review prompt prompts message messages model models token tokens directory search output plan mode claude codex opus sonnet haiku gemini anthropic openai full"
+    let s: Set<str> = Set.new()
+    for w in raw.split(" ") { if !w.is_empty() { let _ = s.insert(w.clone()) } }
+    move s
+}
+
+priv fn is_plumbing_cmd(first: str) -> bool {
+    first == "ls" || first == "cd" || first == "cat" || first == "find" || first == "grep" || first == "rg"
+        || first == "echo" || first == "pwd" || first == "head" || first == "tail" || first == "wc" || first == "which"
+        || first == "mkdir" || first == "rm" || first == "cp" || first == "mv" || first == "touch" || first == "sed"
+        || first == "awk" || first == "sort" || first == "uniq" || first == "tr" || first == "cut" || first == "xargs"
+        || first == "chmod" || first == "true" || first == "test" || first == "sleep" || first == "date" || first == "env" || first == "export"
+}
+
+priv fn command_family(cmd: str) -> str {
+    let trimmed = cmd.trim()
+    if trimmed.is_empty() { return "" }
+    let parts = collapse_ws(trimmed).split(" ")
+    let f = parts[0]
+    if parts.len() < 2 { return f.clone() }
+    let sc = parts[1]
+    if sc.is_empty() || sc.starts_with("-") || sc.contains("/") || sc.contains("=") { return f.clone() }
+    "$f $sc"
+}
+
+priv fn short_file_path(p: str) -> str {
+    let segs: Vec<str> = []
+    for s in p.split("/") { if !s.is_empty() { segs.push(s.clone()) } }
+    if segs.len() >= 2 { "${segs[segs.len() - 2]}/${segs[segs.len() - 1]}" }
+    else if segs.len() == 1 { segs[0].clone() }
+    else { p.clone() }
+}
+
+priv fn is_harness_short_noise(lo: str) -> bool {
+    lo.is_empty() || lo.starts_with("/")
+        || lo == "tool loaded" || lo == "tool_loaded" || lo == "say hi" || lo == "say ok" || lo == "ping"
+        || lo == "begin" || lo == "begin the task" || lo == "begin the long task" || lo == "begin a short task"
+        || lo == "try to keep working" || lo == "also remember to mention x" || lo == "do the first part"
+        || lo == "do the second part" || lo == "do a little work" || lo == "establish a safe point"
+        || lo == "continue from where you left off"
+}
+
+priv fn trim_end_punct(s: str) -> str {
+    let end = s.len()
+    let b = std.bytes.of_str(s)
+    let v = b.view_of()
+    while end > 0 && (v[end - 1] == '.' || v[end - 1] == '!' || v[end - 1] == '?') { end -= 1 }
+    s[0..end].trim().clone()
+}
+
+priv fn has_word_token(lo: str, target: str) -> bool {
+    let idx: u64 = 0
+    let b = std.bytes.of_str(lo)
+    let v = b.view_of()
+    while idx + target.len() <= lo.len() {
+        let pos = lo.find_from(target, idx) catch { NotFound { .. } => return false }
+        let before_ok = pos == 0 || !is_w_word_byte(v[pos - 1])
+        let after = pos + target.len()
+        let after_ok = after >= lo.len() || !is_w_word_byte(v[after])
+        if before_ok && after_ok { return true }
+        idx = pos + 1
+    }
+    false
+}
+
+priv fn is_w_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn has_word_prefix(lo: str, pref: str) -> bool {
+    let idx: u64 = 0
+    let b = std.bytes.of_str(lo)
+    let v = b.view_of()
+    while idx + pref.len() <= lo.len() {
+        let pos = lo.find_from(pref, idx) catch { NotFound { .. } => return false }
+        if pos == 0 || !is_w_word_byte(v[pos - 1]) { return true }
+        idx = pos + 1
+    }
+    false
+}
+
+priv fn is_clean_verbatim(t: str) -> bool {
+    if t.len() < 28 || t.len() > 110 { return false }
+    let b = std.bytes.of_str(t)
+    let v = b.view_of()
+    let c0 = v[0]
+    let starts_ok = (c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '"' || c0 == '\''
+    if !starts_ok { return false }
+    if t.contains("\n") || t.contains("\r") || t.contains("`") || t.contains("{") || t.contains("}") || t.contains("[") || t.contains("]") || t.contains("<") || t.contains(">") || t.contains("\\") || t.contains("/") || t.contains("@") || t.contains("$") || t.contains("http:") || t.contains("https:") {
+        return false
+    }
+    let lo = ascii_lower(t)
+    if lo.contains("command-name") || lo.contains("tool_loaded") || lo.contains("local-command") || lo.contains("interrupt") { return false }
+    if is_harness_short_noise(trim_end_punct(lo)) { return false }
+    let words = collapse_ws(t).split(" ")
+    words.len() >= 5 && words.len() <= 22
+}
+
+priv fn score_verbatim(t: str) -> i32 {
+    if !is_clean_verbatim(t) { return -1i32 }
+    let lo = ascii_lower(t)
+    let s: i32 = 1
+    if has_word_token(lo, "guessing") || has_word_token(lo, "unslop") || has_word_token(lo, "lame")
+        || has_word_token(lo, "stupid") || has_word_token(lo, "insane") || has_word_token(lo, "trust")
+        || has_word_token(lo, "confident") || has_word_token(lo, "why") || has_word_token(lo, "actually")
+        || has_word_token(lo, "honestly") || has_word_token(lo, "lazy") || has_word_token(lo, "broken")
+        || has_word_token(lo, "weird") || has_word_token(lo, "hate") || has_word_token(lo, "love") || has_word_token(lo, "stop") {
+        s += 4
+    }
+    if t.ends_with("?") || t.ends_with("!") { s += 2 }
+    if t.len() >= 36 && t.len() <= 82 { s += 2 }
+    s
+}
+
+priv fn is_ws_byte(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+priv fn strip_code_fences_and_inline(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let b = std.bytes.of_str(text)
+    let v = b.view_of()
+    let i: u64 = 0
+    let in_fence = false
+    let in_inline = false
+    while i < v.len() {
+        if i + 2 < v.len() && v[i] == '`' && v[i + 1] == '`' && v[i + 2] == '`' {
+            in_fence = !in_fence
+            out.push_byte(' ')
+            i += 3
+            continue
+        }
+        if !in_fence && v[i] == '`' {
+            in_inline = !in_inline
+            out.push_byte(' ')
+            i += 1
+            continue
+        }
+        if in_fence || in_inline { i += 1; continue }
+        // Skip <tag...> up to 80 chars
+        if v[i] == '<' {
+            let j = i + 1
+            while j < v.len() && j - i <= 82 && v[j] != '>' && v[j] != '\n' { j += 1 }
+            if j < v.len() && v[j] == '>' {
+                out.push_byte(' ')
+                i = j + 1
+                continue
+            }
+        }
+        // Skip whitespace-delimited tokens that are URLs or contain '/' (file paths)
+        if !is_ws_byte(v[i]) && (i == 0 || is_ws_byte(v[i - 1])) {
+            let j = i
+            let has_slash = false
+            while j < v.len() && !is_ws_byte(v[j]) {
+                if v[j] == '/' { has_slash = true }
+                j += 1
+            }
+            if has_slash {
+                out.push_byte(' ')
+                i = j
+                continue
+            }
+        }
+        out.push_byte(v[i])
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn clean_wrapped_title(raw: str) -> str {
+    let s = collapse_ws(raw.replace("#", " ").replace("*", " ").replace("`", " ").replace(">", " ").replace("_", " ").replace("|", " ")).trim()
+    if s.is_empty() { "untitled" } else { clip(s, 72) }
+}
+
+priv fn is_hex_byte(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+priv fn has_hex_wrapped(s: str, open_b: u8, close_b: u8) -> bool {
+    let b = std.bytes.of_str(s)
+    let v = b.view_of()
+    let i: u64 = 0
+    while i < v.len() {
+        if v[i] == open_b {
+            let j = i + 1
+            while j < v.len() && is_hex_byte(v[j]) { j += 1 }
+            let hlen = j - (i + 1)
+            if hlen >= 7 && hlen <= 40 && j < v.len() && v[j] == close_b { return true }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn has_pr_url_num(lo: str, marker: str) -> bool {
+    let from: u64 = 0
+    let b = std.bytes.of_str(lo)
+    let v = b.view_of()
+    while from + marker.len() < lo.len() {
+        let idx = lo.find_from(marker, from) catch { NotFound { .. } => return false }
+        let p = idx + marker.len()
+        if p < v.len() && v[p] >= '0' && v[p] <= '9' { return true }
+        from = idx + 1
+    }
+    false
+}
+
+priv fn has_shipping_artifact(closing: str) -> bool {
+    let lo = ascii_lower(closing)
+    has_pr_url_num(lo, "/pull/") || has_pr_url_num(lo, "/merge_requests/")
+        || has_hex_wrapped(closing, '`', '`') || has_hex_wrapped(closing, '(', ')')
+}
+
+priv fn approx_log2(n: u64) -> f64 {
+    if n <= 1 { return 0.0 }
+    let x = n.to_f64()
+    let k: i32 = 0
+    while x >= 2.0 { x = x / 2.0; k += 1 }
+    // Accurate Padé approximation for log2(1 + y), y in [0, 1)
+    let y = x - 1.0
+    k.to_f64() + (y * (2.0 + 0.566 * y)) / (1.38629436 + 0.996 * y)
+}
+
+pub fn compute_wrapped_content(
+    from: str,
+    to: str,
+    tool_opt: Option<str>,
+) -> Option<(WrappedContentOut, Option<WrappedSessionOfYearOut>)> needs { Sqlite, std.sys.Env, std.sys.Fs } {
+    let db_p = index_db_path()
+    if !(std.sys.Fs.exists(db_p) ?? false) { return .None }
+    let db = Db.open_ro(db_p) catch { SqlError { .. } => return .None }
+    defer db.close()
+
+    let idx_tool: Option<str> = match tool_opt {
+        .Some(t) if t == "claude-code" => .Some("claude")
+        .Some(t) => .Some(t.clone())
+        .None => .None
+    }
+    let pwhere = "s.created_at >= ? AND s.created_at <= ? AND s.created_at != '?' AND s.message_count > 0${junk_cwd_sql("s.cwd")}"
+    let twhere = if idx_tool.is_some() { " AND s.tool = ?" } else { "" }
+
+    // 1. Sessions scan
+    let q_sess = "SELECT file_path, cwd, tool, session_id, created_at, started_at, date, first_prompt, custom_title, message_count, files_touched, files_read, commands, errored, error_count, closing_user, closing_assistant, branch, branches, repo FROM sessions s WHERE $pwhere$twhere"
+    let st_s = db.prepare(q_sess) catch { SqlError { .. } => return .None }
+    defer st_s.finalize()
+    let _ = try st_s.bind_text(1, from)
+    let _ = try st_s.bind_text(2, to)
+    if idx_tool is .Some(it) { let _ = try st_s.bind_text(3, it) }
+
+    let indexed_sessions: u64 = 0
+    let file_counts: Map<str, u64> = Map.new()
+    let cmd_counts: Map<str, u64> = Map.new()
+    let proj_agg: Map<str, (u64, str)> = Map.new()
+    let err_wd: Vec<u64> = Vec.filled(7, 0u64)
+    let sess_errored: u64 = 0
+    let total_errors: u64 = 0
+    let drive_bys: u64 = 0
+    let msg_counts: Vec<u64> = []
+    let total_read: u64 = 0
+    let total_touched: u64 = 0
+    let read_only_sess: u64 = 0
+    let br_tracked: u64 = 0
+    let br_main: u64 = 0
+    let worktrees: u64 = 0
+    let pi_fork_sess: u64 = 0
+    let pi_fork_branches: u64 = 0
+    let pi_fork_max: u64 = 0
+    let polite_closings: u64 = 0
+    let total_closings: u64 = 0
+    let ghosted_edits: u64 = 0
+    let ended_on_err: u64 = 0
+    let timeline: Vec<(i64, str, str, str)> = [] // (ms, tool, proj, day)
+    let best_score: f64 = -1.0
+    let best_soy: Option<WrappedSessionOfYearOut> = .None
+
+    while st_s.step() ?? false {
+        indexed_sessions += 1
+        let cwd = st_s.col_str(1)
+        let tool = st_s.col_str(2)
+        let created_at = st_s.col_str(4)
+        let started_at = st_s.col_str(5)
+        let date = st_s.col_str(6)
+        let first_prompt = st_s.col_str(7)
+        let custom_title = st_s.col_str(8)
+        let mc_i = st_s.col_i64(9)
+        let mc: u64 = if mc_i > 0 { mc_i.to_u64() } else { 0 }
+        let ft_json = st_s.col_str(10)
+        let fr_json = st_s.col_str(11)
+        let cmd_json = st_s.col_str(12)
+        let errored = st_s.col_i64(13) != 0
+        let err_c_i = st_s.col_i64(14)
+        let err_c: u64 = if err_c_i > 0 { err_c_i.to_u64() } else { 0 }
+        let cu = st_s.col_str(15)
+        let ca = st_s.col_str(16)
+        let br = st_s.col_str(17)
+        let brs_i = st_s.col_i64(18)
+        let brs: u64 = if brs_i > 0 { brs_i.to_u64() } else { 0 }
+        let repo = st_s.col_str(19)
+
+        if mc > 2 { msg_counts.push(mc) } else { drive_bys += 1 }
+        if errored { sess_errored += 1 }
+        total_errors += err_c
+        if is_iso_day(created_at) {
+            let wd = ymd_weekday(created_at[0..10])
+            err_wd[wd] = err_wd[wd] + err_c
+        }
+
+        let touched: Vec<str> = std.json.decode<Vec<str>>(ft_json) catch { std.json.Bad { .. } => [] }
+        let rfiles: Vec<str> = std.json.decode<Vec<str>>(fr_json) catch { std.json.Bad { .. } => [] }
+        let cmds: Vec<str> = std.json.decode<Vec<str>>(cmd_json) catch { std.json.Bad { .. } => [] }
+        total_touched += touched.len()
+        total_read += rfiles.len()
+        if !rfiles.is_empty() && touched.is_empty() { read_only_sess += 1 }
+
+        let seen_f: Set<str> = Set.new()
+        for f in touched {
+            if seen_f.insert(f.clone()) {
+                file_counts.insert(f.clone(), (file_counts.lookup(f) ?? 0u64) + 1)
+            }
+        }
+        let seen_c: Set<str> = Set.new()
+        for c in cmds {
+            let cf = command_family(c)
+            let first = cf.split(" ")[0]
+            if !cf.is_empty() && !is_plumbing_cmd(first) && seen_c.insert(cf.clone()) {
+                cmd_counts.insert(cf.clone(), (cmd_counts.lookup(cf) ?? 0u64) + 1)
+            }
+        }
+
+        if !br.is_empty() {
+            br_tracked += 1
+            let blo = ascii_lower(br)
+            if blo == "main" || blo == "master" { br_main += 1 }
+        }
+        if !repo.is_empty() { worktrees += 1 }
+        if brs > 0 {
+            pi_fork_sess += 1
+            pi_fork_branches += brs
+            if brs > pi_fork_max { pi_fork_max = brs }
+        }
+
+        let cu_lo = ascii_lower(cu)
+        let ca_lo = ascii_lower(ca)
+        if !cu_lo.is_empty() {
+            total_closings += 1
+            if has_word_token(cu_lo, "thanks") || cu_lo.contains("thank you") || has_word_token(cu_lo, "ty") || has_word_token(cu_lo, "thx")
+                || has_word_token(cu_lo, "awesome") || has_word_token(cu_lo, "perfect") || has_word_token(cu_lo, "great")
+                || has_word_token(cu_lo, "nice") || has_word_token(cu_lo, "lgtm") || cu_lo.contains("looks good") {
+                polite_closings += 1
+            }
+        }
+        if !touched.is_empty() && !(ca_lo.contains("committed") || ca_lo.contains("pushed") || ca_lo.contains("merged") || ca_lo.contains("pull request") || ca_lo.contains("pr #")) { ghosted_edits += 1 }
+        if mc > 2 && (has_word_token(ca_lo, "error") || has_word_token(ca_lo, "failed") || has_word_token(ca_lo, "cannot") || ca_lo.contains("unable to")) {
+            ended_on_err += 1
+        }
+
+        let proj_name = resolve_report_project(if cwd.is_empty() { .None } else { .Some(cwd.clone()) })
+        match proj_agg.remove(proj_name) {
+            .Some((cnt, ls)) => {
+                let nls = if date > ls { date.clone() } else { move ls }
+                proj_agg.insert(proj_name.clone(), (cnt + 1, move nls))
+            }
+            .None => proj_agg.insert(proj_name.clone(), (1, date.clone()))
+        }
+
+        if !started_at.is_empty() {
+            if parse_iso_ms(started_at) is .Some(ms) {
+                let day_s = if started_at.len() >= 10 { started_at[0..10].clone() } else { date.clone() }
+                timeline.push((ms, tool.clone(), proj_name.clone(), move day_s))
+            }
+        }
+
+        // Session of the year significance score (matches src/significance.ts)
+        let closing_both = "$cu $ca"
+        let shipped = has_shipping_artifact(closing_both)
+        if mc > 2 || !touched.is_empty() || shipped {
+            let capped_f: u64 = if touched.len() > 10 { 10 } else { touched.len() }
+            let sc = approx_log2(mc + 1) + 0.5 * capped_f.to_f64() + (if shipped { 2.0 } else { 0.0 })
+            if sc > best_score {
+                best_score = sc
+                let raw_t = if !custom_title.is_empty() { custom_title.clone() } else { first_prompt.clone() }
+                best_soy = .Some(WrappedSessionOfYearOut {
+                    title: clean_wrapped_title(raw_t),
+                    project: proj_name.clone(),
+                    date: created_at.clone(),
+                    message_count: mc,
+                    files_touched: touched.len(),
+                    shipped,
+                })
+            }
+        }
+    }
+
+    if indexed_sessions == 0 { return .None }
+
+    // 2. Single-pass 20-phrase census + monologue asymmetry on message_fts (1 scan instead of 2)
+    let phrases: Vec<WrappedPhraseStatOut> = []
+    let mono_out: Option<WrappedMonologueOut> = .None
+    let q_phr = "SELECT SUM(CASE WHEN m.role='assistant' AND m.text LIKE '%absolutely right%' THEN 1 ELSE 0 END), SUM(CASE WHEN m.role='user' AND m.text LIKE '%request interrupted%' THEN 1 ELSE 0 END), SUM(CASE WHEN m.role='user' AND m.text LIKE '%please%' THEN 1 ELSE 0 END), SUM(CASE WHEN m.role='user' AND (m.text LIKE '%thanks%' OR m.text LIKE '%thank you%') THEN 1 ELSE 0 END), SUM(CASE WHEN m.role='user' AND m.text LIKE '%actually%' THEN 1 ELSE 0 END), SUM(CASE WHEN m.role='user' AND m.text LIKE '%try again%' THEN 1 ELSE 0 END), SUM(CASE WHEN m.role='user' AND (m.text LIKE '%no, wait%' OR m.text LIKE '%no wait%' OR m.text LIKE '%actually wait%') THEN 1 ELSE 0 END), SUM(CASE WHEN m.role='user' AND (m.text LIKE '%fuck%' OR m.text LIKE '%shit%' OR m.text LIKE '%wtf%' OR m.text LIKE '%damn%') THEN 1 ELSE 0 END), SUM(CASE WHEN m.role='user' AND (m.text LIKE '%sorry%' OR m.text LIKE '%apolog%') THEN 1 ELSE 0 END), SUM(CASE WHEN m.role='assistant' AND m.text LIKE '%apolog%' THEN 1 ELSE 0 END), SUM(CASE WHEN m.role='user' AND m.text LIKE '%ultrathink%' THEN 1 ELSE 0 END), SUM(CASE WHEN m.role='user' AND (m.text LIKE '%quick question%' OR m.text LIKE '%real quick%' OR m.text LIKE '%just a quick%') THEN 1 ELSE 0 END), SUM(CASE WHEN m.role='user' AND (m.text LIKE '%one more thing%' OR m.text LIKE '%one last thing%') THEN 1 ELSE 0 END), SUM(CASE WHEN m.role='user' AND m.text LIKE '%should work%' THEN 1 ELSE 0 END), SUM(CASE WHEN m.role='user' AND (m.text LIKE '%still not working%' OR m.text LIKE '%still broken%' OR m.text LIKE '%still failing%' OR m.text LIKE '%same error%') THEN 1 ELSE 0 END), SUM(CASE WHEN m.role='user' AND m.text LIKE '%are you sure%' THEN 1 ELSE 0 END), SUM(CASE WHEN m.role='user' AND m.text LIKE '%hallucinat%' THEN 1 ELSE 0 END), SUM(CASE WHEN m.role='assistant' AND m.text LIKE '%perfect!%' THEN 1 ELSE 0 END), SUM(CASE WHEN m.role='assistant' AND (m.text LIKE '%great catch%' OR m.text LIKE '%good catch%') THEN 1 ELSE 0 END), SUM(CASE WHEN m.role='assistant' AND (m.text LIKE '%my mistake%' OR m.text LIKE '%good point%' OR m.text LIKE '%fair point%') THEN 1 ELSE 0 END), SUM(CASE WHEN m.role='user' THEN 1 ELSE 0 END), AVG(CASE WHEN m.role='user' THEN LENGTH(m.text) END), MAX(CASE WHEN m.role='user' THEN LENGTH(m.text) END), AVG(CASE WHEN m.role='assistant' THEN LENGTH(m.text) END) FROM message_fts m JOIN sessions s ON s.file_path = m.file_path WHERE $pwhere$twhere AND m.msg_index >= 0"
+    let phr_meta: Vec<(str, str)> = [
+        ("absolutelyRight", "assistant"), ("interrupts", "user"), ("please", "user"), ("thanks", "user"),
+        ("actually", "user"), ("tryAgain", "user"), ("noWait", "user"), ("swears", "user"),
+        ("userSorry", "user"), ("assistantApology", "assistant"), ("ultrathink", "user"), ("quickQuestion", "user"),
+        ("oneMoreThing", "user"), ("shouldWork", "user"), ("stillBroken", "user"), ("areYouSure", "user"),
+        ("hallucinate", "user"), ("perfectExclaim", "assistant"), ("greatCatch", "assistant"), ("myBad", "assistant"),
+    ]
+    if (try db.prepare(q_phr)) is .Ok(stp) {
+        defer stp.finalize()
+        let _ = try stp.bind_text(1, from)
+        let _ = try stp.bind_text(2, to)
+        if idx_tool is .Some(it) { let _ = try stp.bind_text(3, it) }
+        if stp.step() ?? false {
+            let pi: u64 = 0
+            while pi < phr_meta.len() {
+                let cv = stp.col_i64(pi.to_i32())
+                phrases.push(WrappedPhraseStatOut {
+                    id: phr_meta[pi].0.clone(),
+                    role: phr_meta[pi].1.clone(),
+                    count: if cv > 0 { cv.to_u64() } else { 0 },
+                })
+                pi += 1
+            }
+            if stp.col_i64(20) > 0 {
+                let ua = (stp.col_f64(21) + 0.5).to_i64()
+                let um = stp.col_i64(22)
+                let aa = (stp.col_f64(23) + 0.5).to_i64()
+                mono_out = .Some(WrappedMonologueOut {
+                    user_avg: if ua > 0 { ua.to_u64() } else { 0 },
+                    assistant_avg: if aa > 0 { aa.to_u64() } else { 0 },
+                    longest_user: if um > 0 { um.to_u64() } else { 0 },
+                })
+            }
+        }
+    }
+
+    // 3. Thinking diary census + leaked thoughts
+    let thinking_out: Option<WrappedThinkingOut> = .None
+    let q_th = "SELECT COUNT(*), SUM(LENGTH(f.thinking)), SUM(CASE WHEN f.thinking LIKE '%the user%' THEN 1 ELSE 0 END), SUM(CASE WHEN f.thinking LIKE '%rabbit hole%' OR f.thinking LIKE '%going in circles%' OR f.thinking LIKE '%stuck%' THEN 1 ELSE 0 END), SUM(CASE WHEN f.thinking LIKE '%confus%' THEN 1 ELSE 0 END), SUM(CASE WHEN f.thinking LIKE '%oops%' OR f.thinking LIKE '%whoops%' OR f.thinking LIKE '%uh oh%' THEN 1 ELSE 0 END), SUM(CASE WHEN f.thinking LIKE '%hack%' OR f.thinking LIKE '%ugly%' OR f.thinking LIKE '%kludge%' THEN 1 ELSE 0 END), SUM(CASE WHEN f.thinking LIKE '%overkill%' OR f.thinking LIKE '%overengineer%' OR f.thinking LIKE '%too complex%' THEN 1 ELSE 0 END), SUM(CASE WHEN f.thinking LIKE '%frustrat%' OR f.thinking LIKE '%annoy%' THEN 1 ELSE 0 END) FROM session_fts f JOIN sessions s ON s.file_path = f.file_path WHERE $pwhere$twhere AND LENGTH(f.thinking) > 0"
+    if (try db.prepare(q_th)) is .Ok(stt) {
+        defer stt.finalize()
+        let _ = try stt.bind_text(1, from)
+        let _ = try stt.bind_text(2, to)
+        if idx_tool is .Some(it) { let _ = try stt.bind_text(3, it) }
+        if stt.step() ?? false {
+            let ts = stt.col_i64(0)
+            if ts > 0 {
+                let u: fn(i64) -> u64 = { v => if v > 0 { v.to_u64() } else { 0 } }
+                thinking_out = .Some(WrappedThinkingOut {
+                    sessions: u(ts), chars: u(stt.col_i64(1)), gossip_user: u(stt.col_i64(2)),
+                    felt_stuck: u(stt.col_i64(3)), admitted_confused: u(stt.col_i64(4)),
+                    secret_oops: u(stt.col_i64(5)), called_ugly: u(stt.col_i64(6)),
+                    caught_overengineering: u(stt.col_i64(7)), sensed_frustration: u(stt.col_i64(8)),
+                })
+            }
+        }
+    }
+
+    let leaked_thoughts: Vec<str> = []
+    if thinking_out.is_some() {
+        let q_lt = "SELECT sf.thinking FROM session_fts sf JOIN sessions s ON s.file_path = sf.file_path WHERE $pwhere$twhere AND (LOWER(sf.thinking) LIKE '%the user%' OR LOWER(sf.thinking) LIKE '%oops%' OR LOWER(sf.thinking) LIKE '%ugly%' OR LOWER(sf.thinking) LIKE '%hacky%' OR LOWER(sf.thinking) LIKE '%frustrated%') ORDER BY s.started_at DESC LIMIT 60"
+        if (try db.prepare(q_lt)) is .Ok(stl) {
+            defer stl.finalize()
+            let _ = try stl.bind_text(1, from)
+            let _ = try stl.bind_text(2, to)
+            if idx_tool is .Some(it) { let _ = try stl.bind_text(3, it) }
+            let seen_lt: Set<str> = Set.new()
+            while (stl.step() ?? false) && leaked_thoughts.len() < 6 {
+                let th = stl.col_str(0)
+                for sent in th.split(". ") {
+                    let t = sent.trim()
+                    if t.len() < 32 || t.len() > 118 { continue }
+                    if !is_clean_verbatim(t) { continue }
+                    let lo = ascii_lower(t)
+                    if !(lo.contains("the user") || lo.contains("frustrated") || lo.contains("oops") || lo.contains("ugly") || lo.contains("hacky") || lo.contains("my mistake")) { continue }
+                    if lo.contains("let me") || lo.contains("i need to") || lo.contains("i should") || lo.contains("i will") || lo.contains("going to") { continue }
+                    if seen_lt.insert(lo.clone()) {
+                        leaked_thoughts.push(if t.ends_with(".") || t.ends_with("!") || t.ends_with("?") { t.clone() } else { "$t." })
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Monologue asymmetry already computed in pass 2 above.
+
+    // 5. User-prompt vocabulary + prompt habits + conversational tics + verbatim quotes in one pass
+    let stopwords = build_stopwords()
+    let word_cnt: Map<str, u64> = Map.new()
+    let word_files: Map<str, Set<str>> = Map.new()
+    let total_user: u64 = 0
+    let one_word: u64 = 0
+    let caveman15: u64 = 0
+    let wall2k: u64 = 0
+    let all_caps_rage: u64 = 0
+    let multi_q: u64 = 0
+    let bro_dude: u64 = 0
+    let sorry_esc: u64 = 0
+    let swears_short: u64 = 0
+    let please_short: u64 = 0
+    let thanks_short: u64 = 0
+    let famous_just: u64 = 0
+    let again_loop: u64 = 0
+    let guardrails: u64 = 0
+    let trust_check: u64 = 0
+    let hard_no: u64 = 0
+    let commit_orders: u64 = 0
+    let ship_orders: u64 = 0
+    let lazy_counts: Map<str, u64> = Map.new()
+    let quotes_scored: Vec<(i32, str)> = []
+    let seen_quotes: Set<str> = Set.new()
+
+    let q_ut = "SELECT m.text, m.file_path FROM message_fts m JOIN sessions s ON s.file_path = m.file_path WHERE $pwhere$twhere AND m.role = 'user' AND m.msg_index >= 0"
+    if (try db.prepare(q_ut)) is .Ok(stu) {
+        defer stu.finalize()
+        let _ = try stu.bind_text(1, from)
+        let _ = try stu.bind_text(2, to)
+        if idx_tool is .Some(it) { let _ = try stu.bind_text(3, it) }
+        while stu.step() ?? false {
+            let txt = stu.col_str(0)
+            let fp = stu.col_str(1)
+            let raw = txt.trim()
+            if raw.is_empty() { continue }
+            total_user += 1
+            let len = raw.len()
+            let lo = ascii_lower(raw)
+            let tlo = trim_end_punct(lo)
+            let is_noise = is_harness_short_noise(tlo) || raw.contains("```")
+            if len <= 15 && !is_noise {
+                caveman15 += 1
+                if tlo.len() >= 2 { lazy_counts.insert(tlo.clone(), (lazy_counts.lookup(tlo) ?? 0u64) + 1) }
+            }
+            if !is_noise && len >= 2 && len <= 20 && !raw.contains(" ") && !raw.contains("\t") && !raw.contains("\n") {
+                one_word += 1
+            }
+            if len >= 2000 { wall2k += 1 }
+            if len < 400 && !is_noise {
+                if len < 120 && has_word_token(lo, "just") { famous_just += 1 }
+                if len < 120 && has_word_token(lo, "again") { again_loop += 1 }
+                if has_word_token(lo, "don't") || has_word_token(lo, "dont") || lo.contains("do not") || has_word_token(lo, "never") { guardrails += 1 }
+                if lo.contains("is that true") || lo.contains("are you sure") || lo.contains("double check") || has_word_token(lo, "verify") { trust_check += 1 }
+                if lo == "no" || lo.starts_with("no ") || lo.starts_with("no,") || lo.starts_with("no.") || lo.starts_with("no!") { hard_no += 1 }
+                if len < 100 && has_word_token(lo, "commit") { commit_orders += 1 }
+                if lo.contains("ship it") || has_word_token(lo, "lgtm") || lo.contains("pr it") || lo.contains("pr this") { ship_orders += 1 }
+            }
+            if len >= 12 && len <= 300 && !raw.contains("```") && !raw.contains("=") && !raw.contains("/") {
+                let rb = std.bytes.of_str(raw)
+                let rv = rb.view_of()
+                let letters: u64 = 0
+                let uppers: u64 = 0
+                let bi: u64 = 0
+                while bi < rv.len() {
+                    let ch = rv[bi]
+                    if ch >= 'A' && ch <= 'Z' { letters += 1; uppers += 1 }
+                    else if ch >= 'a' && ch <= 'z' { letters += 1 }
+                    bi += 1
+                }
+                if letters >= 10 && uppers * 4 >= letters * 3 { all_caps_rage += 1 }
+            }
+            if len < 400 && raw.contains("??") { multi_q += 1 }
+            if len < 300 && (has_word_token(lo, "bro") || has_word_token(lo, "dude") || has_word_token(lo, "man") || has_word_token(lo, "bruh")) { bro_dude += 1 }
+            if len < 80 && (lo.starts_with("sorry continue") || lo.starts_with("sorry, continue")) { sorry_esc += 1 }
+            if len < 1000 {
+                if has_word_prefix(lo, "fuck") || has_word_prefix(lo, "shit") || has_word_token(lo, "wtf") || has_word_token(lo, "damn") || has_word_token(lo, "bullshit") || has_word_token(lo, "crap") || has_word_token(lo, "hell") {
+                    swears_short += 1
+                }
+                if has_word_token(lo, "please") { please_short += 1 }
+                if has_word_token(lo, "thanks") || lo.contains("thank you") || has_word_token(lo, "thx") || has_word_token(lo, "ty") { thanks_short += 1 }
+            }
+
+            let qs = score_verbatim(raw)
+            if qs >= 4 && seen_quotes.insert(lo.clone()) {
+                quotes_scored.push((qs, raw.clone()))
+            }
+
+            // Vocabulary mining (deduped per message, code fences/inline code stripped)
+            let cleaned = strip_code_fences_and_inline(lo)
+            let cb = std.bytes.of_str(cleaned)
+            let cv = cb.view_of()
+            let seen_w: Set<str> = Set.new()
+            let wi: u64 = 0
+            while wi < cv.len() {
+                while wi < cv.len() && !(cv[wi] >= 'a' && cv[wi] <= 'z') { wi += 1 }
+                let ws = wi
+                while wi < cv.len() && ((cv[wi] >= 'a' && cv[wi] <= 'z') || cv[wi] == '\'' || cv[wi] == '-') { wi += 1 }
+                if wi - ws >= 4 && wi - ws <= 28 {
+                    let wraw = cleaned[ws..wi].clone().replace("'", "").replace("-", "")
+                    if wraw.len() >= 4 && !stopwords.contains(wraw) && seen_w.insert(wraw.clone()) {
+                        word_cnt.insert(wraw.clone(), (word_cnt.lookup(wraw) ?? 0u64) + 1)
+                        let wf = word_files.remove(wraw) ?? Set.new()
+                        let _ = wf.insert(fp.clone())
+                        word_files.insert(move wraw, move wf)
+                    }
+                }
+            }
+        }
+    }
+
+    // Rebounds
+    timeline.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let within15m: u64 = 0
+    let day_tools: Map<str, Set<str>> = Map.new()
+    let prev_proj: Map<str, (str, i64)> = Map.new()
+    for tl in timeline {
+        let dt = day_tools.remove(tl.3) ?? Set.new()
+        let _ = dt.insert(tl.1.clone())
+        day_tools.insert(tl.3.clone(), move dt)
+        if prev_proj.get_view(tl.2) is .Some(pp) {
+            if pp.0 != tl.1 && (tl.0 - pp.1) <= 900_000i64 { within15m += 1 }
+        }
+        prev_proj.insert(tl.2.clone(), (tl.1.clone(), tl.0))
+    }
+    let two_timing_days: u64 = 0
+    for dk in day_tools.keys_view() {
+        if day_tools.get_view(dk) is .Some(s) && s.len() >= 2 { two_timing_days += 1 }
+    }
+
+    // Abandoned project (silent >= 90 days before period end)
+    let cutoff = shift_ymd(to, -90)
+    let abandoned: Option<WrappedAbandonedOut> = .None
+    let all_projects: Vec<str> = []
+    for pn in proj_agg.keys_view() {
+        if pn.len() >= 2 { all_projects.push(pn.clone()) }
+        if proj_agg.get_view(pn) is .Some(pa) && pa.0 >= 10 && pa.1 < cutoff {
+            let better = match abandoned { .None => true, .Some(cur) => pa.0 > cur.sessions }
+            if better {
+                abandoned = .Some(WrappedAbandonedOut { name: pn.clone(), sessions: pa.0, last_seen: pa.1.clone() })
+            }
+        }
+    }
+
+    // Top 5 files & commands & words
+    let top_files_all: Vec<WrappedNamedCountOut> = []
+    for k in file_counts.keys_view() { top_files_all.push(WrappedNamedCountOut { name: short_file_path(k), sessions: file_counts.lookup(k) ?? 0u64 }) }
+    top_files_all.sort_by { a, b => if a.sessions > b.sessions { .Less } else if a.sessions < b.sessions { .Greater } else { std.text.cmp(a.name, b.name) } }
+    let top_files: Vec<WrappedNamedCountOut> = []
+    let fi: u64 = 0
+    while fi < top_files_all.len() && fi < 5 { top_files.push(WrappedNamedCountOut { name: top_files_all[fi].name.clone(), sessions: top_files_all[fi].sessions }); fi += 1 }
+
+    let top_cmds_all: Vec<WrappedNamedCountOut> = []
+    for k in cmd_counts.keys_view() { top_cmds_all.push(WrappedNamedCountOut { name: k.clone(), sessions: cmd_counts.lookup(k) ?? 0u64 }) }
+    top_cmds_all.sort_by { a, b => if a.sessions > b.sessions { .Less } else if a.sessions < b.sessions { .Greater } else { std.text.cmp(a.name, b.name) } }
+    let top_commands: Vec<WrappedNamedCountOut> = []
+    let ci: u64 = 0
+    while ci < top_cmds_all.len() && ci < 5 { top_commands.push(WrappedNamedCountOut { name: top_cmds_all[ci].name.clone(), sessions: top_cmds_all[ci].sessions }); ci += 1 }
+
+    let words_all: Vec<WrappedWordCountOut> = []
+    for w in word_cnt.keys_view() {
+        let cnt = word_cnt.lookup(w) ?? 0u64
+        let sc = match word_files.get_view(w) { .Some(s) => s.len(), .None => 0 }
+        if cnt >= 10 && sc >= 5 { words_all.push(WrappedWordCountOut { word: w.clone(), count: cnt, sessions: sc }) }
+    }
+    words_all.sort_by { a, b => if a.count > b.count { .Less } else if a.count < b.count { .Greater } else if a.sessions > b.sessions { .Less } else if a.sessions < b.sessions { .Greater } else { std.text.cmp(a.word, b.word) } }
+    let top_words: Vec<WrappedWordCountOut> = []
+    let wi: u64 = 0
+    while wi < words_all.len() && wi < 5 { top_words.push(WrappedWordCountOut { word: words_all[wi].word.clone(), count: words_all[wi].count, sessions: words_all[wi].sessions }); wi += 1 }
+
+    let top_cave_all: Vec<WrappedShortCmdOut> = []
+    for k in lazy_counts.keys_view() {
+        let c = lazy_counts.lookup(k) ?? 0u64
+        if c >= 3 { top_cave_all.push(WrappedShortCmdOut { text: k.clone(), count: c }) }
+    }
+    top_cave_all.sort_by { a, b => if a.count > b.count { .Less } else if a.count < b.count { .Greater } else { std.text.cmp(a.text, b.text) } }
+    let top_caveman: Vec<WrappedShortCmdOut> = []
+    let cvi: u64 = 0
+    while cvi < top_cave_all.len() && cvi < 6 { top_caveman.push(WrappedShortCmdOut { text: top_cave_all[cvi].text.clone(), count: top_cave_all[cvi].count }); cvi += 1 }
+
+    quotes_scored.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else if a.1.len() < b.1.len() { .Less } else { .Greater } }
+    let verbatim_quotes: Vec<str> = []
+    let qi: u64 = 0
+    while qi < quotes_scored.len() && qi < 8 { verbatim_quotes.push(quotes_scored[qi].1.clone()); qi += 1 }
+
+    let max_err: u64 = 0
+    let cursed_wd: Option<u64> = .None
+    let ewi: u64 = 0
+    while ewi < 7 { if err_wd[ewi] > max_err { max_err = err_wd[ewi]; cursed_wd = .Some(ewi) }; ewi += 1 }
+
+    msg_counts.sort()
+    let depth_median: Option<f64> = if msg_counts.is_empty() { .None } else { .Some(median_u64(msg_counts.view_of())) }
+
+    let manners_out: Option<WrappedMannersOut> = if total_closings > 0 || please_short > 0 || ghosted_edits > 0 {
+        let ratio: Option<f64> = if please_short > 0 && thanks_short > 0 {
+            .Some(round1(please_short.to_f64() / thanks_short.to_f64()))
+        } else { .None }
+        .Some(WrappedMannersOut {
+            please_short, thanks_short, beg_to_thank_ratio: ratio,
+            polite_closings, total_closings, ghosted_edits, ended_on_error: ended_on_err,
+        })
+    } else { .None }
+
+    let prompts_out: Option<WrappedPromptHabitsOut> = if total_user > 0 {
+        .Some(WrappedPromptHabitsOut {
+            total_user, one_word, caveman_under15: caveman15, wall_over2k: wall2k,
+            all_caps_rage, multi_q, bro_dude, sorry_after_esc: sorry_esc,
+            swears_short, night_swear_rate: .None, day_swear_rate: .None, top_caveman: move top_caveman,
+        })
+    } else { .None }
+
+    let tics_out: Option<WrappedTicsOut> = if total_user > 0 {
+        .Some(WrappedTicsOut { famous_just, again_loop, guardrails, trust_check, hard_no, commit_orders, ship_orders })
+    } else { .None }
+
+    let content = WrappedContentOut {
+        indexed_sessions,
+        phrases: move phrases,
+        monologue: move mono_out,
+        drive_bys: .Some(WrappedDriveBysOut { count: drive_bys, total: indexed_sessions }),
+        abandoned: move abandoned,
+        errors: .Some(WrappedErrorsOut { sessions_errored: sess_errored, total_errors, cursed_weekday: cursed_wd, cursed_count: max_err }),
+        top_files: move top_files,
+        top_commands: move top_commands,
+        words: move top_words,
+        depth_median,
+        thinking: move thinking_out,
+        manners: move manners_out,
+        prompts: move prompts_out,
+        rebounds: if within15m > 0 || two_timing_days > 0 { .Some(WrappedReboundsOut { within15m, two_timing_days }) } else { .None },
+        branches: if br_tracked > 0 || worktrees > 0 { .Some(WrappedBranchesOut { tracked: br_tracked, on_main: br_main, worktrees }) } else { .None },
+        files_read: if total_read > 0 { .Some(WrappedFilesReadOut { total_read, total_touched, read_only_sessions: read_only_sess }) } else { .None },
+        pi_forks: if pi_fork_sess > 0 { .Some(WrappedPiForksOut { sessions: pi_fork_sess, branches: pi_fork_branches, max_in_session: pi_fork_max }) } else { .None },
+        tics: move tics_out,
+        verbatim_quotes: move verbatim_quotes,
+        leaked_thoughts: move leaked_thoughts,
+        all_projects: move all_projects,
+    }
+    .Some((move content, move best_soy))
+}
+
+// ——— Fun card selection, word of the year, and 8-archetype persona (src/wrapped/select.ts) ———
+
+priv fn sat_score(n: f64, scale: f64) -> f64 {
+    if n <= 0.0 || scale <= 0.0 { 0.0 } else { n / (n + scale) }
+}
+
+priv fn phrase_count(phrases: [WrappedPhraseStatOut], id: str) -> u64 {
+    for p in phrases { if p.id == id { return p.count } }
+    0
+}
+
+priv struct FunCand {
+    theme: str
+    score: f64
+    stat: WrappedFunStatOut
+}
+
+pub fn select_fun_cards(
+    content_opt: Option<WrappedContentOut>,
+    rhythm: WrappedRhythmOut,
+    cost_usd: f64,
+    active_days: u64,
+    models_tried: u64,
+    cache_hit_rate: Option<f64>,
+    fast_mode: Option<WrappedFastModeOut>,
+    subagents: Option<WrappedSubagentsOut>,
+    parallel: Option<WrappedParallelOut>,
+) -> Vec<WrappedFunCardOut> {
+    let cands: Vec<FunCand> = []
+
+    if content_opt is .Some(c) {
+        if c.thinking is .Some(th) {
+            if th.gossip_user >= 20 {
+                cands.push(FunCand {
+                    theme: "diary", score: 0.45 + 0.5 * sat_score(th.gossip_user.to_f64(), 300.0),
+                    stat: WrappedFunStatOut {
+                        big: fmt_commas_u64(th.gossip_user),
+                        label: "sessions where it talked about \"the user\" behind your back",
+                        sub: .Some("inside hidden <thinking> blocks you never opened"),
+                    },
+                })
+            }
+            if th.called_ugly >= 5 {
+                cands.push(FunCand {
+                    theme: "diary", score: 0.42 + 0.5 * sat_score(th.called_ugly.to_f64(), 40.0),
+                    stat: WrappedFunStatOut {
+                        big: fmt_commas_u64(th.called_ugly),
+                        label: "times it called its own code \"hacky\" or \"ugly\" in private",
+                        sub: .Some("and still handed it to you with a smile"),
+                    },
+                })
+            }
+            if th.secret_oops >= 5 {
+                cands.push(FunCand {
+                    theme: "diary", score: 0.4 + 0.48 * sat_score(th.secret_oops.to_f64(), 40.0),
+                    stat: WrappedFunStatOut {
+                        big: fmt_commas_u64(th.secret_oops),
+                        label: "secret \"oops\" moments hidden in its reasoning",
+                        sub: .Some("confidently edited out before the reply appeared"),
+                    },
+                })
+            }
+        }
+        if c.manners is .Some(mn) {
+            if mn.beg_to_thank_ratio is .Some(rat) && mn.please_short >= 25 {
+                cands.push(FunCand {
+                    theme: "manners", score: 0.45 + 0.48 * sat_score(rat, 25.0),
+                    stat: WrappedFunStatOut {
+                        big: "${rat}x",
+                        label: "more begs (\"please\") than thank-yous",
+                        sub: .Some("${fmt_commas_u64(mn.please_short)} pleases vs ${fmt_commas_u64(mn.thanks_short)} thanks in short prompts"),
+                    },
+                })
+            }
+            if mn.ghosted_edits >= 15 {
+                cands.push(FunCand {
+                    theme: "manners", score: 0.42 + 0.48 * sat_score(mn.ghosted_edits.to_f64(), 250.0),
+                    stat: WrappedFunStatOut {
+                        big: fmt_commas_u64(mn.ghosted_edits),
+                        label: "sessions with edited files you walked away from uncommitted",
+                        sub: .Some("ghosted harder than a group chat"),
+                    },
+                })
+            }
+        }
+        if c.rebounds is .Some(rb) && rb.within15m >= 5 {
+            cands.push(FunCand {
+                theme: "infidelity", score: 0.45 + 0.5 * sat_score(rb.within15m.to_f64(), 40.0),
+                stat: WrappedFunStatOut {
+                    big: fmt_commas_u64(rb.within15m),
+                    label: "15-minute rebounds to a different coding agent on the same repo",
+                    sub: .Some("${fmt_commas_u64(rb.two_timing_days)} days running multiple agents"),
+                },
+            })
+        }
+        if c.prompts is .Some(pr) {
+            if pr.one_word >= 20 {
+                let top_s: Option<str> = if !pr.top_caveman.is_empty() {
+                    .Some("favorite: \"${pr.top_caveman[0].text}\" (${fmt_commas_u64(pr.top_caveman[0].count)}x)")
+                } else { .None }
+                cands.push(FunCand {
+                    theme: "caveman", score: 0.44 + 0.5 * sat_score(pr.one_word.to_f64(), 300.0),
+                    stat: WrappedFunStatOut {
+                        big: fmt_commas_u64(pr.one_word),
+                        label: "one-word commands barked at an LLM",
+                        sub: move top_s,
+                    },
+                })
+            }
+            if pr.all_caps_rage >= 3 {
+                cands.push(FunCand {
+                    theme: "caveman", score: 0.4 + 0.48 * sat_score(pr.all_caps_rage.to_f64(), 20.0),
+                    stat: WrappedFunStatOut {
+                        big: fmt_commas_u64(pr.all_caps_rage),
+                        label: "ALL-CAPS rages typed at a stateless matrix multiply",
+                        sub: .Some("it did not flinch"),
+                    },
+                })
+            }
+        }
+        let abs_r = phrase_count(c.phrases.view_of(), "absolutelyRight")
+        if abs_r >= 10 {
+            cands.push(FunCand {
+                theme: "relationship", score: 0.42 + 0.5 * sat_score(abs_r.to_f64(), 120.0),
+                stat: WrappedFunStatOut {
+                    big: fmt_commas_u64(abs_r),
+                    label: "times you were \"absolutely right\"",
+                    sub: .Some("even when you definitely weren't"),
+                },
+            })
+        }
+        let ints = phrase_count(c.phrases.view_of(), "interrupts")
+        if ints >= 15 {
+            cands.push(FunCand {
+                theme: "friction", score: 0.42 + 0.48 * sat_score(ints.to_f64(), 200.0),
+                stat: WrappedFunStatOut {
+                    big: fmt_commas_u64(ints),
+                    label: "mid-sentence Escapes slammed before it could finish",
+                    sub: .Some("patience was never in the prompt"),
+                },
+            })
+        }
+        if c.errors is .Some(er) && er.total_errors >= 25 {
+            let wd_names = ["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays"]
+            let csub: Option<str> = match er.cursed_weekday {
+                .Some(w) if w < 7 => .Some("most cursed day: ${wd_names[w]} (${fmt_commas_u64(er.cursed_count)} errors)")
+                _ => .None
+            }
+            cands.push(FunCand {
+                theme: "friction", score: 0.4 + 0.48 * sat_score(er.total_errors.to_f64(), 500.0),
+                stat: WrappedFunStatOut {
+                    big: fmt_commas_u64(er.total_errors),
+                    label: "failed tool calls absorbed across ${fmt_commas_u64(er.sessions_errored)} sessions",
+                    sub: move csub,
+                },
+            })
+        }
+        let qq = phrase_count(c.phrases.view_of(), "quickQuestion")
+        if qq >= 8 {
+            cands.push(FunCand {
+                theme: "lies", score: 0.42 + 0.45 * sat_score(qq.to_f64(), 40.0),
+                stat: WrappedFunStatOut {
+                    big: fmt_commas_u64(qq),
+                    label: "\"quick questions\" that were never quick",
+                    sub: .Some("narrative tension, every time"),
+                },
+            })
+        }
+        let omt = phrase_count(c.phrases.view_of(), "oneMoreThing")
+        if omt >= 6 {
+            cands.push(FunCand {
+                theme: "lies", score: 0.42 + 0.45 * sat_score(omt.to_f64(), 30.0),
+                stat: WrappedFunStatOut {
+                    big: fmt_commas_u64(omt),
+                    label: "\"one more thing\" pivots right before signing off",
+                    sub: .Some("Columbo energy"),
+                },
+            })
+        }
+        if !c.top_files.is_empty() && c.top_files[0].sessions >= 12 {
+            cands.push(FunCand {
+                theme: "bloopers", score: 0.35 + 0.45 * sat_score(c.top_files[0].sessions.to_f64(), 35.0),
+                stat: WrappedFunStatOut {
+                    big: fmt_commas_u64(c.top_files[0].sessions),
+                    label: "sessions spent returning to ${c.top_files[0].name}",
+                    sub: .Some("the toxic ex you still cannot block"),
+                },
+            })
+        }
+        if c.pi_forks is .Some(pf) && pf.branches >= 10 {
+            cands.push(FunCand {
+                theme: "bloopers", score: 0.32 + 0.45 * sat_score(pf.branches.to_f64(), 40.0),
+                stat: WrappedFunStatOut {
+                    big: fmt_commas_u64(pf.branches),
+                    label: "abandoned /tree timelines left behind in Pi",
+                    sub: .Some("up to ${fmt_commas_u64(pf.max_in_session)} forks in a single session"),
+                },
+            })
+        }
+    }
+
+    if subagents is .Some(sa) && sa.dispatches >= 15 {
+        cands.push(FunCand {
+            theme: "infidelity", score: 0.42 + 0.5 * sat_score(sa.dispatches.to_f64(), 200.0),
+            stat: WrappedFunStatOut {
+                big: fmt_commas_u64(sa.dispatches),
+                label: "subagents dispatched like unpaid interns",
+                sub: .Some("${(sa.share_of_replies * 100.0 + 0.5).to_i64()}% of all replies came from subagents"),
+            },
+        })
+    }
+    if parallel is .Some(pa) && pa.two_plus_hours >= 2.0 {
+        cands.push(FunCand {
+            theme: "infidelity", score: 0.42 + 0.48 * sat_score(pa.two_plus_hours, 40.0),
+            stat: WrappedFunStatOut {
+                big: "${pa.two_plus_hours}h",
+                label: "running 2+ coding agents in parallel",
+                sub: .Some("${pa.pct_multitasking}% of active time · peak ${pa.peak_concurrent} concurrent"),
+            },
+        })
+    }
+    if fast_mode is .Some(fm) && fm.events >= 25 {
+        cands.push(FunCand {
+            theme: "friction", score: 0.4 + 0.48 * sat_score(fm.events.to_f64(), 2000.0),
+            stat: WrappedFunStatOut {
+                big: fmt_commas_u64(fm.events),
+                label: "turns billed at the 2x Fast Mode impatience tax",
+                sub: .Some("${(fm.share_of_claude * 100.0 + 0.5).to_i64()}% of Claude Code turns could not wait 3 seconds"),
+            },
+        })
+    }
+    if cost_usd > 0.0 && active_days > 0 {
+        let per_day = cost_usd / active_days.to_f64()
+        cands.push(FunCand {
+            theme: "bloopers", score: 0.35 + 0.5 * sat_score(per_day, 40.0),
+            stat: WrappedFunStatOut {
+                big: fmt_usd_cents(per_day),
+                label: "torched per active day, on average",
+                sub: .Some("${fmt_usd_cents(cost_usd)} all year - and you'd do it again tomorrow"),
+            },
+        })
+    }
+    if models_tried >= 4 {
+        cands.push(FunCand {
+            theme: "relationship", score: 0.35 + 0.4 * sat_score(models_tried.to_f64(), 12.0),
+            stat: WrappedFunStatOut {
+                big: fmt_commas_u64(models_tried),
+                label: "models you kept in rotation this year",
+                sub: .Some("monogamy was never really on the table"),
+            },
+        })
+    }
+    if cache_hit_rate is .Some(ch) && ch >= 0.8 {
+        cands.push(FunCand {
+            theme: "bloopers", score: 0.25 + 0.45 * ch,
+            stat: WrappedFunStatOut {
+                big: "${(ch * 100.0 + 0.5).to_i64()}%",
+                label: "of your token bill was re-reading context you'd already sent",
+                sub: .Some("you don't have conversations, you have reruns"),
+            },
+        })
+    }
+
+    let _ = rhythm // reserved for night candidates
+    let themes: Vec<(str, str, str, str)> = [
+        ("diary", "behind your back", "It has standards. You just hear them when they leak.", "mined locally from hidden reasoning blocks (session_fts.thinking)"),
+        ("manners", "hostile workplace", "You beg like an intern and vanish like a landlord.", "counted locally from short prompts (<1,000 chars) and closing turns"),
+        ("infidelity", "trust issues", "Speedrunning the same argument with a new engine.", "cross-tool 15-min rebounds, subagent dispatches, and 5-min active parallel bursts"),
+        ("caveman", "communication style", "A button you slam when your own brain stalls.", "counted from genuine user prompts locally"),
+        ("friction", "the friction reel", "You are not shipping. You are leaving evidence.", "errors = any failed tool call; cursed day by session start date"),
+        ("relationship", "the relationship", "You two have a dynamic.", "counted from your local transcripts"),
+        ("lies", "famous last words", "The lies you told yourself.", "counted from your own prompts"),
+        ("bloopers", "the bloopers", "And then there's... this.", "all counted locally from your own transcripts and usage"),
+    ]
+    let out: Vec<WrappedFunCardOut> = []
+    for tm in themes {
+        let pool: Vec<(f64, WrappedFunStatOut)> = []
+        for ca in cands {
+            if ca.theme == tm.0 && ca.score >= 0.3 {
+                pool.push((ca.score, WrappedFunStatOut { big: ca.stat.big.clone(), label: ca.stat.label.clone(), sub: ca.stat.sub.clone() }))
+            }
+        }
+        pool.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+        if pool.is_empty() || pool[0].0 < 0.4 { continue }
+        let stats: Vec<WrappedFunStatOut> = []
+        let pi: u64 = 0
+        while pi < pool.len() && pi < 3 {
+            stats.push(WrappedFunStatOut { big: pool[pi].1.big.clone(), label: pool[pi].1.label.clone(), sub: pool[pi].1.sub.clone() })
+            pi += 1
+        }
+        out.push(WrappedFunCardOut {
+            id: tm.0.clone(),
+            kicker: tm.1.clone(),
+            title: tm.2.clone(),
+            stats: move stats,
+            footnote: .Some(tm.3.clone()),
+            score: pool[0].0,
+        })
+    }
+    move out
+}
+
+pub fn select_word_of_year(content_opt: Option<WrappedContentOut>) -> Option<WrappedWordOfYearOut> {
+    let .Some(c) = content_opt else { return .None }
+    if c.words.is_empty() { return .None }
+    let top = c.words[0]
+    if top.count < 25 || top.sessions < 8 { return .None }
+    let ru: Vec<str> = []
+    let i: u64 = 1
+    while i < c.words.len() && i < 4 { ru.push(c.words[i].word.clone()); i += 1 }
+    .Some(WrappedWordOfYearOut { word: top.word.clone(), count: top.count, sessions: top.sessions, runners_up: move ru })
+}
+
+pub fn select_persona(
+    ev: WrappedEventStats,
+    top_proj_share: f64,
+    content_opt: Option<WrappedContentOut>,
+) -> Option<WrappedPersonaOut> {
+    if ev.distinct_sessions < 10 { return .None }
+    let night = ev.night_share
+    let depth_opt: Option<f64> = match content_opt { .Some(c) => c.depth_median, .None => .None }
+    let is_night = night >= 0.25
+    let is_focus = top_proj_share >= 0.4
+    let is_deep = match depth_opt { .Some(d) => d >= 40.0, .None => ev.median_replies >= 20.0 }
+
+    let (name, tagline) = if is_night && is_focus && is_deep {
+        ("The Midnight Machinist", "You stay up until the code works, then keep going because stopping would force you to admit the first six hours were cope.")
+    } else if is_night && is_focus && !is_deep {
+        ("The Nocturnal Sniper", "You appear at 3:47am, fire one prompt, and disappear. The AI never knows if that was the whole relationship or just the opening.")
+    } else if is_night && !is_focus && is_deep {
+        ("The Moonlit Cartographer", "You open seven repos after midnight and still cannot explain which one you were actually supposed to be in.")
+    } else if is_night && !is_focus && !is_deep {
+        ("The 3 AM Tinkerer", "You touch five projects after 2am, change almost nothing, and call it exploration. The diffs call it avoidance.")
+    } else if !is_night && is_focus && is_deep {
+        ("The Deep-Work Artisan", "You sat with one repo for nine hours and still typed \"continue\" like the first eight never happened.")
+    } else if !is_night && is_focus && !is_deep {
+        ("The Surgical Striker", "You drop one precise prompt and leave. Everyone else is still negotiating. You are already in another terminal.")
+    } else if !is_night && !is_focus && is_deep {
+        ("The Systems Gardener", "You water the same broken tests across six repos and call it architecture. The garden is mostly weeds and you know it.")
+    } else {
+        ("The Rapid Prototyper", "You started eleven things today. You finished none. The AI is still waiting in nine of the terminals like a bad date.")
+    }
+
+    let flavor: Option<str> = match content_opt {
+        .Some(c) if c.indexed_sessions > 0 => {
+            let ints = phrase_count(c.phrases.view_of(), "interrupts")
+            let rate = ints.to_f64() / c.indexed_sessions.to_f64()
+            if rate >= 0.2 { .Some("trust style: hands on the wheel - you interrupt and steer") }
+            else if rate > 0.0 { .Some("trust style: delegator - you mostly let it cook") }
+            else { .None }
+        }
+        _ => .None
+    }
+
+    let depth_val = match depth_opt {
+        .Some(d) => "${fmt_commas_u64((d + 0.5).to_i64().to_u64())} messages per real session"
+        .None => "${fmt_commas_u64((ev.median_replies + 0.5).to_i64().to_u64())} replies per session"
+    }
+
+    .Some(WrappedPersonaOut {
+        name: name.clone(),
+        tagline: tagline.clone(),
+        axes: [
+            WrappedPersonaAxisOut { label: "clock", value: "${(night * 100.0 + 0.5).to_i64()}% after dark", lean: if is_night { "night owl" } else { "daylight" } },
+            WrappedPersonaAxisOut { label: "focus", value: "${(top_proj_share * 100.0 + 0.5).to_i64()}% one project", lean: if is_focus { "devoted" } else { "explorer" } },
+            WrappedPersonaAxisOut { label: "depth", value: move depth_val, lean: if is_deep { "marathoner" } else { "sprinter" } },
+        ],
+        flavor: move flavor,
+    })
+}

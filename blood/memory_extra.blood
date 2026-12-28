@@ -124,11 +124,11 @@ priv fn codex_home_dir() -> str needs { std.sys.Env } {
     std.path.parent(codex_dir()) ?? std.path.join(home_dir(), ".codex")
 }
 
-priv fn project_slug(cwd: str) -> str {
+pub fn project_slug(cwd: str) -> str {
     cwd.replace("/", "-")
 }
 
-priv fn container_for_cwd(cwd: str) -> str needs { std.sys.Process } {
+pub fn container_for_cwd(cwd: str) -> str needs { std.sys.Process } {
     match resolve_repo(cwd) {
         .Some(r) => {
             let base = basename_of(r.git_common_dir)
@@ -212,14 +212,14 @@ pub struct ReviewAgentMemoriesPayload {
     pub withheld: Option<ReviewWithheldOut> = .None
 }
 
-priv struct AgentEntry {
-    store: str
-    agent: str
-    scope: MemoryScopeOut
-    kind: str
-    text: str
-    durable: bool
-    last_updated: Option<str>
+pub struct AgentEntry {
+    pub store: str
+    pub agent: str
+    pub scope: MemoryScopeOut
+    pub kind: str
+    pub text: str
+    pub durable: bool
+    pub last_updated: Option<str>
 }
 
 // ——— Markdown statement & rule extractors ———
@@ -257,7 +257,7 @@ pub fn statements_in_markdown(md: str) -> Vec<str> {
     move out
 }
 
-priv fn read_md_statements(path: str) -> Vec<str> needs { std.sys.Fs } {
+pub fn read_md_statements(path: str) -> Vec<str> needs { std.sys.Fs } {
     let raw = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } => return []
         std.Malformed { .. } => return []
@@ -464,9 +464,9 @@ priv fn collect_pi_hermes(
                 agent: "pi",
                 scope: MemoryScopeOut { kind: "workflow", key: "" },
                 kind: kind.clone(),
-                text: move sec.text,
+                text: sec.text.clone(),
                 durable: true,
-                last_updated: sec.last_updated,
+                last_updated: sec.last_updated.clone(),
             })
             count += 1
         }
@@ -706,7 +706,7 @@ priv fn collect_codex_stores(
     }
 }
 
-priv fn collect_agent_memory(cwd: str) -> (Vec<AgentStoreOut>, Vec<AgentEntry>) needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn collect_agent_memory(cwd: str) -> (Vec<AgentStoreOut>, Vec<AgentEntry>) needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let stores: Vec<AgentStoreOut> = []
     let entries: Vec<AgentEntry> = []
     collect_pi_hermes(mut stores, mut entries)
@@ -844,6 +844,7 @@ pub fn run_review_agent_memories(args: ReviewAgentMemoriesArgs, default_cwd: str
 pub struct GetMemoryRecurrenceArgs {
     pub repo: Option<str> = .None
     pub all: Option<bool> = .None
+    pub since: Option<str> = .None
 }
 
 @derive(std.Json, Eq, Show)
@@ -923,7 +924,7 @@ priv struct SnapshotLine {
     pub counts: Map<str, u64> = Map.new()
 }
 
-priv fn clone_mem_record(r: MemoryRecordOut) -> MemoryRecordOut {
+pub fn clone_mem_record(r: MemoryRecordOut) -> MemoryRecordOut {
     MemoryRecordOut {
         v: r.v,
         id: r.id.clone(),
@@ -955,7 +956,7 @@ priv fn parse_evidence_json(raw: str) -> MemoryEvidenceOut {
     }
 }
 
-priv fn load_all_memory_records(db_path: str) -> (Vec<MemoryRecordOut>, Option<str>) needs { Sqlite } {
+pub fn load_all_memory_records(db_path: str) -> (Vec<MemoryRecordOut>, Option<str>) needs { Sqlite } {
     let db = Db.open_ro(db_path) catch { SqlError { .. } => return ([], .None) }
     defer db.close()
     let (has_ao, has_mi) = memory_table_columns(db)
@@ -1031,7 +1032,7 @@ priv struct MinedClusterAcc {
 
 /// Enumerate all worktree roots for a repo path via `git worktree list --porcelain`
 /// plus its canonical container so sibling worktrees are included in repo-scoped mining.
-priv fn worktree_roots_for_repo(repo_path: str) -> (str, Vec<str>) needs { std.sys.Fs, std.sys.Process } {
+pub fn worktree_roots_for_repo(repo_path: str) -> (str, Vec<str>) needs { std.sys.Fs, std.sys.Process } {
     let mc = main_checkout_of(repo_path)
     let container = if !mc.is_empty() { move mc } else { trim_trailing_slashes(repo_path) }
     let seen: Set<str> = Set.new()
@@ -1151,7 +1152,7 @@ priv fn derive_cluster_scope(containers: Map<str, u64>) -> MemoryScopeOut {
     MemoryScopeOut { kind: "workflow", key: "" }
 }
 
-priv fn mine_corrective_clusters(
+pub fn mine_corrective_clusters(
     index_db: Db,
     repo_scope: Option<str>,
 ) -> Vec<MemoryRecordOut> needs { Sqlite, std.sys.Fs, std.sys.Process } {
@@ -1321,6 +1322,7 @@ pub fn run_get_memory_recurrence(
     let repeats: Vec<RecurrenceRepeatOut> = []
 
     for cl in clusters {
+        if args.since is .Some(sday) && !sday.is_empty() && cl.evidence.last_seen < sday { continue }
         if suppressed_ids.contains(cl.id) { continue }
         if snoozed_by_id.lookup(cl.id) is .Some(sm) {
             let resurface = match sm.snoozed_until {

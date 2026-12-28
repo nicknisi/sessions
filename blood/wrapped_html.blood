@@ -1,0 +1,333 @@
+namespace sessions_blood
+
+pub fn render_wrapped_html(data: WrappedDataOut, full_mode: bool, stealth: bool) -> str {
+    let data_json = json_for_script_tag(std.json.encode(data))
+    let full_s = if full_mode { "true" } else { "false" }
+    let stealth_s = if stealth { "true" } else { "false" }
+    let title = "Sessions Wrapped ${data.year}"
+    let head = """
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>$title</title>
+<style>
+:root{--bg:#09090d;--panel:#13131b;--ink:#f5f4f8;--muted:#9392a6;--rule:#252536;--accent:#c084fc;--accent2:#34d399;--accent3:#fb7185;--mono:ui-monospace,SFMono-Regular,Menlo,monospace;--sans:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;background:radial-gradient(1200px 600px at 15% -10%,rgba(192,132,252,.18),transparent 60%),radial-gradient(900px 500px at 90% 10%,rgba(52,211,153,.12),transparent 60%),var(--bg);color:var(--ink);font-family:var(--sans);line-height:1.5}
+.bar{position:sticky;top:0;z-index:20;backdrop-filter:blur(12px);background:rgba(9,9,13,.82);border-bottom:1px solid var(--rule);padding:12px 20px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
+.brand{font-family:var(--mono);font-weight:900;letter-spacing:.12em;font-size:13px;color:var(--accent);text-transform:uppercase}
+.controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+button{font-family:var(--mono);font-size:12px;padding:6px 12px;border-radius:999px;border:1px solid var(--rule);background:var(--panel);color:var(--ink);cursor:pointer}
+button:hover{border-color:var(--accent)}button.on{background:var(--accent);color:#09090d;border-color:var(--accent);font-weight:700}
+.deck{max-width:960px;margin:0 auto;padding:28px 20px 80px;display:flex;flex-direction:column;gap:22px}
+.slide{background:linear-gradient(160deg,rgba(255,255,255,.035),rgba(255,255,255,.01));border:1px solid var(--rule);border-radius:20px;padding:30px 32px;position:relative;overflow:hidden}
+.slide.reel-hide{display:none}
+.kicker{font-family:var(--mono);font-size:11px;text-transform:uppercase;letter-spacing:.14em;color:var(--accent);margin-bottom:8px}
+.slide h1{margin:0 0 10px;font-size:clamp(34px,6vw,60px);line-height:1.04;letter-spacing:-.03em}
+.slide h2{margin:0 0 12px;font-size:clamp(24px,4vw,36px);line-height:1.12;letter-spacing:-.02em}
+.lead{font-size:17px;color:var(--muted);max-width:65ch;margin:0 0 18px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-top:18px}
+.kpi{background:rgba(0,0,0,.28);border:1px solid var(--rule);border-radius:14px;padding:16px}
+.kpi .v{font-size:32px;font-weight:900;letter-spacing:-.02em;color:var(--accent);font-variant-numeric:tabular-nums}
+.kpi .l{font-family:var(--mono);font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-top:4px}
+.stat-list{display:flex;flex-direction:column;gap:14px;margin-top:14px}
+.stat-row{background:rgba(0,0,0,.24);border:1px solid var(--rule);border-radius:14px;padding:16px 18px;display:flex;gap:16px;align-items:baseline;flex-wrap:wrap}
+.stat-row .big{font-size:34px;font-weight:900;color:var(--accent2);font-variant-numeric:tabular-nums;min-width:110px}
+.stat-row .lbl{font-size:16px;font-weight:600;color:var(--ink)}
+.stat-row .sub{font-size:13px;color:var(--muted);font-family:var(--mono);width:100%}
+.bars{display:flex;flex-direction:column;gap:10px;margin-top:14px}
+.brow{display:grid;grid-template-columns:160px 1fr 90px;gap:12px;align-items:center;font-size:13px}
+.brow .nm{font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.brow .track{height:10px;background:rgba(255,255,255,.06);border-radius:999px;overflow:hidden}
+.brow .fill{height:100%;background:linear-gradient(90deg,var(--accent),var(--accent2));border-radius:999px}
+.brow .num{text-align:right;font-family:var(--mono);color:var(--muted)}
+.heat{display:grid;grid-template-columns:42px repeat(24,1fr);gap:3px;margin-top:14px;align-items:center}
+.heat .wd{font-family:var(--mono);font-size:10px;color:var(--muted)}
+.heat .cell{aspect-ratio:1/1;border-radius:3px;background:rgba(255,255,255,.04)}
+.eras{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;margin-top:14px}
+.era{background:rgba(0,0,0,.28);border:1px solid var(--rule);border-radius:14px;padding:18px}
+.era .ph{font-family:var(--mono);font-size:11px;color:var(--accent2);letter-spacing:.1em}
+.era h3{margin:6px 0;font-size:19px}
+.era p{margin:0;font-size:14px;color:var(--muted)}
+.axes{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin-top:16px}
+.axis{background:rgba(0,0,0,.28);border:1px solid var(--rule);border-radius:12px;padding:14px}
+.axis .k{font-family:var(--mono);font-size:11px;color:var(--muted);text-transform:uppercase}
+.axis .lean{font-size:20px;font-weight:800;color:var(--accent);margin:2px 0}
+.axis .val{font-family:var(--mono);font-size:12px;color:var(--ink)}
+.quotes{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-top:14px}
+.quote{background:rgba(0,0,0,.32);border-left:3px solid var(--accent3);padding:12px 14px;border-radius:8px;font-family:var(--mono);font-size:13px}
+.roast{border-color:rgba(251,113,133,.45)}
+.roast .kicker{color:var(--accent3)}
+.foot{margin-top:14px;font-family:var(--mono);font-size:11px;color:var(--muted)}
+canvas{width:100%;max-width:760px;height:auto;border-radius:14px;border:1px solid var(--rule);display:block;margin-bottom:14px}
+</style></head><body>
+<div class="bar">
+  <span class="brand">SESSIONS WRAPPED · ${data.year}</span>
+  <div class="controls">
+    <button id="mode-btn" type="button"></button>
+    <button id="stealth-btn" type="button"></button>
+    <button id="jump-share" type="button">Share Card</button>
+  </div>
+</div>
+<main class="deck" id="deck"></main>
+<script type="application/json" id="wrapped-data">
+"""
+    let tail = """
+</script>
+<script>
+(function(){
+  const D = JSON.parse(document.getElementById('wrapped-data').textContent);
+  let full = $full_s;
+  let stealth = $stealth_s;
+  const WDS = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+  const fmtInt = n => Number(n||0).toLocaleString('en-US');
+  const fmtUSD = n => '$' + Math.round(Number(n||0)).toLocaleString('en-US');
+  const fmtTok = n => n>=1e9?(n/1e9).toFixed(2)+'B':n>=1e6?(n/1e6).toFixed(1)+'M':n>=1e3?(n/1e3).toFixed(1)+'K':String(n||0);
+  const fmtDur = ms => { const m=Math.round((ms||0)/60000); return m>=60 ? Math.floor(m/60)+'h '+(m%60)+'m' : m+'m'; };
+  const hrLbl = h => h===0?'12 AM':h===12?'12 PM':h<12?h+' AM':(h-12)+' PM';
+  const el = (tag, cls, txt) => { const e=document.createElement(tag); if(cls)e.className=cls; if(txt!==undefined)e.textContent=txt; return e; };
+
+  const repoMap = new Map();
+  let repoIdx = 1;
+  const maskRepo = name => {
+    if (!stealth || !name) return name || 'unknown';
+    if (!repoMap.has(name)) repoMap.set(name, 'project-' + (repoIdx++));
+    return repoMap.get(name);
+  };
+
+  function makeSlide(kicker, title, isReel, extraCls) {
+    const s = el('section', 'slide' + (extraCls ? ' '+extraCls : '') + (!full && !isReel ? ' reel-hide' : ''));
+    if (kicker) s.appendChild(el('div','kicker',kicker));
+    if (title) s.appendChild(el(extraCls==='hero'?'h1':'h2','',title));
+    return s;
+  }
+
+  function render() {
+    const deck = document.getElementById('deck');
+    deck.innerHTML = '';
+    repoMap.clear(); repoIdx = 1;
+
+    // 1. Hero slide
+    const hero = makeSlide(D.period.from + ' -> ' + D.period.to + ' · ' + D.tz, 'Your ' + D.year + ' with AI Agents', true, 'hero');
+    hero.appendChild(el('p','lead', D.dataBegins ? 'Local transcripts starting ' + D.dataBegins + ' · computed 100% on your machine.' : 'Computed 100% locally.'));
+    const kpis = el('div','kpis');
+    [
+      [fmtInt(D.totals.sessions), 'distinct sessions'],
+      [fmtTok(D.totals.tokens), 'tokens processed'],
+      [D.totals.costUSD > 0 ? fmtUSD(D.totals.costUSD) : fmtInt(D.totals.messages), D.totals.costUSD > 0 ? 'at list prices' : 'assistant replies'],
+      [D.totals.longestStreak ? D.totals.longestStreak.days + '-day' : fmtInt(D.totals.activeDays), D.totals.longestStreak ? 'longest streak' : 'active days']
+    ].forEach(([v,l]) => {
+      const k = el('div','kpi'); k.appendChild(el('div','v',v)); k.appendChild(el('div','l',l)); kpis.appendChild(k);
+    });
+    hero.appendChild(kpis);
+    deck.appendChild(hero);
+
+    // 2. Persona slide
+    if (D.persona) {
+      const s = makeSlide('your coding archetype', D.persona.name, true);
+      s.appendChild(el('p','lead', D.persona.tagline));
+      const ax = el('div','axes');
+      D.persona.axes.forEach(a => {
+        const box = el('div','axis');
+        box.appendChild(el('div','k',a.label));
+        box.appendChild(el('div','lean',a.lean));
+        box.appendChild(el('div','val',a.value));
+        ax.appendChild(box);
+      });
+      s.appendChild(ax);
+      if (D.persona.flavor) s.appendChild(el('div','foot',D.persona.flavor));
+      deck.appendChild(s);
+    }
+
+    // 3. Coding Eras
+    if (D.eras && D.eras.length) {
+      const s = makeSlide('three acts', 'Your Coding Eras', true);
+      const grid = el('div','eras');
+      D.eras.forEach(er => {
+        const box = el('div','era');
+        box.appendChild(el('div','ph',er.phase));
+        box.appendChild(el('h3','',er.title));
+        box.appendChild(el('p','',er.summary));
+        grid.appendChild(box);
+      });
+      s.appendChild(grid);
+      deck.appendChild(s);
+    }
+
+    // 4. Rhythm 7x24 heatmap
+    {
+      const r = D.rhythm;
+      const s = makeSlide('when you built', 'Peak hour: ' + hrLbl(r.peakHour) + ' on ' + WDS[r.peakWeekday] + 's', true);
+      let sub = r.nightsPastMidnight + ' nights past midnight';
+      if (r.latestNight) sub += ' · latest moment: ' + r.latestNight.clock + ' on ' + WDS[r.latestNight.weekday] + ' (' + r.latestNight.date + ')';
+      s.appendChild(el('p','lead', sub));
+      let maxV = 1;
+      (r.heat||[]).forEach(row => row.forEach(v => { if (v > maxV) maxV = v; }));
+      const hm = el('div','heat');
+      (r.heat||[]).forEach((row, wd) => {
+        hm.appendChild(el('div','wd', WDS[wd]));
+        row.forEach((v, hr) => {
+          const c = el('div','cell');
+          if (v > 0) c.style.background = 'rgba(192,132,252,' + (0.16 + 0.84*(v/maxV)).toFixed(2) + ')';
+          c.title = WDS[wd] + ' ' + hrLbl(hr) + ': ' + fmtInt(v) + ' replies';
+          hm.appendChild(c);
+        });
+      });
+      s.appendChild(hm);
+      deck.appendChild(s);
+    }
+
+    // 5. Cast: Top Models & Tools
+    if (D.models && D.models.length) {
+      const s = makeSlide('the cast · ' + D.modelsTried + ' models tried', 'Your Top Models', true);
+      const bars = el('div','bars');
+      const maxM = Math.max(1, ...D.models.map(m => m.messages));
+      D.models.forEach(m => {
+        const row = el('div','brow');
+        row.appendChild(el('div','nm', m.label));
+        const tr = el('div','track'); const fl = el('div','fill'); fl.style.width = ((m.messages/maxM)*100).toFixed(1)+'%'; tr.appendChild(fl); row.appendChild(tr);
+        row.appendChild(el('div','num', Math.round(m.share*100)+'% · '+fmtInt(m.messages)));
+        bars.appendChild(row);
+      });
+      s.appendChild(bars);
+      if (D.tools && D.tools.length) {
+        s.appendChild(el('div','foot', 'Tools: ' + D.tools.map(t => t.label + ' (' + Math.round(t.share*100) + '%, ' + fmtInt(t.sessions) + ' sess)').join(' · ')));
+      }
+      deck.appendChild(s);
+    }
+
+    // 6. Top Projects
+    if (D.projects && D.projects.length) {
+      const s = makeSlide('where you lived', 'Top Projects', false);
+      const bars = el('div','bars');
+      const maxP = Math.max(1, ...D.projects.map(p => p.tokens || p.sessions));
+      D.projects.forEach(p => {
+        const row = el('div','brow');
+        row.appendChild(el('div','nm', maskRepo(p.name)));
+        const tr = el('div','track'); const fl = el('div','fill'); fl.style.width = (((p.tokens||p.sessions)/maxP)*100).toFixed(1)+'%'; tr.appendChild(fl); row.appendChild(tr);
+        row.appendChild(el('div','num', fmtTok(p.tokens) + ' · ' + fmtInt(p.sessions) + 's'));
+        bars.appendChild(row);
+      });
+      s.appendChild(bars);
+      deck.appendChild(s);
+    }
+
+    // 7. Endurance: Biggest Day, Longest Sitting, Longest Autonomous Loop
+    {
+      const s = makeSlide('endurance & records', 'The Marathons', false);
+      const list = el('div','stat-list');
+      if (D.biggestDay) {
+        const r = el('div','stat-row');
+        r.appendChild(el('div','big', fmtTok(D.biggestDay.tokens)));
+        r.appendChild(el('div','lbl', 'Biggest day: ' + D.biggestDay.date + ' (' + fmtInt(D.biggestDay.messages) + ' replies)'));
+        list.appendChild(r);
+      }
+      if (D.longestSession) {
+        const r = el('div','stat-row');
+        r.appendChild(el('div','big', fmtDur(D.longestSession.durationMs)));
+        r.appendChild(el('div','lbl', 'Longest continuous sitting on ' + maskRepo(D.longestSession.project)));
+        r.appendChild(el('div','sub', fmtInt(D.longestSession.replies) + ' replies · ' + D.longestSession.date));
+        list.appendChild(r);
+      }
+      if (D.loops && D.loops.longest) {
+        const lp = D.loops.longest;
+        const r = el('div','stat-row');
+        r.appendChild(el('div','big', fmtDur(lp.durationMs)));
+        r.appendChild(el('div','lbl', 'Longest autonomous Claude loop (' + lp.steps + ' steps)'));
+        r.appendChild(el('div','sub', 'started ' + lp.startClock + ' on ' + lp.date + ' · ' + maskRepo(lp.project) + ' · ' + fmtInt(D.loops.count) + ' total loops'));
+        list.appendChild(r);
+      }
+      if (D.longestGap) {
+        const r = el('div','stat-row');
+        r.appendChild(el('div','big', D.longestGap.days + 'd'));
+        r.appendChild(el('div','lbl', 'Longest disappearance (' + D.longestGap.from + ' -> ' + D.longestGap.to + ')'));
+        list.appendChild(r);
+      }
+      s.appendChild(list);
+      deck.appendChild(s);
+    }
+
+    // 8. Word of the Year & Session of the Year
+    if (D.wordOfYear) {
+      const w = D.wordOfYear;
+      const s = makeSlide('your vocabulary', 'Word of the Year: "' + w.word + '"', true);
+      s.appendChild(el('p','lead', 'Used in ' + fmtInt(w.count) + ' prompts across ' + fmtInt(w.sessions) + ' sessions.'));
+      if (w.runnersUp && w.runnersUp.length) s.appendChild(el('div','foot', 'Runners-up: ' + w.runnersUp.join(' · ')));
+      deck.appendChild(s);
+    }
+
+    // 9. Dynamic Fun Cards
+    (D.fun || []).forEach((fc, idx) => {
+      const s = makeSlide(fc.kicker, fc.title, idx < 3);
+      const list = el('div','stat-list');
+      fc.stats.forEach(st => {
+        const r = el('div','stat-row');
+        r.appendChild(el('div','big', st.big));
+        r.appendChild(el('div','lbl', st.label));
+        if (st.sub) r.appendChild(el('div','sub', st.sub));
+        list.appendChild(r);
+      });
+      s.appendChild(list);
+      if (fc.footnote) s.appendChild(el('div','foot', fc.footnote));
+      deck.appendChild(s);
+    });
+
+    // 10. Tape Monitor (local verbatim quotes & leaked thoughts)
+    if (D.content && ((D.content.verbatimQuotes||[]).length || (D.content.leakedThoughts||[]).length)) {
+      const s = makeSlide('tape monitor · strictly local', 'Caught on Tape', false);
+      const qg = el('div','quotes');
+      (D.content.verbatimQuotes||[]).slice(0,4).forEach(q => qg.appendChild(el('div','quote','YOU: "' + q + '"')));
+      (D.content.leakedThoughts||[]).slice(0,4).forEach(q => qg.appendChild(el('div','quote','AI THOUGHT: "' + q + '"')));
+      s.appendChild(qg);
+      deck.appendChild(s);
+    }
+
+    // 11. Extras / AI Roast slides
+    (D.extras || []).forEach(ex => {
+      const s = makeSlide(ex.title || 'the verdict', ex.headline, true, 'roast');
+      if (ex.subline) s.appendChild(el('p','lead', ex.subline));
+      if (ex.footnote) s.appendChild(el('div','foot', ex.footnote));
+      deck.appendChild(s);
+    });
+
+    // 12. Share Card (1200x630 canvas)
+    const sh = makeSlide('screenshot or download', 'Your Share Card', true);
+    sh.id = 'share-slide';
+    const cv = document.createElement('canvas'); cv.width = 1200; cv.height = 630;
+    sh.appendChild(cv);
+    const act = el('div','controls');
+    const dl = el('button','on','Download PNG');
+    dl.onclick = () => { const a=document.createElement('a'); a.download='sessions-wrapped-'+D.year+'.png'; a.href=cv.toDataURL('image/png'); a.click(); };
+    act.appendChild(dl);
+    sh.appendChild(act);
+    deck.appendChild(sh);
+
+    const ctx = cv.getContext('2d');
+    ctx.fillStyle = '#09090d'; ctx.fillRect(0,0,1200,630);
+    ctx.strokeStyle = '#252536'; ctx.lineWidth = 2; ctx.strokeRect(24,24,1152,582);
+    ctx.fillStyle = '#c084fc'; ctx.font = '800 22px ui-monospace,monospace';
+    ctx.fillText('SESSIONS WRAPPED · ' + D.year, 64, 88);
+    ctx.fillStyle = '#f5f4f8'; ctx.font = '900 72px system-ui,sans-serif';
+    ctx.fillText(D.persona ? D.persona.name : (fmtInt(D.totals.sessions) + ' Sessions'), 64, 185);
+    ctx.fillStyle = '#9392a6'; ctx.font = '500 26px system-ui,sans-serif';
+    ctx.fillText(fmtInt(D.totals.sessions) + ' sessions · ' + fmtTok(D.totals.tokens) + ' tokens · ' + (D.totals.costUSD>0?fmtUSD(D.totals.costUSD)+' at list prices':fmtInt(D.totals.messages)+' replies'), 64, 255);
+    ctx.fillStyle = '#34d399'; ctx.font = '700 24px ui-monospace,monospace';
+    const topM = D.models[0] ? D.models[0].label : 'AI';
+    ctx.fillText('TOP MODEL: ' + topM + '   STREAK: ' + (D.totals.longestStreak?D.totals.longestStreak.days+'d':D.totals.activeDays+'d') + (D.wordOfYear ? '   WORD: ' + D.wordOfYear.word.toUpperCase() : ''), 64, 360);
+    ctx.fillStyle = '#9392a6'; ctx.font = '600 20px ui-monospace,monospace';
+    ctx.fillText('sessions-blood wrapped · computed locally' + (stealth ? ' · stealth on' : ''), 64, 565);
+
+    document.getElementById('mode-btn').textContent = full ? 'View: Full Deck' : 'View: Short Reel';
+    document.getElementById('mode-btn').className = full ? 'on' : '';
+    document.getElementById('stealth-btn').textContent = stealth ? 'Stealth: ON' : 'Stealth: OFF';
+    document.getElementById('stealth-btn').className = stealth ? 'on' : '';
+  }
+
+  document.getElementById('mode-btn').onclick = () => { full = !full; render(); };
+  document.getElementById('stealth-btn').onclick = () => { stealth = !stealth; render(); };
+  document.getElementById('jump-share').onclick = () => { const el=document.getElementById('share-slide'); if(el) el.scrollIntoView(); };
+  render();
+})();
+</script></body></html>
+"""
+    "$head$data_json$tail"
+}

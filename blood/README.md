@@ -1,12 +1,27 @@
-# `sessions-blood`
+# `sessions-blood` — Native Blood Rewrite of `sessions`
 
-Native [Blood](https://blood-lang.org/) implementation of the `sessions` MCP server (all 13 tools, dynamic `resources/list`, `resources/read`, and 4 prompts), incremental SQLite v14 indexer (`Claude Code`, `Codex`, `Pi`, `OpenCode`, and plugins), and out-of-process JSON-RPC 2.0 stdio plugin host.
+A full 1:1 native [Blood](https://blood-lang.org/) implementation of `sessions` covering both the complete **13-tool MCP server** and the **full interactive & batch CLI**, sharing the exact SQLite v14 index (`~/.cache/sessions/index.db`), usage cache (`~/.cache/sessions/usage.db` v5), memory store (`~/.local/share/sessions/memory.db`), and session archive vault (`~/.local/share/sessions/archive/`).
 
-## Build & test
+## Features (1:1 CLI + MCP Parity)
 
-Requires Blood (`0.0.23+`) and system `libsqlite3` (bundled in the macOS SDK; `libsqlite3-dev` on Linux).
+- **MCP server (`sessions-blood --mcp`)**:
+  - All 13 tools (`search_sessions`, `grep_sessions`, `get_session_messages`, `get_session_digest`, `get_repo_primer`, `get_session_stats`, `get_activity`, `why_did_this_change`, `get_memory`, `get_memory_sources`, `review_agent_memories`, `get_memory_recurrence`, `find_similar_sessions`), dynamic `resources/list` & `resources/read`, and 4 prompts.
+  - 5-second throttled incremental auto-refresh (skipped when `SESSIONS_REFRESH=external`).
+  - Hybrid BM25 + CJK bigram side-index + optional Ollama/OpenAI/TEI semantic RRF reranking (`session_vectors` Float32 BLOBs).
+- **Full CLI**:
+  - **Search & interactive picker**: `sessions-blood [query]` with `--tool`, `--repo`, `--cwd`, `--since`, `--until`, `--limit`, `--full`, `--fork`, `--no-copy`, `--preview <path>`, `--clear-cache` (`fzf` + native fallback picker, clipboard copy, resume/fork command launch).
+  - **Context & handoff**: `context`, `digest`, `continue`, `why <target>`.
+  - **Indexing & vault**: `index` (Claude Code, Codex, Pi + `SESSIONS_PI_EXTRA_DIRS`, OpenCode v2/legacy, O1 plugins, optional semantic embedding pass, and automatic vault archival), `vault status`, `vault inspect`.
+  - **Memory workflow**: `memory mine`, `pending`, `report`, `documented`, `approve`, `reject`, `snooze`, `merge`, `export`, `import` (portable v1 bundle or `--from pi-hermes|claude|codex|all`).
+  - **Usage reports**: `report` (`--today`, `--this-week`, `--this-month`, `--last-month`, `--this-year`, `--month`, `--days`, `--from`/`--to`, `--here`, `--tool`, `--tz`, `--format html|json|both|text`, `--out`, `--stdout`, `--offline`, `--refresh-pricing`, `--no-cache`) with embedded LiteLLM pricing + runtime cache and self-contained interactive HTML dashboard.
+  - **Year in review**: `wrapped` (`--year`, `--full`/`--reel`, `--tool`, `--tz`, `--extras`, `--roast`/`--no-roast`, `--roast-with`, `--stealth`/`--no-stealth`, `--out`, `--stdout`, `--offline`, `--refresh-pricing`) with 60-col terminal card, stats-only AI roast, and interactive HTML showcase.
+  - **Client wiring & plugins**: `setup [--hooks]`, `uninstall`, `cleanup` (with embedded `plugin/` assets for Claude, Cursor, Codex TOML, and Pi skills), and `plugin list|add|remove` (O1 JSON-RPC 2.0 stdio host + zero-dependency `plugin-bridge.ts`).
 
-```sh
+## Build, Test & Install
+
+Requires the [Blood toolchain](https://blood-lang.org/) (`blood 0.0.25+`) and system `libsqlite3`.
+
+```bash
 cd blood
 blood check
 blood lint
@@ -14,34 +29,20 @@ blood test
 blood build sessions_blood.main -o sessions-blood
 ```
 
-## Usage
+Install the native binary and plugin bridge:
 
-```sh
-# MCP stdio server (drop-in replacement for `sessions --mcp`)
-./sessions-blood --mcp
-
-# Incremental SQLite v14 index refresh
-./sessions-blood index
-
-# For JS/TS plugins, install plugin-bridge.ts under data_dir() (or set SESSIONS_PLUGIN_BRIDGE)
+```bash
+install -m 755 blood/sessions-blood ~/.local/bin/sessions-blood
 mkdir -p ~/.local/share/sessions
-install -m 0755 plugin-bridge.ts ~/.local/share/sessions/plugin-bridge.ts
-
-# Manage out-of-process O1 JSON-RPC plugins (native plugin.json or JS/TS via plugin-bridge.ts)
-./sessions-blood plugin add /path/to/plugin
-./sessions-blood plugin list
-./sessions-blood plugin remove <name>
-
-# Benchmark & parity check against the Bun binary
-python3 bench.py
+install -m 644 blood/plugin-bridge.ts ~/.local/share/sessions/plugin-bridge.ts
 ```
 
-## Architecture
+Override the bridge path at runtime with `SESSIONS_PLUGIN_BRIDGE=/path/to/plugin-bridge.ts` if installed elsewhere.
 
-- `sqlite.blood` + `shim.c`: thin C FFI wrapper over system `libsqlite3` (full FTS5 `UNINDEXED`, `porter unicode61`, `bm25()`, `snippet()`, WAL) plus POSIX time/timezone helpers.
-- `parser.blood` + `extract.blood`: zero-DOM `std.json.Cursor` JSONL parsers and single-pass extractors for Claude Code, Codex, Pi, OpenCode, and normalized plugins.
-- `search.blood`: two-phase BM25-first `search_sessions` (fetches FTS5 snippets only for top-K winners) and streaming SIMD-regex `grep_sessions`.
-- `indexer.blood` + `opencode.blood`: incremental `(mtime, size)` SQLite v14 indexer with `SESSIONS_PI_EXTRA_DIRS` globs, vault manifest preservation, OpenCode v2/legacy ingestion, and chunked batch pruning.
-- `analytics.blood` + `handoff.blood`: `get_activity_digest`, `get_session_metrics`, `get_context_primer`, `why_did_this_change`, `get_handoff_brief`, `identify_own_session`, and `resources/list`.
-- `memory.blood` + `memory_extra.blood`: `get_memory`, `get_memory_sources`, `review_agent_memories`, and `get_memory_recurrence` with the secret/injection content scan gate.
-- `plugins.blood` + `plugin-bridge.ts`: O1 JSON-RPC 2.0 stdio plugin host with static `plugin.json` manifests (zero spawn overhead during `--mcp` startup), direct TTY passthrough for plugin CLI commands, and a standalone zero-dependency Bun bridge so existing JS/TS `SessionsPlugin` modules work unchanged.
+## Benchmark
+
+Run the head-to-head Bun vs Blood MCP parity and latency suite (read-only against live `index.db` via `SESSIONS_REFRESH=external`):
+
+```bash
+python3 blood/bench.py
+```

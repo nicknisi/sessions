@@ -1,0 +1,863 @@
+namespace sessions_blood
+
+priv const HOOK_CMD: str = "sessions context --hook"
+priv const HOOK_TIMEOUT_MS: i64 = 10000
+priv const CODEX_TABLE: str = "mcp_servers.sessions"
+priv const CODEX_BACKUP_SUFFIX: str = ".sessions-bak"
+
+pub struct McpClientInfo {
+    pub id: str
+    pub name: str
+    pub detected: bool
+    pub config_path: str
+}
+
+pub struct WireOutcome {
+    pub status: str // "added" | "unchanged" | "refused" | "failed"
+    pub reason: str
+}
+
+pub fn detect_mcp_clients() -> Vec<McpClientInfo> needs { std.sys.Env, std.sys.Fs } {
+    let h = home_dir()
+    [
+        McpClientInfo {
+            id: "claude",
+            name: "Claude Code",
+            detected: std.sys.Fs.exists(std.path.join(h, ".claude")) ?? false,
+            config_path: "",
+        },
+        McpClientInfo {
+            id: "cursor",
+            name: "Cursor",
+            detected: std.sys.Fs.exists(std.path.join(h, ".cursor")) ?? false,
+            config_path: std.path.join(std.path.join(h, ".cursor"), "mcp.json"),
+        },
+        McpClientInfo {
+            id: "codex",
+            name: "Codex",
+            detected: std.sys.Fs.exists(std.path.join(h, ".codex")) ?? false,
+            config_path: std.path.join(std.path.join(h, ".codex"), "config.toml"),
+        },
+        McpClientInfo {
+            id: "pi",
+            name: "Pi",
+            detected: std.sys.Fs.exists(std.path.join(std.path.join(h, ".pi"), "agent")) ?? false,
+            config_path: std.path.join(std.path.join(std.path.join(h, ".pi"), "agent"), "mcp.json"),
+        },
+    ]
+}
+
+// ——— JSON MCP client wiring (Cursor, Pi) ———
+
+priv fn json_value_map_parse(raw: str) -> Result<Map<str, std.json.Value>, str> {
+    match try std.json.decode<Map<str, std.json.Value>>(raw) {
+        .Ok(m) => .Ok(move m)
+        .Err(_) => .Err("it is not a valid JSON object")
+    }
+}
+
+pub fn wire_json_client(path: str, client_id: str, command: str) -> WireOutcome needs { std.sys.Fs } {
+    let root: Map<str, std.json.Value> = Map.new()
+    if std.sys.Fs.exists(path) ?? false {
+        let raw = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => return WireOutcome { status: "failed", reason: "could not read file" }
+            std.Malformed { .. } => return WireOutcome { status: "refused", reason: "it is not valid UTF-8" }
+        }
+        match json_value_map_parse(raw) {
+            .Ok(m) => { root = move m }
+            .Err(reason) => return WireOutcome { status: "refused", reason: move reason }
+        }
+    }
+
+    let servers: Map<str, std.json.Value> = Map.new()
+    if root.get_view("mcpServers") is .Some(ms_val) {
+        if !ms_val.is_object() {
+            return WireOutcome { status: "refused", reason: "its `mcpServers` is not an object" }
+        }
+        match json_value_map_parse(ms_val.encode()) {
+            .Ok(m) => { servers = move m }
+            .Err(_) => return WireOutcome { status: "refused", reason: "its `mcpServers` is not an object" }
+        }
+    }
+
+    let prev_raw = match servers.get_view("sessions") {
+        .Some(v) => v.encode()
+        .None => ""
+    }
+    let entry: Map<str, std.json.Value> = if !prev_raw.is_empty() {
+        match json_value_map_parse(prev_raw) {
+            .Ok(m) => move m
+            .Err(_) => Map.new()
+        }
+    } else {
+        Map.new()
+    }
+    if client_id == "pi" {
+        if (try std.json.Value.parse("\"stdio\"")) is .Ok(v) { entry.insert("type", move v) }
+    }
+    if (try std.json.Value.parse(std.json.encode(command))) is .Ok(v) { entry.insert("command", move v) }
+    if (try std.json.Value.parse("[\"--mcp\"]")) is .Ok(v) { entry.insert("args", move v) }
+
+    let entry_val = std.json.Value.parse(std.json.encode(entry)) catch {
+        std.json.Bad { .. } => return WireOutcome { status: "failed", reason: "encoding error" }
+    }
+    if !prev_raw.is_empty() && entry_val.encode() == prev_raw {
+        return WireOutcome { status: "unchanged", reason: "" }
+    }
+
+    servers.insert("sessions", move entry_val)
+    let servers_val = std.json.Value.parse(std.json.encode(servers)) catch {
+        std.json.Bad { .. } => return WireOutcome { status: "failed", reason: "encoding error" }
+    }
+    root.insert("mcpServers", move servers_val)
+
+    if (try std.path.parent(path)) is .Ok(par) && !par.is_empty() {
+        let _ = try std.sys.Fs.make_dir_all(par)
+    }
+    let pretty = std.json.format_pretty(std.json.encode(root)) ?? std.json.encode(root)
+    std.sys.write_text(path, "$pretty\n") catch {
+        std.sys.IoError { .. } => return WireOutcome { status: "failed", reason: "could not write file" }
+    }
+    WireOutcome { status: "added", reason: "" }
+}
+
+pub fn unwire_json_client(path: str) -> WireOutcome needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return WireOutcome { status: "unchanged", reason: "" } }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return WireOutcome { status: "failed", reason: "could not read file" }
+        std.Malformed { .. } => return WireOutcome { status: "refused", reason: "it is not valid UTF-8" }
+    }
+    let root = match json_value_map_parse(raw) {
+        .Ok(m) => move m
+        .Err(reason) => return WireOutcome { status: "refused", reason: move reason }
+    }
+    let .Some(ms_val) = root.get_view("mcpServers") else {
+        return WireOutcome { status: "unchanged", reason: "" }
+    }
+    if !ms_val.is_object() { return WireOutcome { status: "unchanged", reason: "" } }
+    let servers = match json_value_map_parse(ms_val.encode()) {
+        .Ok(m) => move m
+        .Err(_) => return WireOutcome { status: "unchanged", reason: "" }
+    }
+    if servers.remove("sessions").is_none() {
+        return WireOutcome { status: "unchanged", reason: "" }
+    }
+    let servers_val = std.json.Value.parse(std.json.encode(servers)) catch {
+        std.json.Bad { .. } => return WireOutcome { status: "failed", reason: "encoding error" }
+    }
+    root.insert("mcpServers", move servers_val)
+    let pretty = std.json.format_pretty(std.json.encode(root)) ?? std.json.encode(root)
+    std.sys.write_text(path, "$pretty\n") catch {
+        std.sys.IoError { .. } => return WireOutcome { status: "failed", reason: "could not write file" }
+    }
+    WireOutcome { status: "added", reason: "" }
+}
+
+// ——— Codex TOML safe line-by-line merge (src/mcp-config.ts) ———
+
+priv struct TomlHeader {
+    line: u64
+    parts: Vec<str>
+    is_array: bool
+}
+
+priv fn toml_quote(val: str) -> str {
+    let esc = val.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"$esc\""
+}
+
+pub fn codex_manual_block(command: str) -> str {
+    "[$CODEX_TABLE]\ncommand = ${toml_quote(command)}\nargs = [\"--mcp\"]"
+}
+
+priv fn parse_toml_header(line: str, line_no: u64) -> Option<TomlHeader> {
+    let s = line.trim()
+    if !s.starts_with("[") { return .None }
+    let is_array = s.starts_with("[[")
+    let b = std.bytes.of_str(s)
+    let v = b.view_of()
+    let i: u64 = if is_array { 2 } else { 1 }
+    let parts: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let quoted = false
+    let quote: u8 = 0u8
+    while i < v.len() {
+        let ch = v[i]
+        if quote != 0u8 {
+            if ch == '\\' && quote == '"' && i + 1 < v.len() {
+                i += 1
+                cur.push_byte(v[i])
+                i += 1
+                continue
+            }
+            if ch == quote {
+                quote = 0u8
+                i += 1
+                continue
+            }
+            cur.push_byte(ch)
+            i += 1
+            continue
+        }
+        if ch == '"' || ch == '\'' {
+            quote = ch
+            quoted = true
+            i += 1
+            continue
+        }
+        if ch == '.' {
+            let p = cur.to_str() ?? ""
+            parts.push(if quoted { move p } else { p.trim() })
+            cur.clear()
+            quoted = false
+            i += 1
+            continue
+        }
+        if ch == ']' {
+            let p = cur.to_str() ?? ""
+            parts.push(if quoted { move p } else { p.trim() })
+            return .Some(TomlHeader { line: line_no, parts: move parts, is_array })
+        }
+        cur.push_byte(ch)
+        i += 1
+    }
+    .None
+}
+
+priv fn check_unmergeable_toml(source: str, lines: [str]) -> Option<str> {
+    if source.contains("\"\"\"") || source.contains("'''") {
+        return .Some("it contains a multi-line string")
+    }
+    for ln in lines {
+        let before_comment = match try ln.find("#") {
+            .Ok(ci) => ln[0..ci].clone()
+            .Err(_) => ln.clone()
+        }
+        if (try before_comment.find("=")) is .Ok(eq) {
+            let rhs = before_comment[(eq + 1)..before_comment.len()].trim()
+            if rhs.starts_with("[") && !rhs.contains("]") {
+                return .Some("it contains a multi-line array")
+            }
+        }
+        let t = before_comment.trim()
+        if t.starts_with("mcp_servers") && t.len() > 11 {
+            let tail = t[11..t.len()].trim()
+            if tail.starts_with(".") || tail.starts_with("=") {
+                return .Some("it defines `mcp_servers` as a key rather than a table")
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_our_toml_table(h: TomlHeader) -> bool {
+    h.parts.len() == 2 && h.parts[0] == "mcp_servers" && h.parts[1] == "sessions"
+}
+
+priv fn is_our_toml_child(h: TomlHeader) -> bool {
+    h.parts.len() > 2 && h.parts[0] == "mcp_servers" && h.parts[1] == "sessions"
+}
+
+priv fn line_is_toml_key(line: str, key: str) -> bool {
+    let t = line.trim()
+    if !t.starts_with(key) { return false }
+    let rest = t[key.len()..t.len()].trim()
+    rest.starts_with("=")
+}
+
+pub fn merge_codex_config(source: str, command: str) -> Result<(str, bool), str> {
+    let lines = source.split("\n")
+    if check_unmergeable_toml(source, lines.view_of()) is .Some(reason) {
+        return .Err(move reason)
+    }
+    let headers: Vec<TomlHeader> = []
+    let li: u64 = 0
+    while li < lines.len() {
+        if lines[li].trim().starts_with("[") {
+            let .Some(h) = parse_toml_header(lines[li], li) else {
+                return .Err("line ${li + 1} is not a table header we can read")
+            }
+            if h.is_array && (is_our_toml_table(h) || is_our_toml_child(h)) {
+                return .Err("`mcp_servers.sessions` is an array of tables")
+            }
+            headers.push(move h)
+        }
+        li += 1
+    }
+    let desired_cmd = "command = ${toml_quote(command)}"
+    let desired_args = "args = [\"--mcp\"]"
+    let ours_line: Option<u64> = .None
+    for h in headers {
+        if is_our_toml_table(h) {
+            ours_line = .Some(h.line)
+            break
+        }
+    }
+    let .Some(ol) = ours_line else {
+        let body = source.trim_end()
+        let out = if body.is_empty() {
+            "[$CODEX_TABLE]\n$desired_cmd\n$desired_args\n"
+        } else {
+            "$body\n\n[$CODEX_TABLE]\n$desired_cmd\n$desired_args\n"
+        }
+        return .Ok((move out, true))
+    }
+
+    let start = ol + 1
+    let end = lines.len()
+    for h in headers {
+        if h.line > ol {
+            end = h.line
+            break
+        }
+    }
+    let block: Vec<str> = lines.slice(start, end)
+    let changed = false
+    let cmd_at: Option<u64> = .None
+    let bi: u64 = 0
+    while bi < block.len() {
+        if line_is_toml_key(block[bi], "command") { cmd_at = .Some(bi); break }
+        bi += 1
+    }
+    if cmd_at is .Some(ci) {
+        if block[ci].trim() != desired_cmd {
+            block[ci] = desired_cmd.clone()
+            changed = true
+        }
+    } else {
+        let nb: Vec<str> = [desired_cmd.clone()]
+        for b in block { nb.push(b.clone()) }
+        block = move nb
+        changed = true
+    }
+
+    let args_at: Option<u64> = .None
+    bi = 0
+    while bi < block.len() {
+        if line_is_toml_key(block[bi], "args") { args_at = .Some(bi); break }
+        bi += 1
+    }
+    if args_at is .Some(ai) {
+        if block[ai].trim() != desired_args {
+            block[ai] = desired_args.clone()
+            changed = true
+        }
+    } else {
+        let insert_pos: u64 = 1
+        bi = 0
+        while bi < block.len() {
+            if line_is_toml_key(block[bi], "command") { insert_pos = bi + 1; break }
+            bi += 1
+        }
+        let nb: Vec<str> = []
+        bi = 0
+        while bi < block.len() {
+            if bi == insert_pos { nb.push(desired_args.clone()) }
+            nb.push(block[bi].clone())
+            bi += 1
+        }
+        if insert_pos >= block.len() { nb.push(desired_args.clone()) }
+        block = move nb
+        changed = true
+    }
+
+    if !changed { return .Ok((source.clone(), false)) }
+    let out_lines: Vec<str> = []
+    let k: u64 = 0
+    while k < start { out_lines.push(lines[k].clone()); k += 1 }
+    for b in block { out_lines.push(b.clone()) }
+    k = end
+    while k < lines.len() { out_lines.push(lines[k].clone()); k += 1 }
+    .Ok((std.text.join(out_lines, "\n"), true))
+}
+
+pub fn remove_codex_config(source: str) -> Result<(str, bool), str> {
+    let lines = source.split("\n")
+    if check_unmergeable_toml(source, lines.view_of()) is .Some(reason) {
+        return .Err(move reason)
+    }
+    let headers: Vec<TomlHeader> = []
+    let li: u64 = 0
+    while li < lines.len() {
+        if lines[li].trim().starts_with("[") {
+            let .Some(h) = parse_toml_header(lines[li], li) else {
+                return .Err("line ${li + 1} is not a table header we can read")
+            }
+            headers.push(move h)
+        }
+        li += 1
+    }
+    let ours_line: Option<u64> = .None
+    for h in headers {
+        if is_our_toml_table(h) { ours_line = .Some(h.line); break }
+    }
+    let .Some(ol) = ours_line else { return .Ok((source.clone(), false)) }
+    let end = lines.len()
+    for h in headers {
+        if h.line > ol && !is_our_toml_child(h) {
+            end = h.line
+            break
+        }
+    }
+    let kept: Vec<str> = []
+    let k: u64 = 0
+    while k < ol { kept.push(lines[k].clone()); k += 1 }
+    k = end
+    while k < lines.len() { kept.push(lines[k].clone()); k += 1 }
+    let cleaned: Vec<str> = []
+    let ci: u64 = 0
+    while ci < kept.len() {
+        if ci == ol && ci > 0 && kept[ci].is_empty() && kept[ci - 1].is_empty() {
+            ci += 1
+            continue
+        }
+        cleaned.push(kept[ci].clone())
+        ci += 1
+    }
+    while cleaned.len() > 1 && cleaned[cleaned.len() - 1].is_empty() && cleaned[cleaned.len() - 2].is_empty() {
+        let _ = try cleaned.pop()
+    }
+    .Ok((std.text.join(cleaned, "\n"), true))
+}
+
+priv fn backup_codex_once(path: str) needs { std.sys.Fs } {
+    let bak = "$path$CODEX_BACKUP_SUFFIX"
+    if (std.sys.Fs.exists(path) ?? false) && !(std.sys.Fs.exists(bak) ?? false) {
+        if (try std.sys.Fs.read(path)) is .Ok(raw) {
+            let _ = try std.sys.Fs.write(bak, raw)
+        }
+    }
+}
+
+pub fn wire_codex_client(path: str, command: str) -> WireOutcome needs { std.sys.Fs } {
+    let src = if std.sys.Fs.exists(path) ?? false {
+        std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => return WireOutcome { status: "failed", reason: "could not read file" }
+            std.Malformed { .. } => return WireOutcome { status: "refused", reason: "not UTF-8" }
+        }
+    } else {
+        ""
+    }
+    match merge_codex_config(src, command) {
+        .Err(reason) => WireOutcome { status: "refused", reason: move reason }
+        .Ok((text, changed)) => {
+            if !changed { return WireOutcome { status: "unchanged", reason: "" } }
+            backup_codex_once(path)
+            if (try std.path.parent(path)) is .Ok(par) && !par.is_empty() {
+                let _ = try std.sys.Fs.make_dir_all(par)
+            }
+            std.sys.write_text(path, text) catch {
+                std.sys.IoError { .. } => return WireOutcome { status: "failed", reason: "could not write file" }
+            }
+            WireOutcome { status: "added", reason: "" }
+        }
+    }
+}
+
+pub fn unwire_codex_client(path: str) -> WireOutcome needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return WireOutcome { status: "unchanged", reason: "" } }
+    let src = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return WireOutcome { status: "failed", reason: "could not read file" }
+        std.Malformed { .. } => return WireOutcome { status: "refused", reason: "not UTF-8" }
+    }
+    match remove_codex_config(src) {
+        .Err(reason) => WireOutcome { status: "refused", reason: move reason }
+        .Ok((text, changed)) => {
+            if !changed { return WireOutcome { status: "unchanged", reason: "" } }
+            backup_codex_once(path)
+            std.sys.write_text(path, text) catch {
+                std.sys.IoError { .. } => return WireOutcome { status: "failed", reason: "could not write file" }
+            }
+            WireOutcome { status: "added", reason: "" }
+        }
+    }
+}
+
+pub fn clean_dead_mcp_configs() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let h = home_dir()
+    let cands: Vec<str> = [
+        std.path.join(std.path.join(h, ".claude"), ".mcp.json"),
+        std.path.join(std.path.join(h, ".cursor"), ".mcp.json"),
+        std.path.join(std.path.join(h, ".codex"), ".mcp.json"),
+    ]
+    let removed: Vec<str> = []
+    for p in cands {
+        if !(std.sys.Fs.exists(p) ?? false) { continue }
+        let raw = std.sys.Fs.read_text(p) catch {
+            std.sys.IoError { .. } => continue
+            std.Malformed { .. } => continue
+        }
+        let Ok(root) = json_value_map_parse(raw) else { continue }
+        if root.len() != 1 { continue }
+        let .Some(ms) = root.get_view("mcpServers") else { continue }
+        let Ok(servers) = json_value_map_parse(ms.encode()) else { continue }
+        if servers.len() == 1 && servers.contains("sessions") {
+            if (try std.sys.Fs.remove(p)) is .Ok(_) { removed.push(p.clone()) }
+        }
+    }
+    move removed
+}
+
+// ——— Claude Code SessionStart hook (src/hooks.ts) ———
+
+priv fn claude_settings_path() -> str needs { std.sys.Env } {
+    let dir = match std.sys.Env.var("SESSIONS_CLAUDE_CONFIG_DIR") {
+        .Some(v) if !v.is_empty() => move v
+        _ => std.path.join(home_dir(), ".claude")
+    }
+    std.path.join(dir, "settings.json")
+}
+
+priv fn is_our_hook_group(v: std.json.Value) -> bool {
+    let .Some(hs) = v.get_view("hooks") else { return false }
+    if !hs.is_array() { return false }
+    let i: u64 = 0
+    while i < hs.len() {
+        if hs.at_view(i) is .Some(h) {
+            let t = match h.get_view("type") { .Some(tv) => tv.as_str() ?? "", .None => "" }
+            let cmd = match h.get_view("command") { .Some(cv) => cv.as_str() ?? "", .None => "" }
+            if t == "command" && cmd == HOOK_CMD { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn enable_claude_session_hook() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let path = claude_settings_path()
+    let root: Map<str, std.json.Value> = Map.new()
+    if std.sys.Fs.exists(path) ?? false {
+        let raw = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => return false
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("settings file unparseable, leaving it untouched: $path"); return false }
+        }
+        match json_value_map_parse(raw) {
+            .Ok(m) => { root = move m }
+            .Err(_) => { std.sys.Stdio.eprintln("settings file unparseable, leaving it untouched: $path"); return false }
+        }
+    }
+    let hooks_map: Map<str, std.json.Value> = match root.get_view("hooks") {
+        .Some(hv) if hv.is_object() => match json_value_map_parse(hv.encode()) {
+            .Ok(m) => move m
+            .Err(_) => Map.new()
+        }
+        _ => Map.new()
+    }
+    let existing: Vec<std.json.Value> = []
+    if hooks_map.get_view("SessionStart") is .Some(ss) && ss.is_array() {
+        let i: u64 = 0
+        while i < ss.len() {
+            if ss.at_view(i) is .Some(elem) {
+                if is_our_hook_group(elem) { return false }
+                if (try std.json.Value.parse(elem.encode())) is .Ok(ev) { existing.push(move ev) }
+            }
+            i += 1
+        }
+    }
+    let entry_json = "{\"hooks\":[{\"type\":\"command\",\"command\":\"$HOOK_CMD\",\"timeout\":$HOOK_TIMEOUT_MS}]}"
+    if (try std.json.Value.parse(entry_json)) is .Ok(ev) { existing.push(move ev) }
+    if (try std.json.Value.parse(std.json.encode(existing))) is .Ok(arr_v) {
+        hooks_map.insert("SessionStart", move arr_v)
+    }
+    if (try std.json.Value.parse(std.json.encode(hooks_map))) is .Ok(hm_v) {
+        root.insert("hooks", move hm_v)
+    }
+    if (try std.path.parent(path)) is .Ok(par) && !par.is_empty() {
+        let _ = try std.sys.Fs.make_dir_all(par)
+    }
+    let pretty = std.json.format_pretty(std.json.encode(root)) ?? std.json.encode(root)
+    let _ = try std.sys.write_text(path, "$pretty\n")
+    true
+}
+
+pub fn disable_claude_session_hook() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let path = claude_settings_path()
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return false
+        std.Malformed { .. } => return false
+    }
+    let Ok(root) = json_value_map_parse(raw) else { return false }
+    let .Some(hv) = root.get_view("hooks") else { return false }
+    if !hv.is_object() { return false }
+    let Ok(hooks_map) = json_value_map_parse(hv.encode()) else { return false }
+    let .Some(ss) = hooks_map.get_view("SessionStart") else { return false }
+    if !ss.is_array() { return false }
+
+    let kept: Vec<std.json.Value> = []
+    let removed_any = false
+    let i: u64 = 0
+    while i < ss.len() {
+        if ss.at_view(i) is .Some(elem) {
+            if is_our_hook_group(elem) {
+                removed_any = true
+            } else if (try std.json.Value.parse(elem.encode())) is .Ok(ev) {
+                kept.push(move ev)
+            }
+        }
+        i += 1
+    }
+    if !removed_any { return false }
+    if kept.is_empty() {
+        let _ = hooks_map.remove("SessionStart")
+    } else if (try std.json.Value.parse(std.json.encode(kept))) is .Ok(arr_v) {
+        hooks_map.insert("SessionStart", move arr_v)
+    }
+    if (try std.json.Value.parse(std.json.encode(hooks_map))) is .Ok(hm_v) {
+        root.insert("hooks", move hm_v)
+    }
+    let pretty = std.json.format_pretty(std.json.encode(root)) ?? std.json.encode(root)
+    let _ = try std.sys.write_text(path, "$pretty\n")
+    true
+}
+
+// ——— Plugin install, Pi skills, setup / uninstall / cleanup (src/setup.ts) ———
+
+priv fn plugin_dest_dir() -> str needs { std.sys.Env } {
+    std.path.join(data_dir(), "plugin")
+}
+
+priv fn pi_skills_dir() -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(std.path.join(home_dir(), ".pi"), "agent"), "skills")
+}
+
+priv fn sessions_bin_command() -> str needs { Sqlite, std.sys.Env, std.sys.Fs } {
+    if std.sys.which("sessions", std.sys.WhichMode.AllowScripts) is .Some(p) && !p.is_empty() {
+        return move p
+    }
+    self_executable_path()
+}
+
+priv fn install_embedded_plugin(cmd_path: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dest_root = plugin_dest_dir()
+    let _ = try std.sys.Fs.make_dir_all(dest_root)
+    for f in embedded_plugin_files() {
+        let out_p = std.path.join(dest_root, f.rel_path)
+        if (try std.path.parent(out_p)) is .Ok(par) && !par.is_empty() {
+            let _ = try std.sys.Fs.make_dir_all(par)
+        }
+        let body = if f.rel_path == ".mcp.json" {
+            "{\n  \"mcpServers\": {\n    \"sessions\": {\n      \"command\": ${std.json.encode(cmd_path)},\n      \"args\": [\"--mcp\"]\n    }\n  }\n}\n"
+        } else {
+            f.content.clone()
+        }
+        if (try std.sys.write_text(out_p, body)) is .Err(_) { return false }
+    }
+    let mp_dir = std.path.join(data_dir(), ".claude-plugin")
+    let _ = try std.sys.Fs.make_dir_all(mp_dir)
+    let mp_json = "{\n  \"name\": \"sessions\",\n  \"owner\": { \"name\": \"Nick Nisi\", \"email\": \"nick@nisi.org\" },\n  \"metadata\": { \"description\": \"Skills for summarizing and recalling AI coding sessions\", \"version\": \"$VERSION\" },\n  \"plugins\": [{ \"name\": \"sessions\", \"source\": \"./plugin\", \"description\": \"Weekly summaries, standups, recall, and metrics for AI coding sessions.\" }]\n}\n"
+    let _ = try std.sys.write_text(std.path.join(mp_dir, "marketplace.json"), mp_json)
+    true
+}
+
+priv fn link_pi_skills_all() -> (u64, u64, Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let p_skills = std.path.join(plugin_dest_dir(), "skills")
+    let dst_dir = pi_skills_dir()
+    let entries = std.sys.Fs.list(p_skills) catch { std.sys.IoError { .. } => return (0, 0, []) }
+    let _ = try std.sys.Fs.make_dir_all(dst_dir)
+    let linked: u64 = 0
+    let unchanged: u64 = 0
+    let refused: Vec<str> = []
+    for e in entries {
+        if !(e.kind is .Dir) { continue }
+        let src = std.path.join(p_skills, e.name)
+        let dst = std.path.join(dst_dir, e.name)
+        if std.sys.Fs.exists(dst) ?? false {
+            let rl = std.sys.command("readlink")
+            std.sys.arg(mut rl, dst)
+            let rl_out: Option<std.sys.Output> = try std.sys.Process.run(rl)
+            let target = match rl_out {
+                .Some(o) => o.stdout.trim()
+                .None => ""
+            }
+            if target == src { unchanged += 1 } else { refused.push(e.name.clone()) }
+        } else {
+            let ln = std.sys.command("ln")
+            std.sys.arg(mut ln, "-s")
+            std.sys.arg(mut ln, src)
+            std.sys.arg(mut ln, dst)
+            let _: Option<std.sys.Output> = try std.sys.Process.run(ln)
+            linked += 1
+        }
+    }
+    (linked, unchanged, move refused)
+}
+
+priv fn unlink_pi_skills_all() -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let p_skills = std.path.join(plugin_dest_dir(), "skills")
+    let dst_dir = pi_skills_dir()
+    let entries = std.sys.Fs.list(dst_dir) catch { std.sys.IoError { .. } => return 0 }
+    let removed: u64 = 0
+    for e in entries {
+        let dst = std.path.join(dst_dir, e.name)
+        let rl = std.sys.command("readlink")
+        std.sys.arg(mut rl, dst)
+        let rl_out: Option<std.sys.Output> = try std.sys.Process.run(rl)
+        let target = match rl_out {
+            .Some(o) => o.stdout.trim()
+            .None => ""
+        }
+        if target.starts_with("$p_skills/") {
+            if (try std.sys.Fs.remove(dst)) is .Ok(_) { removed += 1 }
+        }
+    }
+    removed
+}
+
+priv fn run_claude_plugins(args: [str]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("claude")
+    std.sys.arg(mut cmd, "plugins")
+    for a in args { std.sys.arg(mut cmd, a) }
+    let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    res.is_some()
+}
+
+priv fn remove_dir_recursive(path: str) needs { std.sys.Fs, std.sys.Process } {
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    let cmd = std.sys.command("rm")
+    std.sys.arg(mut cmd, "-rf")
+    std.sys.arg(mut cmd, path)
+    let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+}
+
+pub fn run_setup_cli(argv: [str]) -> u8 needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let hooks_flag = false
+    for a in argv {
+        if a == "--hooks" { hooks_flag = true }
+        else if a == "-h" || a == "--help" {
+            std.sys.Stdio.eprintln("usage: sessions setup [--hooks]")
+            return 0
+        }
+    }
+    let c = default_colors(false)
+    std.sys.Stdio.eprintln("\n${c.bold}sessions setup${c.reset}\n")
+
+    let cmd_path = sessions_bin_command()
+    if install_embedded_plugin(cmd_path) {
+        std.sys.Stdio.eprintln("  ${c.green}✓${c.reset} Plugin installed to ${c.dim}${plugin_dest_dir()}${c.reset}")
+    } else {
+        std.sys.Stdio.eprintln("  ${c.red}✗${c.reset} Failed to install plugin to ${plugin_dest_dir()}")
+        return 1
+    }
+
+    for dp in clean_dead_mcp_configs() {
+        std.sys.Stdio.eprintln("  ${c.green}✓${c.reset} Removed dead config ${c.dim}$dp${c.reset}")
+    }
+
+    let clients = detect_mcp_clients()
+    let detected: Vec<McpClientInfo> = []
+    for cl in clients {
+        if cl.detected {
+            detected.push(McpClientInfo {
+                id: cl.id.clone(), name: cl.name.clone(), detected: true, config_path: cl.config_path.clone(),
+            })
+        }
+    }
+    if detected.is_empty() {
+        std.sys.Stdio.eprintln("\n  ${c.dim}No AI tools detected. Install Claude Code, Cursor, Codex, or Pi first.${c.reset}\n")
+        return 0
+    }
+
+    let claude_found = false
+    for tool in detected {
+        if !tool.config_path.is_empty() {
+            let res = if tool.id == "codex" {
+                wire_codex_client(tool.config_path, cmd_path)
+            } else {
+                wire_json_client(tool.config_path, tool.id, cmd_path)
+            }
+            if res.status == "added" {
+                std.sys.Stdio.eprintln("  ${c.green}✓${c.reset} MCP server added to ${c.dim}${tool.name}${c.reset} ${c.dim}(${tool.config_path})${c.reset}")
+            } else if res.status == "unchanged" {
+                std.sys.Stdio.eprintln("  ${c.dim}ℹ${c.reset} MCP server already configured for ${c.dim}${tool.name}${c.reset}")
+            } else if res.status == "refused" {
+                std.sys.Stdio.eprintln("  ${c.yellow}!${c.reset} Left ${c.dim}${tool.config_path}${c.reset} alone - ${res.reason}")
+                if tool.id == "codex" {
+                    std.sys.Stdio.eprintln("  ${c.dim}  Add this yourself:${c.reset}")
+                    for l in codex_manual_block(cmd_path).lines() {
+                        std.sys.Stdio.eprintln("  ${c.dim}    $l${c.reset}")
+                    }
+                }
+            } else {
+                std.sys.Stdio.eprintln("  ${c.red}✗${c.reset} Failed to configure MCP for ${tool.name} - ${res.reason}")
+            }
+        }
+        if tool.id == "claude" {
+            claude_found = true
+            let mp = run_claude_plugins(["marketplace", "add", data_dir()])
+            let inst = run_claude_plugins(["install", "sessions@sessions"])
+            if mp { std.sys.Stdio.eprintln("  ${c.green}✓${c.reset} Marketplace added to ${c.dim}Claude Code${c.reset}") }
+            else { std.sys.Stdio.eprintln("  ${c.dim}ℹ${c.reset} Marketplace already registered with ${c.dim}Claude Code${c.reset}") }
+            if inst { std.sys.Stdio.eprintln("  ${c.green}✓${c.reset} Plugin installed in ${c.dim}Claude Code${c.reset}") }
+            else { std.sys.Stdio.eprintln("  ${c.dim}ℹ${c.reset} Plugin already installed in ${c.dim}Claude Code${c.reset}") }
+        }
+        if tool.id == "pi" {
+            let (linked, unchanged, refused) = link_pi_skills_all()
+            if linked > 0 {
+                let pl = if linked == 1 { "" } else { "s" }
+                std.sys.Stdio.eprintln("  ${c.green}✓${c.reset} $linked skill$pl linked into ${c.dim}Pi${c.reset} ${c.dim}(${pi_skills_dir()})${c.reset}")
+            } else if unchanged > 0 && refused.is_empty() {
+                std.sys.Stdio.eprintln("  ${c.dim}ℹ${c.reset} Skills already linked for ${c.dim}Pi${c.reset}")
+            }
+            for r in refused {
+                std.sys.Stdio.eprintln("  ${c.yellow}!${c.reset} Left ${c.dim}${std.path.join(pi_skills_dir(), r)}${c.reset} alone - not a sessions link")
+            }
+        }
+    }
+
+    if claude_found && hooks_flag {
+        if enable_claude_session_hook() {
+            std.sys.Stdio.eprintln("  ${c.green}✓${c.reset} SessionStart auto-injection enabled for ${c.dim}Claude Code${c.reset}")
+        } else {
+            std.sys.Stdio.eprintln("  ${c.dim}ℹ${c.reset} SessionStart auto-injection already enabled for ${c.dim}Claude Code${c.reset}")
+        }
+    }
+    0
+}
+
+pub fn run_uninstall_cli() -> u8 needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let c = default_colors(false)
+    std.sys.Stdio.eprintln("\n${c.bold}sessions uninstall${c.reset}\n")
+    for dp in clean_dead_mcp_configs() {
+        std.sys.Stdio.eprintln("  ${c.green}✓${c.reset} Removed dead config ${c.dim}$dp${c.reset}")
+    }
+    for tool in detect_mcp_clients() {
+        if !tool.detected { continue }
+        if !tool.config_path.is_empty() {
+            let res = if tool.id == "codex" {
+                unwire_codex_client(tool.config_path)
+            } else {
+                unwire_json_client(tool.config_path)
+            }
+            if res.status == "added" {
+                std.sys.Stdio.eprintln("  ${c.green}✓${c.reset} Removed MCP config from ${c.dim}${tool.name}${c.reset}")
+            } else if res.status == "refused" || res.status == "failed" {
+                std.sys.Stdio.eprintln("  ${c.yellow}!${c.reset} Left ${c.dim}${tool.config_path}${c.reset} alone - ${res.reason}")
+            }
+        }
+        if tool.id == "claude" {
+            let _ = run_claude_plugins(["uninstall", "sessions@sessions"])
+            let _ = run_claude_plugins(["marketplace", "remove", "sessions"])
+            std.sys.Stdio.eprintln("  ${c.green}✓${c.reset} Removed plugin from ${c.dim}Claude Code${c.reset}")
+            if disable_claude_session_hook() {
+                std.sys.Stdio.eprintln("  ${c.green}✓${c.reset} Removed SessionStart auto-injection from ${c.dim}Claude Code${c.reset}")
+            }
+        }
+        if tool.id == "pi" {
+            let rem = unlink_pi_skills_all()
+            if rem > 0 {
+                let pl = if rem == 1 { "" } else { "s" }
+                std.sys.Stdio.eprintln("  ${c.green}✓${c.reset} Removed $rem skill link$pl from ${c.dim}Pi${c.reset}")
+            }
+        }
+    }
+    // Only remove installer-owned subdirs (NEVER memory.db or archive/).
+    for owned in [plugin_dest_dir(), std.path.join(data_dir(), ".claude-plugin")] {
+        if std.sys.Fs.exists(owned) ?? false {
+            remove_dir_recursive(owned)
+            std.sys.Stdio.eprintln("  ${c.green}✓${c.reset} Removed ${c.dim}$owned${c.reset}")
+        }
+    }
+    std.sys.Stdio.eprintln("\n  ${c.dim}Done. Plugin and MCP config removed.${c.reset}\n")
+    0
+}

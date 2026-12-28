@@ -90,7 +90,7 @@ priv fn expand_dir_glob_rec(base: str, segs: [str], idx: u64, mut out: Vec<str>)
     }
 }
 
-priv fn pi_extra_dirs() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+pub fn pi_extra_dirs() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let raw = match std.sys.Env.var("SESSIONS_PI_EXTRA_DIRS") {
         .Some(v) if !v.is_empty() => move v
         _ => return []
@@ -497,7 +497,15 @@ pub fn refresh_index_db(db: Db, include_plugins: bool) -> IndexResult needs { Sq
     }
 
     // Determine pruned paths (preserving OpenCode, vault-archived, and failed plugin sessions).
-    let vault_paths = load_vault_paths()
+    let adir = archive_dir()
+    let vault_manifest = load_vault_manifest(adir)
+    let vault_dirty = false
+    let vault_paths: Set<str> = Set.new()
+    for vp_key in vault_manifest.keys_view() {
+        if vault_manifest.get_view(vp_key) is .Some(ve) && (std.sys.Fs.exists(ve.vault_path) ?? false) {
+            let _ = vault_paths.insert(vp_key.clone())
+        }
+    }
     let to_prune: Vec<str> = []
     for fp in existing.keys_view() {
         if live_paths.contains(fp) || vault_paths.contains(fp) { continue }
@@ -779,6 +787,11 @@ pub fn refresh_index_db(db: Db, include_plugins: bool) -> IndexResult needs { Sq
                         let _ = st_ins_mcjk.step()?
                     }
                 }
+                if !ch.is_plugin {
+                    if archive_file_to_vault(ch.path, ch.tool, ex.cwd, sid, ch.mtime_ms, ch.size, raw_final.view_of(), mut vault_manifest, adir) {
+                        vault_dirty = true
+                    }
+                }
                 updated += 1
             }
         }
@@ -795,5 +808,9 @@ pub fn refresh_index_db(db: Db, include_plugins: bool) -> IndexResult needs { Sq
     }
 
     db.exec("COMMIT")?
+    if vault_dirty {
+        save_vault_manifest(adir, vault_manifest)
+    }
+    embed_missing_vectors(db)
     IndexResult { total, updated, pruned: to_prune.len() }
 }
