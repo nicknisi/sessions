@@ -11,8 +11,9 @@
   "scripts": {
     "dev": "bun run index.ts",
     "generate-plugin-embed": "bun scripts/generate-plugin-embed.ts",
+    "generate-html-embed": "bun scripts/generate-html-embed.ts",
     "generate-pricing-embed": "bun scripts/generate-pricing-embed.ts",
-    "build": "bun run generate-plugin-embed && bun run generate-pricing-embed && bun build --compile --minify index.ts --outfile dist/sessions",
+    "build": "bun run generate-plugin-embed && bun run generate-html-embed && bun run generate-pricing-embed && bun build --compile --minify index.ts --outfile dist/sessions",
     "lint": "oxlint",
     "format": "oxfmt . '!plugin/**/plugin.json'",
     "format:check": "oxfmt --check . '!plugin/**/plugin.json'",

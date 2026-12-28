@@ -295,7 +295,7 @@ describe('sessions-blood drop-in replacement acceptance suite', () => {
     expect(wBlood.models).toEqual(wBun.models);
   });
 
-  test('T6: generated report.html and wrapped.html have valid JS and stealth redaction', () => {
+  test('T6: generated report.html, wrapped.html, and report --format card match 1:1 TS output', () => {
     const subRoot = join(tmpRoot, 't6');
     const env = makeTempEnv(subRoot);
     seedFixtureTranscript(env, subRoot);
@@ -303,17 +303,19 @@ describe('sessions-blood drop-in replacement acceptance suite', () => {
     const repHtml = join(subRoot, 'report.html');
     const wrapHtml = join(subRoot, 'wrapped.html');
     expect(
-      runCmd([BLOOD_BIN, 'report', '--this-year', '--format', 'html', '--out', repHtml, '--offline'], env).code,
+      runCmd([BLOOD_BIN, 'report', '--this-year', '--format', 'html', '--out', repHtml, '--offline', '--no-open'], env)
+        .code,
     ).toBe(0);
     expect(
       runCmd([BLOOD_BIN, 'wrapped', '--year', '2026', '--offline', '--no-roast', '--stealth', '--out', wrapHtml], env)
         .code,
     ).toBe(0);
 
-    for (const p of [repHtml, wrapHtml]) {
-      const html = readFileSync(p, 'utf8');
+    // Execute the embedded 1:1 TS renderers inside Blood's generated HTML files and verify the full rendered DOM HTML
+    const evalEmbedded = (htmlPath: string): string => {
+      const html = readFileSync(htmlPath, 'utf8');
       const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
-      expect(scripts.length).toBeGreaterThan(0);
+      expect(scripts.length).toBeGreaterThanOrEqual(2);
       for (const m of scripts) {
         const check = Bun.spawnSync(['bun', '-e', 'new Function(await Bun.stdin.text());'], {
           stdin: Buffer.from(m[1] ?? ''),
@@ -322,15 +324,37 @@ describe('sessions-blood drop-in replacement acceptance suite', () => {
         });
         expect(check.exitCode).toBe(0);
       }
-    }
-    // Report must include the 52-week heatmap & model mix sections
-    const repContent = readFileSync(repHtml, 'utf8');
-    expect(repContent).toContain('heat-chart');
-    expect(repContent).toContain('mix-chart');
+      const runner = [
+        'let rendered = "";',
+        'const document = { open() {}, write(s) { rendered += s; }, close() {} };',
+        scripts[0]![1] ?? '',
+        scripts[1]![1] ?? '',
+        'process.stdout.write(rendered);',
+      ].join('\n');
+      const res = Bun.spawnSync(['bun', '-e', runner], { stdout: 'pipe', stderr: 'pipe' });
+      expect(res.exitCode).toBe(0);
+      return Buffer.from(res.stdout).toString('utf8');
+    };
 
-    // Wrapped stealth script must mask private repo/file names on render
-    const wrapContent = readFileSync(wrapHtml, 'utf8');
-    expect(wrapContent).toContain('maskText');
+    const renderedReport = evalEmbedded(repHtml);
+    expect(renderedReport).toContain('AI Usage Report');
+    expect(renderedReport).toContain('class="heat"');
+    expect(renderedReport).toContain('id="share"');
+    expect(renderedReport).toContain('sessions usage report');
+
+    const renderedWrapped = evalEmbedded(wrapHtml);
+    expect(renderedWrapped).toContain('wrapped');
+    expect(renderedWrapped).toContain('--a-dark:');
+    expect(renderedWrapped).toContain('id="cover"');
+    expect(renderedWrapped).toContain('id="credits"');
+
+    // Boxed terminal summary card (--format card) renders a closed rounded box
+    const cardRes = runCmd([BLOOD_BIN, 'report', '--this-year', '--format', 'card', '--offline'], env);
+    expect(cardRes.code).toBe(0);
+    const cardLines = cardRes.stdout.trimEnd().split('\n');
+    expect(cardLines[0]?.startsWith('╭')).toBe(true);
+    expect(cardLines.at(-1)?.startsWith('╰')).toBe(true);
+    expect(cardRes.stdout).toContain('SESSIONS REPORT');
   });
 
   test('T7: CI, release pipeline, and codegen scripts target Blood across all platforms', () => {

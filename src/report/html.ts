@@ -457,6 +457,13 @@ svg{display:block;}
 svg rect,svg line{transition:opacity .15s ease-out;}
 svg rect:hover,svg line:hover{opacity:.72;}
 .heat text{font-size:9px;font-family:var(--mono);letter-spacing:.08em;fill:var(--ink-3);}
+.rhythm-short{display:flex;align-items:center;justify-content:space-between;gap:28px;flex-wrap:wrap;}
+.rhythm-short .heat{width:auto;flex:0 0 auto;}
+.rhythm-meta{flex:1 1 280px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 24px;padding:16px 20px;border:1px solid var(--line);border-radius:12px;background:var(--surface);}
+.rhythm-meta .rm-v{font-size:22px;font-weight:700;letter-spacing:-.02em;font-variant-numeric:tabular-nums;color:var(--ink);}
+.rhythm-meta .rm-l{font-family:var(--mono);font-size:9.5px;text-transform:uppercase;letter-spacing:.14em;color:var(--ink-3);margin-top:4px;}
+.rhythm-legend{grid-column:1/-1;display:flex;align-items:center;gap:6px;padding-top:12px;border-top:1px solid var(--line-soft);font-family:var(--mono);font-size:9.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--ink-3);}
+.rhythm-legend .sw{width:12px;height:12px;border-radius:3px;display:inline-block;}
 .axis{display:flex;justify-content:space-between;font-family:var(--mono);font-size:9.5px;color:var(--ink-3);margin-top:8px;letter-spacing:.06em;text-transform:uppercase;}
 .axis.days span{flex:1;text-align:center;}
 .clock{display:flex;align-items:center;gap:20px;flex-wrap:wrap;}
@@ -1090,9 +1097,52 @@ ${rate(change, `change vs prior ${burn.periodDays}d`, GLOSSARY.burn)}
 }
 
 function rhythmSection(cols: HeatColumn[], activeDays: number): string {
-  return `<div class="card deck">
+  if (cols.length >= 16) {
+    return `<div class="card deck">
 ${h2('Rhythm', GLOSSARY.rhythm, `spend per day · ${fmtInt(activeDays)} active days`)}
 ${heatmap(cols)}
+</div>`;
+  }
+  const activeCosts: { date: string; cost: number }[] = [];
+  let totalDays = 0;
+  for (const c of cols) {
+    for (let i = 0; i < c.levels.length; i++) {
+      if (c.levels[i]! < 0) continue;
+      totalDays++;
+      const cost = c.costs[i] ?? 0;
+      if (cost > 0) activeCosts.push({ date: c.dates[i] ?? '', cost });
+    }
+  }
+  const peak = activeCosts.reduce<{ date: string; cost: number } | null>(
+    (best, cur) => (!best || cur.cost > best.cost ? cur : best),
+    null,
+  );
+  const totalSpend = activeCosts.reduce((acc, x) => acc + x.cost, 0);
+  const avgActive = activeCosts.length > 0 ? totalSpend / activeCosts.length : 0;
+  const quietDays = Math.max(0, totalDays - activeDays);
+  const pitch = HEAT_CELL + HEAT_GAP;
+  const fixedW = Math.max(pitch, cols.length * pitch - HEAT_GAP);
+  const fixedH = 18 + 7 * pitch - HEAT_GAP;
+  const scale = cols.length <= 6 ? 1.45 : 1.2;
+  const compactSvg = heatmap(cols).replace(
+    `width="100%" height="${fixedH}"`,
+    `width="${f(fixedW * scale)}" height="${f(fixedH * scale)}"`,
+  );
+  const swatches = [0, 1, 2, 3, 4]
+    .map((lvl) => `<span class="sw" style="background:var(--c-heat-${lvl})"></span>`)
+    .join('');
+  return `<div class="card deck">
+${h2('Rhythm', GLOSSARY.rhythm, `spend per day · ${fmtInt(activeDays)} active days`)}
+<div class="rhythm-short">
+${compactSvg}
+<div class="rhythm-meta">
+<div><div class="rm-v">${esc(fmtUSD(avgActive))}</div><div class="rm-l">avg per active day</div></div>
+<div><div class="rm-v">${esc(peak ? fmtUSD(peak.cost) : '$0.00')}</div><div class="rm-l">${esc(peak && peak.date ? `peak · ${shortDate(peak.date)}` : 'peak day')}</div></div>
+<div><div class="rm-v">${esc(fmtInt(activeDays))} / ${esc(fmtInt(totalDays))}</div><div class="rm-l">active days</div></div>
+<div><div class="rm-v">${esc(fmtInt(quietDays))}</div><div class="rm-l">quiet days</div></div>
+<div class="rhythm-legend"><span>less</span>${swatches}<span>more</span></div>
+</div>
+</div>
 </div>`;
 }
 
@@ -1145,12 +1195,20 @@ function breakdownSection(data: UsageReport): string {
       tip: `${fmtTokens(t.tokens)} tokens · ${fmtInt(t.sessions)} sessions`,
     })),
   );
+  const topModels = data.byModel.slice(0, 6);
+  const modelLabelCounts = new Map<string, number>();
+  for (const m of topModels) modelLabelCounts.set(m.label, (modelLabelCounts.get(m.label) ?? 0) + 1);
   const byModel = barList(
-    data.byModel.slice(0, 6).map((m: ModelBreakdown) => ({
-      name: m.label,
-      value: m.costUSD,
-      tip: `${fmtTokens(m.tokens)} tokens · ${fmtInt(m.messages)} msgs`,
-    })),
+    topModels.map((m: ModelBreakdown) => {
+      const dup = (modelLabelCounts.get(m.label) ?? 0) > 1;
+      const qualifier = m.provider || m.tool;
+      const name = dup && qualifier ? `${m.label} (${qualifier})` : m.label;
+      return {
+        name,
+        value: m.costUSD,
+        tip: `${m.provider ? `${m.provider} · ` : ''}${fmtTokens(m.tokens)} tokens · ${fmtInt(m.messages)} msgs`,
+      };
+    }),
   );
   const byProject = barList(
     data.byProject.slice(0, 8).map((p: ProjectBreakdown) => ({

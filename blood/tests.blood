@@ -1074,3 +1074,42 @@ test "vault manifest fast/fallback decode, cache reuse, and refresh interval env
         }
     }
 }
+
+test "report terminal card and 1:1 html renderers produce closed box and valid embedded renderers" {
+    provide { std.sys.Host } {
+        provide { Sqlite } {
+            let pe = PricingEngine.new()
+            let evs: Vec<UsageEvent> = [
+                UsageEvent {
+                    tool: "claude-code",
+                    provider: "anthropic",
+                    model: "claude-opus-4-6",
+                    timestamp: "2026-06-01T14:30:00.000Z",
+                    session_id: "s1",
+                    project_path: .Some("/Users/x/Developer/sessions"),
+                    tokens: UsageTokens { input: 50000, output: 10000, cache_read: 2000000, cache_write: 5000 },
+                },
+            ]
+            let rep = build_usage_report(evs.view_of(), .None, .Some("2026-06-01"), .Some("2026-06-02"), .None, "UTC", "2026-06-03T00:00:00.000Z", mut pe)
+            let card = render_report_terminal_card(rep, false)
+            let lines: Vec<str> = []
+            for l in card.split("\n") {
+                if !l.is_empty() { lines.push(l.clone()) }
+            }
+            assert lines.len() >= 6
+            assert lines[0].starts_with("╭") && lines[0].ends_with("╮")
+            assert lines[lines.len() - 1].starts_with("╰") && lines[lines.len() - 1].ends_with("╯")
+            let expected_w: u64 = 0
+            for _ in lines[0].chars() { expected_w += 1 }
+            for l in lines {
+                let lw: u64 = 0
+                for _ in l.chars() { lw += 1 }
+                assert lw == expected_w
+            }
+            assert card.contains("SESSIONS REPORT")
+            assert card.contains("cache hit")
+            let html = render_report_html(rep)
+            assert html.contains("__sessionsRenderReport")
+        }
+    }
+}

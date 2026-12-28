@@ -77,13 +77,17 @@ function indexInBackground(): void {
 
 if (command === 'report') {
   const { parseReportArgs, runReport } = await import('./src/report/index.ts');
+  const { renderReportTerminalCard } = await import('./src/report/terminal.ts');
   const opts = parseReportArgs(Bun.argv.slice(3));
   const res = await runReport(opts);
+  if (!opts.stdout && opts.format !== 'text' && opts.format !== 'card' && process.stderr.isTTY) {
+    process.stderr.write(renderReportTerminalCard(res.report, !process.env['NO_COLOR']));
+  }
   if (!opts.stdout) {
     if (res.jsonPath) process.stderr.write(`wrote ${res.jsonPath}\n`);
     if (res.htmlPath) process.stderr.write(`wrote ${res.htmlPath}\n`);
   }
-  if (res.htmlPath && !opts.out && !opts.stdout) {
+  if (res.htmlPath && !opts.out && !opts.stdout && !opts.noOpen) {
     openInBrowser(res.htmlPath);
   }
   indexInBackground();

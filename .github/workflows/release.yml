@@ -58,8 +58,8 @@ jobs:
         with:
           bun-version: '1.3.13'
 
-      - name: Regenerate embedded plugin files
-        run: bun scripts/generate-plugin-embed.ts
+      - name: Regenerate embedded plugin and HTML files
+        run: bun scripts/generate-plugin-embed.ts && bun scripts/generate-html-embed.ts
 
       - name: Set up MSVC environment
         if: runner.os == 'Windows'

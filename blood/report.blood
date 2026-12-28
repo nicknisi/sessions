@@ -1477,6 +1477,171 @@ pub fn render_report_text(r: UsageReportOut) -> str {
 
 // ——— `sessions report` CLI entry point ———
 
+priv const REPORT_CARD_INNER: u64 = 56
+
+priv fn clip_card_str(s: str, max_chars: u64) -> str {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    if n <= max_chars { return s.clone() }
+    if max_chars <= 1 { return "…" }
+    let out = std.bytes.Bytes.new()
+    let keep = max_chars - 1
+    let idx: u64 = 0
+    let off: u64 = 0
+    while off < s.len() && idx < keep {
+        let dec = std.text.decode_char(s, off)
+        out.push_bytes(std.bytes.of_str(s).view_of()[off..(off + dec.len)])
+        off += dec.len
+        idx += 1
+    }
+    out.push_str("…")
+    out.to_str() ?? s.clone()
+}
+
+priv fn card_char_width(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+priv fn report_daily_sparkline(daily: [DailyEntryOut], max_cols: u64) -> str {
+    if daily.len() == 0 { return "" }
+    let by_cost = for d in daily { if d.cost_usd > 0.0 { break true } } else { false }
+    let start: u64 = if daily.len() > max_cols { daily.len() - max_cols } else { 0 }
+    let peak: f64 = 0.000000001
+    let i = start
+    while i < daily.len() {
+        let v = if by_cost { daily[i].cost_usd } else { daily[i].messages.to_f64() }
+        if v > peak { peak = v }
+        i += 1
+    }
+    let sparks = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    let out = ""
+    let j = start
+    while j < daily.len() {
+        let v = if by_cost { daily[j].cost_usd } else { daily[j].messages.to_f64() }
+        if v <= 0.0 {
+            out.push(" ")
+        } else {
+            let idx_i = ((v / peak) * 7.999).to_i64()
+            let idx: u64 = if idx_i < 0 { 0 } else if idx_i > 7 { 7 } else { idx_i.to_u64() }
+            out.push(sparks[idx])
+        }
+        j += 1
+    }
+    move out
+}
+
+pub fn render_report_terminal_card(r: UsageReportOut, use_color: bool) -> str {
+    let purple = if use_color { "\x1b[38;5;141m" } else { "" }
+    let gray = if use_color { "\x1b[90m" } else { "" }
+    let bold = if use_color { "\x1b[1m" } else { "" }
+    let reset = if use_color { "\x1b[0m" } else { "" }
+
+    let rows: Vec<(u64, str)> = []
+    let brand = "SESSIONS REPORT"
+    let period = if r.period.from == r.period.to {
+        r.period.from.clone()
+    } else if r.period.from.len() >= 4 && r.period.to.len() >= 10 && r.period.from[0..4] == r.period.to[0..4] {
+        "${r.period.from} → ${r.period.to[5..r.period.to.len()]}"
+    } else {
+        "${r.period.from} → ${r.period.to}"
+    }
+    let p_w = card_char_width(period)
+    let gap: u64 = if REPORT_CARD_INNER > brand.len() + p_w { REPORT_CARD_INNER - brand.len() - p_w } else { 1 }
+    rows.push((brand.len() + gap + p_w, "${purple}${bold}$brand${reset}${std.text.repeat(" ", gap)}${gray}$period${reset}"))
+    rows.push((0, ""))
+
+    let s = r.summary
+    let stats: Vec<(str, str)> = []
+    if s.total_cost_usd > 0.0 { stats.push((fmt_usd_whole(s.total_cost_usd), "at list prices")) }
+    else { stats.push((fmt_commas_u64(s.messages), "messages")) }
+    if s.total_tokens > 0 { stats.push((fmt_tokens_short(s.total_tokens), "tokens")) }
+    stats.push((fmt_commas_u64(s.sessions), "sessions"))
+    if s.longest_streak_days > 1 { stats.push(("${s.longest_streak_days}-day", "streak")) }
+    else { stats.push((fmt_commas_u64(s.active_days), "active days")) }
+
+    let si: u64 = 0
+    while si < stats.len() {
+        let lv = stats[si].0
+        let ll = stats[si].1
+        let lw = lv.len() + 1 + ll.len()
+        let styled = "${purple}${bold}$lv${reset} ${gray}$ll${reset}"
+        let line_w = lw
+        if si + 1 < stats.len() {
+            let pad: u64 = if lw < 27 { 27 - lw } else { 2 }
+            let rv = stats[si + 1].0
+            let rl = stats[si + 1].1
+            styled.push("${std.text.repeat(" ", pad)}${purple}${bold}$rv${reset} ${gray}$rl${reset}")
+            line_w = lw + pad + rv.len() + 1 + rl.len()
+        }
+        rows.push((line_w, move styled))
+        si += 2
+    }
+
+    let spark = report_daily_sparkline(r.daily.view_of(), REPORT_CARD_INNER)
+    if !spark.is_empty() {
+        rows.push((0, ""))
+        rows.push((card_char_width(spark), "${purple}$spark${reset}"))
+    }
+
+    let has_footer = r.cache.cache_read_tokens > 0 || r.burn.is_some() || !r.by_model.is_empty() || !r.by_project.is_empty()
+    if has_footer { rows.push((0, "")) }
+
+    if r.cache.cache_read_tokens > 0 {
+        let pct_s = fmt_pct_1dp(r.cache.hit_rate)
+        let saved_s = fmt_usd_whole(r.cache.saved_usd)
+        let plain = "$pct_s cache hit · $saved_s saved"
+        rows.push((card_char_width(plain), "${bold}$pct_s${reset} ${gray}cache hit ·${reset} ${purple}${bold}$saved_s${reset} ${gray}saved${reset}"))
+    }
+
+    if r.burn is .Some(b) {
+        let per_day = "${fmt_usd_whole(b.daily_mean_usd)}/day"
+        if b.change_pct is .Some(cp) {
+            let pct_i = (cp * 100.0 + (if cp >= 0.0 { 0.5 } else { -0.5 })).to_i64()
+            let sign = if pct_i >= 0 { "+" } else { "" }
+            let pct_s = "$sign$pct_i%"
+            let plain = "$per_day · $pct_s vs prior ${b.period_days}d"
+            rows.push((card_char_width(plain), "${bold}$per_day${reset} ${gray}·${reset} ${bold}$pct_s${reset} ${gray}vs prior ${b.period_days}d${reset}"))
+        } else if b.in_progress {
+            let proj = fmt_usd_whole(b.projected_usd)
+            let plain = "$per_day · proj $proj"
+            rows.push((card_char_width(plain), "${bold}$per_day${reset} ${gray}· proj${reset} ${bold}$proj${reset}"))
+        } else {
+            rows.push((card_char_width(per_day), "${bold}$per_day${reset}"))
+        }
+    }
+
+    if !r.by_model.is_empty() {
+        let m = r.by_model[0]
+        let cost = fmt_usd_whole(m.cost_usd)
+        let prefix = "top model:   "
+        let max_n: u64 = if REPORT_CARD_INNER > prefix.len() + cost.len() + 3 { REPORT_CARD_INNER - prefix.len() - cost.len() - 3 } else { 8 }
+        let name = clip_card_str(m.label, max_n)
+        let plain = "$prefix$name ($cost)"
+        rows.push((card_char_width(plain), "${gray}$prefix${reset}${bold}$name${reset} ${gray}($cost)${reset}"))
+    }
+
+    if !r.by_project.is_empty() {
+        let p = r.by_project[0]
+        let cost = fmt_usd_whole(p.cost_usd)
+        let prefix = "top project: "
+        let max_n: u64 = if REPORT_CARD_INNER > prefix.len() + cost.len() + 3 { REPORT_CARD_INNER - prefix.len() - cost.len() - 3 } else { 8 }
+        let name = clip_card_str(p.label, max_n)
+        let plain = "$prefix$name ($cost)"
+        rows.push((card_char_width(plain), "${gray}$prefix${reset}${bold}$name${reset} ${gray}($cost)${reset}"))
+    }
+
+    let bar = std.text.repeat("─", REPORT_CARD_INNER + 2)
+    let out = "${gray}╭$bar╮${reset}\n"
+    for row in rows {
+        let pad: u64 = if row.0 < REPORT_CARD_INNER { REPORT_CARD_INNER - row.0 } else { 0 }
+        out.push("${gray}│${reset} ${row.1}${std.text.repeat(" ", pad)} ${gray}│${reset}\n")
+    }
+    out.push("${gray}╰$bar╯${reset}\n")
+    move out
+}
+
 pub fn run_report_cli(argv: [str]) -> u8 needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let format = "html"
     let out_opt: Option<str> = .None
@@ -1492,6 +1657,7 @@ pub fn run_report_cli(argv: [str]) -> u8 needs { Sqlite, std.sys.Env, std.sys.Fs
     let offline = false
     let refresh_pricing = false
     let no_cache = false
+    let no_open = false
 
     let i: u64 = 0
     while i < argv.len() {
@@ -1503,16 +1669,16 @@ sessions report - generate a local usage report (HTML dashboard / JSON / text)
 Usage:
   sessions report [--this-week|--this-month|--last-month|--this-year|--today|--month YYYY-MM]
   sessions report [--days N | --from YYYY-MM-DD --to YYYY-MM-DD]
-  sessions report [--format html|json|both|text] [--out <path>] [--stdout]
+  sessions report [--format html|json|both|text|card] [--out <path>] [--stdout] [--no-open]
   sessions report [--here] [--tool claude|codex|pi|opencode] [--tz <IANA>] [--offline] [--refresh-pricing] [--no-cache]
 """)
             return 0
         } else if a == "--format" {
             i += 1
-            if i >= argv.len() { std.sys.Stdio.eprintln("error: --format must be json|html|both|text"); return 1 }
+            if i >= argv.len() { std.sys.Stdio.eprintln("error: --format must be json|html|both|text|card"); return 1 }
             let v = argv[i]
-            if v != "json" && v != "html" && v != "both" && v != "text" {
-                std.sys.Stdio.eprintln("error: --format must be json|html|both|text")
+            if v != "json" && v != "html" && v != "both" && v != "text" && v != "card" {
+                std.sys.Stdio.eprintln("error: --format must be json|html|both|text|card")
                 return 1
             }
             format = v.clone()
@@ -1542,6 +1708,7 @@ Usage:
         else if a == "--offline" { offline = true }
         else if a == "--refresh-pricing" { refresh_pricing = true }
         else if a == "--no-cache" { no_cache = true }
+        else if a == "--no-open" { no_open = true }
         else if a == "--tool" {
             i += 1
             if i >= argv.len() { std.sys.Stdio.eprintln("error: --tool must be claude|codex|pi|opencode"); return 1 }
@@ -1647,6 +1814,16 @@ Usage:
         spawn_background_index()
         return 0
     }
+    if format == "card" {
+        let use_col = fd_is_tty(1) && std.sys.Env.var("NO_COLOR").is_none()
+        write_stdout(render_report_terminal_card(report, use_col))
+        spawn_background_index()
+        return 0
+    }
+    if !to_stdout && fd_is_tty(2) {
+        let use_col = std.sys.Env.var("NO_COLOR").is_none()
+        let _ = try std.sys.Stdio.write_err_bytes(render_report_terminal_card(report, use_col))
+    }
 
     let json = std.json.format_pretty(std.json.encode(report)) ?? std.json.encode(report)
     let want_json = format == "json" || format == "both"
@@ -1678,7 +1855,7 @@ Usage:
         match try std.sys.write_text(hp, html) {
             .Ok(_) => {
                 if !to_stdout { std.sys.Stdio.eprintln("wrote $hp") }
-                if out_opt.is_none() && !to_stdout { open_in_browser(hp) }
+                if out_opt.is_none() && !to_stdout && !no_open { open_in_browser(hp) }
             }
             .Err(_) => { std.sys.Stdio.eprintln("error: failed to write $hp"); return 1 }
         }
