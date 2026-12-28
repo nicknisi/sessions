@@ -403,7 +403,14 @@ pub fn extract_session(raw: [u8], tool: str) -> ExtractedSession {
                                     if (b.opt_field("state") ?? .None) is .Some(st) {
                                         let status = (st.opt_str("status") ?? .None) ?? ""
                                         if status == "error" {
-                                            let em = (st.opt_str("error") ?? .None) ?? "$tname error"
+                                            let em = match st.opt_field("error") ?? .None {
+                                                .Some(ef) => match ef.kind() ?? .Null {
+                                                    .Str => ef.as_str() ?? "$tname error"
+                                                    .Object => (ef.opt_str("message") ?? .None) ?? "$tname error"
+                                                    _ => "$tname error"
+                                                }
+                                                .None => "$tname error"
+                                            }
                                             record_error(mut error_count, mut error_messages, em)
                                         }
                                         if (st.opt_field("input") ?? .None) is .Some(inp) {
@@ -449,13 +456,42 @@ pub fn extract_session(raw: [u8], tool: str) -> ExtractedSession {
                         }
                     }
                 }
-            } else if is_pi && (t == "custom_message" || t == "custom") {
-                if (c.opt_field("content") ?? .None) is .Some(cf) {
-                    let ct = cursor_text_any(cf)
-                    if !ct.is_empty() && custom_buf.len() < 4000 {
-                        if custom_buf.len() > 0 { custom_buf.push_byte('\n') }
-                        custom_buf.push_str(cap_str(ct, 1000))
+            } else if is_pi && t == "custom" {
+                let ctype = (c.opt_str("customType") ?? .None) ?? ""
+                if (c.opt_field("data") ?? .None) is .Some(df) {
+                    if ctype == "recap" {
+                        if (df.opt_str("summary") ?? .None) is .Some(summary) && !summary.is_empty() && custom_buf.len() < 20000 {
+                            if custom_buf.len() > 0 { custom_buf.push_byte('\n') }
+                            let rem = 20000 - custom_buf.len()
+                            custom_buf.push_str(cap_str(summary, rem))
+                        }
+                    } else if ctype == "web-search-results" {
+                        if (df.opt_field("urls") ?? .None) is .Some(uf) && ((uf.kind() ?? .Null) is .Array) {
+                            let uc = uf
+                            while (uc.next_elem() ?? .None) is .Some(ue) {
+                                if custom_buf.len() >= 20000 { break }
+                                if (ue.opt_str("title") ?? .None) is .Some(ut) && !ut.is_empty() {
+                                    if custom_buf.len() > 0 { custom_buf.push_byte('\n') }
+                                    let rem = 20000 - custom_buf.len()
+                                    custom_buf.push_str(cap_str(ut, rem))
+                                }
+                                if custom_buf.len() < 20000 {
+                                    if (ue.opt_str("content") ?? .None) is .Some(uc_txt) && !uc_txt.is_empty() {
+                                        if custom_buf.len() > 0 { custom_buf.push_byte('\n') }
+                                        let capped = cap_str(uc_txt, 500)
+                                        let rem = 20000 - custom_buf.len()
+                                        custom_buf.push_str(cap_str(capped, rem))
+                                    }
+                                }
+                            }
+                        }
                     }
+                }
+            } else if is_pi && t == "custom_message" {
+                if (c.opt_str("content") ?? .None) is .Some(ct) && !ct.is_empty() && custom_buf.len() < 20000 {
+                    if custom_buf.len() > 0 { custom_buf.push_byte('\n') }
+                    let rem = 20000 - custom_buf.len()
+                    custom_buf.push_str(cap_str(ct, rem))
                 }
             }
         }

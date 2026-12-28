@@ -27,8 +27,36 @@ priv fn hex_nibble(n: u8) -> u8 {
     if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
 }
 
+/// Normalize text identically to TS `normalizeText`: collapse any Unicode whitespace
+/// sequence into a single ASCII space and trim leading/trailing whitespace.
+pub fn normalize_memory_text(raw: str) -> str {
+    let out = ""
+    let in_ws = true
+    let has_any = false
+    for c in raw.chars() {
+        if std.text.is_whitespace(c) {
+            in_ws = true
+        } else {
+            if in_ws && has_any { out.push(" ") }
+            std.text.push_char(mut out, c)
+            in_ws = false
+            has_any = true
+        }
+    }
+    move out
+}
+
+/// Unicode-aware lowercase conversion using Blood's std.text.lower_char.
+pub fn unicode_lower(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        std.text.push_char(mut out, std.text.lower_char(c))
+    }
+    move out
+}
+
 pub fn fingerprint_text(raw: str) -> str {
-    let norm = ascii_lower(collapse_ws(raw))
+    let norm = unicode_lower(normalize_memory_text(raw))
     let bytes = std.bytes.of_str(norm)
     let digest = std.crypto.sha256(bytes.view_of())
     let out = std.bytes.Bytes.with_capacity(71)
@@ -102,7 +130,15 @@ priv fn project_slug(cwd: str) -> str {
 
 priv fn container_for_cwd(cwd: str) -> str needs { std.sys.Process } {
     match resolve_repo(cwd) {
-        .Some(r) => move r.container
+        .Some(r) => {
+            let base = basename_of(r.git_common_dir)
+            if base == ".git" || base == ".bare" {
+                if (try std.path.parent(r.git_common_dir)) is .Ok(par) && !par.is_empty() {
+                    return move par
+                }
+            }
+            move r.container
+        }
         .None => cwd.clone()
     }
 }
@@ -267,6 +303,73 @@ priv fn parse_codex_rule_line(line: str) -> Option<str> {
     .Some("codex $dec: ${std.text.join(toks, " ")}")
 }
 
+priv struct HermesSection {
+    text: str
+    last_updated: Option<str>
+}
+
+/// Strip a trailing `<!-- created=YYYY-MM-DD(, last=YYYY-MM-DD)? -->` comment from a
+/// Hermes markdown section and return `(body_without_comment, last_updated)`.
+priv fn strip_hermes_meta(body: str) -> (str, Option<str>) {
+    let trimmed = body.trim()
+    if !trimmed.ends_with("-->") { return (trimmed, .None) }
+    let open_idx: Option<u64> = .None
+    let pos: u64 = 0
+    while pos < trimmed.len() {
+        let found = trimmed.find_from("<!--", pos) catch { NotFound { .. } => break }
+        open_idx = .Some(found)
+        pos = found + 4
+    }
+    let .Some(oi) = open_idx else { return (trimmed, .None) }
+    let comment = trimmed[oi..trimmed.len()]
+    if !comment.contains("created=") { return (trimmed, .None) }
+    let created: Option<str> = .None
+    if (try comment.find("created=")) is .Ok(ci) {
+        let d_start = ci + 8
+        if d_start + 10 <= comment.len() {
+            let cand = comment[d_start..(d_start + 10)]
+            if is_iso_day(cand) { created = .Some(cand.clone()) }
+        }
+    }
+    let last_upd: Option<str> = .None
+    if (try comment.find("last=")) is .Ok(li) {
+        let d_start = li + 5
+        if d_start + 10 <= comment.len() {
+            let cand = comment[d_start..(d_start + 10)]
+            if is_iso_day(cand) { last_upd = .Some(cand.clone()) }
+        }
+    }
+    if created.is_none() { return (trimmed, .None) }
+    let lu: Option<str> = match last_upd { .Some(d) => .Some(move d), .None => move created }
+    (trimmed[0..oi].trim(), move lu)
+}
+
+/// Parse pi-hermes markdown stores: split ONLY on separator lines whose trimmed text
+/// is `§` (never inline `§`), strip trailing HTML date comments, and normalize text.
+pub fn parse_hermes_sections(raw: str) -> Vec<HermesSection> {
+    let out: Vec<HermesSection> = []
+    let cur = ""
+    for line in raw.lines() {
+        if line.trim() == "§" {
+            let (body, lu) = strip_hermes_meta(cur)
+            let text = normalize_memory_text(body)
+            if !text.is_empty() {
+                out.push(HermesSection { text: move text, last_updated: move lu })
+            }
+            cur = ""
+        } else {
+            if !cur.is_empty() { cur.push("\n") }
+            cur.push(line)
+        }
+    }
+    let (body, lu) = strip_hermes_meta(cur)
+    let text = normalize_memory_text(body)
+    if !text.is_empty() {
+        out.push(HermesSection { text: move text, last_updated: move lu })
+    }
+    move out
+}
+
 priv fn collect_pi_hermes(
     mut stores: Vec<AgentStoreOut>,
     mut entries: Vec<AgentEntry>,
@@ -284,7 +387,7 @@ priv fn collect_pi_hermes(
                 while st.step() ?? false {
                     let proj = st.col_str(0)
                     let cat = st.col_str(1)
-                    let text = collapse_ws(st.col_str(2))
+                    let text = normalize_memory_text(st.col_str(2))
                     if text.is_empty() { continue }
                     let created = opt_iso_day(st.col_str(3))
                     let last_ref = opt_iso_day(st.col_str(4))
@@ -322,18 +425,18 @@ priv fn collect_pi_hermes(
                     })
                     count += 1
                 }
-                if count > 0 {
-                    used_db = true
-                    stores.push(AgentStoreOut {
-                        id: "pi-hermes:db",
-                        agent: "pi",
-                        path: collapse_home_path(db_path),
-                        entries: count,
-                        durable: count,
-                        last_updated: match newest { .Some(d) => .Some(move d), .None => mtime_iso_date(db_path) },
-                        description: "pi-hermes-memory structured SQLite store - categorized facts, preferences, and corrections across Pi sessions.",
-                    })
-                }
+                // A readable SQLite DB is authoritative even when empty (do not fall back
+                // to stale markdown files).
+                used_db = true
+                stores.push(AgentStoreOut {
+                    id: "pi-hermes:db",
+                    agent: "pi",
+                    path: collapse_home_path(db_path),
+                    entries: count,
+                    durable: count,
+                    last_updated: match newest { .Some(d) => .Some(move d), .None => mtime_iso_date(db_path) },
+                    description: "pi-hermes-memory structured SQLite store - categorized facts, preferences, and corrections across Pi sessions.",
+                })
             }
         }
     }
@@ -347,20 +450,23 @@ priv fn collect_pi_hermes(
             std.Malformed { .. } => continue
         }
         let kind = if fname == "failures.md" { "instruction" } else { "information" }
-        let id = "pi-hermes:${ascii_lower(fname)}"
+        let id = "pi-hermes:${fname}"
+        let sections = parse_hermes_sections(raw)
         let count: u64 = 0
-        let lu = mtime_iso_date(p)
-        for chunk in raw.split("§") {
-            let text = collapse_ws(chunk)
-            if text.is_empty() { continue }
+        let newest: Option<str> = .None
+        for sec in sections {
+            if sec.last_updated is .Some(d) {
+                let better = match newest { .Some(prev) => d > prev, .None => true }
+                if better { newest = .Some(d.clone()) }
+            }
             entries.push(AgentEntry {
                 store: id.clone(),
                 agent: "pi",
                 scope: MemoryScopeOut { kind: "workflow", key: "" },
                 kind: kind.clone(),
-                text: move text,
+                text: move sec.text,
                 durable: true,
-                last_updated: lu.clone(),
+                last_updated: sec.last_updated,
             })
             count += 1
         }
@@ -371,7 +477,7 @@ priv fn collect_pi_hermes(
                 path: collapse_home_path(p),
                 entries: count,
                 durable: count,
-                last_updated: lu,
+                last_updated: match newest { .Some(d) => .Some(move d), .None => mtime_iso_date(p) },
                 description: "pi-hermes-memory markdown store ($fname).",
             })
         }
@@ -852,10 +958,12 @@ priv fn parse_evidence_json(raw: str) -> MemoryEvidenceOut {
 priv fn load_all_memory_records(db_path: str) -> (Vec<MemoryRecordOut>, Option<str>) needs { Sqlite } {
     let db = Db.open_ro(db_path) catch { SqlError { .. } => return ([], .None) }
     defer db.close()
+    let (has_ao, has_mi) = memory_table_columns(db)
+    let ao_expr = if has_ao { "COALESCE(always_on, 0)" } else { "0" }
+    let mi_expr = if has_mi { "merged_into" } else { "NULL" }
+    let sql = "SELECT id, v, text, kind, scope_type, scope_key, author, evidence, state, snoozed_until, $ao_expr, $mi_expr FROM memory ORDER BY id"
     let out: Vec<MemoryRecordOut> = []
-    if (try db.prepare(
-        "SELECT id, v, text, kind, scope_type, scope_key, author, evidence, state, snoozed_until, COALESCE(always_on, 0), merged_into FROM memory ORDER BY id",
-    )) is .Ok(st) {
+    if (try db.prepare(sql)) is .Ok(st) {
         defer st.finalize()
         while st.step() ?? false {
             out.push(MemoryRecordOut {
@@ -883,88 +991,230 @@ priv fn load_all_memory_records(db_path: str) -> (Vec<MemoryRecordOut>, Option<s
     (move out, move last_mined)
 }
 
-priv fn is_question_text(norm: str) -> bool {
-    if norm.ends_with("?") { return true }
-    let lo = ascii_lower(norm)
-    lo.starts_with("why ") || lo.starts_with("should ") || lo.starts_with("would ") ||
-    lo.starts_with("could ") || lo.starts_with("can ") || lo.starts_with("do ") ||
-    lo.starts_with("does ") || lo.starts_with("did ") || lo.starts_with("is ") ||
-    lo.starts_with("are ")
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn starts_with_word(lo: str, word: str) -> bool {
+    if !lo.starts_with(word) { return false }
+    if lo.len() == word.len() { return true }
+    let b = std.bytes.of_str(lo)
+    !is_word_byte(b[word.len()])
+}
+
+/// Matches TS `readsAsQuestion` (`src/memory/mine.ts:123-128`): trailing `?` or
+/// interrogative / output-request openers.
+pub fn is_question_text(norm: str) -> bool {
+    let t = norm.trim()
+    if t.ends_with("?") { return true }
+    let lo = ascii_lower(t)
+    starts_with_word(lo, "walk me through") ||
+    starts_with_word(lo, "why") || starts_with_word(lo, "should") ||
+    starts_with_word(lo, "shall") || starts_with_word(lo, "would") ||
+    starts_with_word(lo, "could") || starts_with_word(lo, "can") ||
+    starts_with_word(lo, "do") || starts_with_word(lo, "does") ||
+    starts_with_word(lo, "did") || starts_with_word(lo, "is") ||
+    starts_with_word(lo, "are") || starts_with_word(lo, "was") ||
+    starts_with_word(lo, "were") || starts_with_word(lo, "describe") ||
+    starts_with_word(lo, "explain")
 }
 
 priv struct MinedClusterAcc {
     text: str
-    scope_key: str
     sessions: Vec<str>
     sess_seen: Set<str>
+    containers: Map<str, u64>
     dates_seen: Set<str>
     first_seen: str
     last_seen: str
 }
 
+/// Enumerate all worktree roots for a repo path via `git worktree list --porcelain`
+/// plus its canonical container so sibling worktrees are included in repo-scoped mining.
+priv fn worktree_roots_for_repo(repo_path: str) -> (str, Vec<str>) needs { std.sys.Fs, std.sys.Process } {
+    let mc = main_checkout_of(repo_path)
+    let container = if !mc.is_empty() { move mc } else { trim_trailing_slashes(repo_path) }
+    let seen: Set<str> = Set.new()
+    let roots: Vec<str> = []
+    if !container.is_empty() && seen.insert(container.clone()) {
+        roots.push(container.clone())
+    }
+    let clean_in = trim_trailing_slashes(repo_path)
+    if !clean_in.is_empty() && seen.insert(clean_in.clone()) {
+        roots.push(clean_in.clone())
+    }
+    if run_git(repo_path, ["worktree", "list", "--porcelain"]) is .Some(out) {
+        for line in out.lines() {
+            if line.starts_with("worktree ") {
+                let wt = trim_trailing_slashes(line[9..line.len()].trim())
+                if !wt.is_empty() && seen.insert(wt.clone()) {
+                    roots.push(move wt)
+                }
+            }
+        }
+    }
+    (move container, move roots)
+}
+
+priv fn memo_container_for(cwd: str, fallback_repo: str, mut memo: Map<str, str>) -> str needs { std.sys.Fs } {
+    if memo.lookup(cwd) is .Some(hit) { return move hit }
+    let mc = main_checkout_of(cwd)
+    let resolved = if !mc.is_empty() {
+        move mc
+    } else if !fallback_repo.is_empty() {
+        trim_trailing_slashes(fallback_repo)
+    } else {
+        trim_trailing_slashes(cwd)
+    }
+    memo.insert(cwd.clone(), resolved.clone())
+    move resolved
+}
+
+priv fn build_roots_scope_sql(roots: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for _ in roots {
+        parts.push("s.cwd = ? OR s.cwd LIKE ? || '/%' ESCAPE '\\' OR s.repo = ? OR s.repo LIKE ? || '/%' ESCAPE '\\'")
+    }
+    "(${std.text.join(parts, " OR ")})"
+}
+
+priv fn bind_roots_scope(st: Stmt, roots: Vec<str>, start_idx: i32) -> i32 needs { Sqlite } fails { SqlError } {
+    let idx = start_idx
+    for r in roots {
+        let clean = trim_trailing_slashes(r)
+        let esc = escape_like(clean)
+        st.bind_text(idx, clean)?
+        st.bind_text(idx + 1, esc)?
+        st.bind_text(idx + 2, clean)?
+        st.bind_text(idx + 3, esc)?
+        idx += 4
+    }
+    idx
+}
+
+priv fn collect_mined_row(
+    fp: str,
+    raw_text: str,
+    r_cwd: str,
+    r_repo: str,
+    day: str,
+    target_container: Option<str>,
+    mut container_memo: Map<str, str>,
+    mut accs: Map<str, MinedClusterAcc>,
+    mut keys: Vec<str>,
+) needs { std.sys.Fs } {
+    if !is_iso_day(day) { return }
+    let container = memo_container_for(r_cwd, r_repo, mut container_memo)
+    if target_container is .Some(tc) && container != tc { return }
+    let norm = normalize_memory_text(raw_text)
+    if norm.len() < MINE_MIN_TEXT_LEN || norm.len() > MINE_MAX_TEXT_LEN { return }
+    if is_question_text(norm) || !is_scan_clean(norm) { return }
+    let fid = fingerprint_text(norm)
+    if accs.remove(fid) is .Some(a) {
+        if a.sess_seen.insert(fp.clone()) {
+            a.sessions.push(fp.clone())
+            let prev_c = a.containers.lookup(container) ?? 0u64
+            a.containers.insert(move container, prev_c + 1)
+        }
+        let _ = a.dates_seen.insert(day.clone())
+        if day < a.first_seen { a.first_seen = day.clone() }
+        if day > a.last_seen { a.last_seen = day.clone() }
+        accs.insert(move fid, move a)
+    } else {
+        let ss: Set<str> = Set.new()
+        let _ = ss.insert(fp.clone())
+        let ds: Set<str> = Set.new()
+        let _ = ds.insert(day.clone())
+        let cm: Map<str, u64> = Map.new()
+        cm.insert(move container, 1u64)
+        keys.push(fid.clone())
+        accs.insert(move fid, MinedClusterAcc {
+            text: move norm,
+            sessions: [fp.clone()],
+            sess_seen: move ss,
+            containers: move cm,
+            dates_seen: move ds,
+            first_seen: day.clone(),
+            last_seen: day.clone(),
+        })
+    }
+}
+
+priv fn derive_cluster_scope(containers: Map<str, u64>) -> MemoryScopeOut {
+    let ks = containers.keys_view()
+    if ks.len() >= 2 {
+        return MemoryScopeOut { kind: "workflow", key: "" }
+    }
+    if ks.len() == 1 {
+        return MemoryScopeOut { kind: "repo", key: ks[0].clone() }
+    }
+    MemoryScopeOut { kind: "workflow", key: "" }
+}
+
 priv fn mine_corrective_clusters(
     index_db: Db,
     repo_scope: Option<str>,
-) -> Vec<MemoryRecordOut> needs { Sqlite } {
+) -> Vec<MemoryRecordOut> needs { Sqlite, std.sys.Fs, std.sys.Process } {
     let fts_match = "always OR never OR instead OR remember OR dont OR \"don t\" OR stop OR wrong OR again OR told OR said OR revert OR undo"
-    let sql = match repo_scope {
-        .Some(_) => "SELECT m.file_path, m.text, s.cwd, s.repo, s.date FROM message_fts m JOIN sessions s ON s.file_path = m.file_path WHERE m.role = 'user' AND m.msg_index >= 0 AND length(m.text) BETWEEN 25 AND 400 AND (s.cwd = ? OR s.cwd LIKE ? || '/%' ESCAPE '\\' OR s.repo = ? OR s.repo LIKE ? || '/%' ESCAPE '\\') AND message_fts MATCH ?"
-        .None => "SELECT m.file_path, m.text, s.cwd, s.repo, s.date FROM message_fts m JOIN sessions s ON s.file_path = m.file_path WHERE m.role = 'user' AND m.msg_index >= 0 AND length(m.text) BETWEEN 25 AND 400 AND message_fts MATCH ?"
+    let interruption_match = "no OR wait OR wrong OR stop"
+
+    let target_container: Option<str> = .None
+    let scope_roots: Vec<str> = []
+    if repo_scope is .Some(r) {
+        let (tc, roots) = worktree_roots_for_repo(r)
+        target_container = .Some(move tc)
+        scope_roots = move roots
     }
-    let st = index_db.prepare(sql) catch { SqlError { .. } => return [] }
-    defer st.finalize()
-    try {
-        match repo_scope {
-            .Some(r) => {
-                let clean = trim_trailing_slashes(r)
-                let esc = escape_like(clean)
-                st.bind_text(1, clean)?
-                st.bind_text(2, esc)?
-                st.bind_text(3, clean)?
-                st.bind_text(4, esc)?
-                st.bind_text(5, fts_match)?
-            }
-            .None => {
-                st.bind_text(1, fts_match)?
-            }
-        }
-    } catch { SqlError { .. } => return [] }
 
     let accs: Map<str, MinedClusterAcc> = Map.new()
     let keys: Vec<str> = []
-    while st.step() ?? false {
-        let fp = st.col_str(0)
-        let norm = collapse_ws(st.col_str(1))
-        if norm.len() < MINE_MIN_TEXT_LEN || norm.len() > MINE_MAX_TEXT_LEN { continue }
-        if is_question_text(norm) || !is_scan_clean(norm) { continue }
-        let r_cwd = st.col_str(2)
-        let r_repo = st.col_str(3)
-        let day = st.col_str(4)
-        if !is_iso_day(day) { continue }
-        let sk = if !r_repo.is_empty() { move r_repo } else { move r_cwd }
-        let fid = fingerprint_text(norm)
-        let ck = "$fid|$sk"
-        if accs.remove(ck) is .Some(a) {
-            if a.sess_seen.insert(fp.clone()) { a.sessions.push(move fp) }
-            let _ = a.dates_seen.insert(day.clone())
-            if day < a.first_seen { a.first_seen = day.clone() }
-            if day > a.last_seen { a.last_seen = move day }
-            accs.insert(move ck, move a)
-        } else {
-            let ss: Set<str> = Set.new()
-            let _ = ss.insert(fp.clone())
-            let ds: Set<str> = Set.new()
-            let _ = ds.insert(day.clone())
-            keys.push(ck.clone())
-            accs.insert(move ck, MinedClusterAcc {
-                text: move norm,
-                scope_key: move sk,
-                sessions: [move fp],
-                sess_seen: move ss,
-                dates_seen: move ds,
-                first_seen: day.clone(),
-                last_seen: move day,
-            })
+    let container_memo: Map<str, str> = Map.new()
+
+    // Pass 1: corrective terms on any genuine user turn.
+    let sql1 = if !scope_roots.is_empty() {
+        let sc = build_roots_scope_sql(scope_roots)
+        "SELECT m.file_path, m.text, s.cwd, s.repo, s.date FROM message_fts m JOIN sessions s ON s.file_path = m.file_path WHERE m.role = 'user' AND m.msg_index >= 0 AND length(m.text) BETWEEN 25 AND 400 AND $sc AND message_fts MATCH ?"
+    } else {
+        "SELECT m.file_path, m.text, s.cwd, s.repo, s.date FROM message_fts m JOIN sessions s ON s.file_path = m.file_path WHERE m.role = 'user' AND m.msg_index >= 0 AND length(m.text) BETWEEN 25 AND 400 AND message_fts MATCH ?"
+    }
+    if (try index_db.prepare(sql1)) is .Ok(st) {
+        defer st.finalize()
+        let bound = try {
+            let next_i = if !scope_roots.is_empty() { bind_roots_scope(st, scope_roots, 1i32)? } else { 1i32 }
+            st.bind_text(next_i, fts_match)?
+            true
+        } catch { SqlError { .. } => false }
+        if bound {
+            while st.step() ?? false {
+                collect_mined_row(
+                    st.col_str(0), st.col_str(1), st.col_str(2), st.col_str(3), st.col_str(4),
+                    target_container, mut container_memo, mut accs, mut keys,
+                )
+            }
+        }
+    }
+
+    // Pass 2: interruption pass (consecutive user turns with relaxed terms).
+    let sql2 = if !scope_roots.is_empty() {
+        let sc = build_roots_scope_sql(scope_roots)
+        "SELECT b.file_path, b.text, s.cwd, s.repo, s.date FROM message_fts b JOIN message_fts a ON a.rowid = b.rowid - 1 AND a.file_path = b.file_path AND a.msg_index = b.msg_index - 1 JOIN sessions s ON s.file_path = b.file_path WHERE a.role = 'user' AND b.role = 'user' AND a.msg_index >= 0 AND b.msg_index >= 0 AND length(b.text) BETWEEN 25 AND 400 AND $sc AND b.text MATCH ?"
+    } else {
+        "SELECT b.file_path, b.text, s.cwd, s.repo, s.date FROM message_fts b JOIN message_fts a ON a.rowid = b.rowid - 1 AND a.file_path = b.file_path AND a.msg_index = b.msg_index - 1 JOIN sessions s ON s.file_path = b.file_path WHERE a.role = 'user' AND b.role = 'user' AND a.msg_index >= 0 AND b.msg_index >= 0 AND length(b.text) BETWEEN 25 AND 400 AND b.text MATCH ?"
+    }
+    if (try index_db.prepare(sql2)) is .Ok(st2) {
+        defer st2.finalize()
+        let bound2 = try {
+            let next_i = if !scope_roots.is_empty() { bind_roots_scope(st2, scope_roots, 1i32)? } else { 1i32 }
+            st2.bind_text(next_i, interruption_match)?
+            true
+        } catch { SqlError { .. } => false }
+        if bound2 {
+            while st2.step() ?? false {
+                collect_mined_row(
+                    st2.col_str(0), st2.col_str(1), st2.col_str(2), st2.col_str(3), st2.col_str(4),
+                    target_container, mut container_memo, mut accs, mut keys,
+                )
+            }
         }
     }
 
@@ -972,13 +1222,14 @@ priv fn mine_corrective_clusters(
     for k in keys {
         if accs.remove(k) is .Some(a) {
             let id = fingerprint_text(a.text)
+            let scope = derive_cluster_scope(a.containers)
             a.sessions.sort()
             out.push(MemoryRecordOut {
                 v: 1,
                 id: move id,
                 text: move a.text,
                 kind: "instruction",
-                scope: MemoryScopeOut { kind: "repo", key: move a.scope_key },
+                scope: move scope,
                 author: "unknown",
                 evidence: MemoryEvidenceOut {
                     distinct_phrasings: 1,
@@ -1051,15 +1302,12 @@ pub fn run_get_memory_recurrence(
     let suppressed_ids: Set<str> = Set.new()
     let approved: Vec<MemoryRecordOut> = []
     let candidates: Vec<MemoryRecordOut> = []
+    let snoozed_by_id: Map<str, MemoryRecordOut> = Map.new()
     for m in stored {
-        if m.state == "rejected" {
+        if m.state == "rejected" || m.state == "merged" {
             let _ = suppressed_ids.insert(m.id.clone())
         } else if m.state == "snoozed" {
-            let active_snooze = match m.snoozed_until {
-                .Some(until) => until > today
-                .None => true
-            }
-            if active_snooze { let _ = suppressed_ids.insert(m.id.clone()) }
+            snoozed_by_id.insert(m.id.clone(), clone_mem_record(m))
         } else if m.state == "approved" {
             approved.push(clone_mem_record(m))
         } else if m.state == "candidate" {
@@ -1074,6 +1322,13 @@ pub fn run_get_memory_recurrence(
 
     for cl in clusters {
         if suppressed_ids.contains(cl.id) { continue }
+        if snoozed_by_id.lookup(cl.id) is .Some(sm) {
+            let resurface = match sm.snoozed_until {
+                .Some(until) => today >= until && cl.evidence.distinct_phrasings > sm.evidence.distinct_phrasings
+                .None => false
+            }
+            if !resurface { continue }
+        }
         let cl_toks = tokenize_topic(cl.text)
         let best_score: f64 = 0.0
         let best_idx: Option<u64> = .None
@@ -1120,7 +1375,17 @@ pub fn run_get_memory_recurrence(
         } else if cl.evidence.sessions.len() >= 2 && cl.evidence.first_seen != cl.evidence.last_seen {
             let cand_id: Option<str> = .None
             for cm in candidates {
-                if cm.id == cl.id {
+                let cscore = if cm.id == cl.id {
+                    1.0
+                } else {
+                    let cm_toks = tokenize_topic(cm.text)
+                    if cl_toks.len() >= MIN_SIMILARITY_TOKENS && cm_toks.len() >= MIN_SIMILARITY_TOKENS {
+                        jaccard_sets(cl_toks, cm_toks)
+                    } else {
+                        0.0
+                    }
+                }
+                if cscore >= SIMILARITY_ASSERT {
                     cand_id = .Some(cm.id.clone())
                     break
                 }

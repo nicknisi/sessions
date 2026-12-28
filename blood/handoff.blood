@@ -79,7 +79,11 @@ pub fn read_session_from_vault(file_path: str) -> Option<Vec<u8>> needs { std.sy
     let raw = std.sys.Fs.read(mf) catch { std.sys.IoError { .. } => return .None }
     let cur = std.json.Cursor.new(raw.view_of())
     let .Some(entry) = (cur.opt_field(file_path) ?? .None) else { return .None }
-    let .Some(rel) = (entry.opt_str("archivePath") ?? .None) else { return .None }
+    let rel_opt: Option<str> = match (entry.opt_str("vaultPath") ?? .None) {
+        .Some(v) if !v.is_empty() => .Some(move v)
+        _ => entry.opt_str("archivePath") ?? .None
+    }
+    let .Some(rel) = rel_opt else { return .None }
     if rel.is_empty() { return .None }
     let full = if rel.starts_with("/") { move rel } else { std.path.join(adir, rel) }
     read_session_bytes(full)
@@ -167,6 +171,7 @@ priv struct LogCommit {
 priv fn git_log_since(worktree: str, since_iso: str, limit: u64) -> Vec<LogCommit> needs { Sqlite, std.sys.Process } {
     let raw = run_git(worktree, [
         "log",
+        "--diff-merges=first-parent",
         "--since=$since_iso",
         "-n",
         "$limit",
@@ -189,7 +194,7 @@ priv fn git_log_since(worktree: str, since_iso: str, limit: u64) -> Vec<LogCommi
         let files: Vec<str> = []
         let i: u64 = 1
         while i < lines.len() {
-            let fl = lines[i].trim()
+            let fl = unquote_git_path(lines[i].trim())
             if !fl.is_empty() { files.push(move fl) }
             i += 1
         }
@@ -208,10 +213,16 @@ priv fn git_log_since(worktree: str, since_iso: str, limit: u64) -> Vec<LogCommi
 
 priv fn git_dirty_paths(worktree: str) -> Set<str> needs { std.sys.Process } {
     let set: Set<str> = Set.new()
-    if run_git(worktree, ["status", "--porcelain"]) is .Some(raw) {
+    if run_git_raw(worktree, ["status", "--porcelain"]) is .Some(raw) {
         for line in raw.lines() {
             if line.len() > 3 {
-                let p = line[3..line.len()].trim()
+                let rest = line[3..line.len()].trim()
+                let entry = if (try rest.find(" -> ")) is .Ok(idx) {
+                    rest[(idx + 4)..rest.len()].trim()
+                } else {
+                    move rest
+                }
+                let p = unquote_git_path(entry)
                 if !p.is_empty() { let _ = set.insert(move p) }
             }
         }
@@ -219,19 +230,45 @@ priv fn git_dirty_paths(worktree: str) -> Set<str> needs { std.sys.Process } {
     move set
 }
 
-priv fn to_rel_path(raw: str, sess_cwd: str, worktree: str) -> Option<str> {
+/// Recover a deleted worktree's root: the ancestor of `cwd` under which the most
+/// touched/read absolute paths exist in the surviving `worktree` (matches src/continue.ts:lostRoot).
+pub fn lost_worktree_root(cwd: str, abs_paths: [str], worktree: str) -> str needs { std.sys.Fs } {
+    let best = trim_trailing_slashes(cwd)
+    let best_hits: u64 = 0
+    let cur = best.clone()
+    while !cur.is_empty() {
+        let prefix = "$cur/"
+        let hits: u64 = 0
+        for p in abs_paths {
+            if p.starts_with(prefix) {
+                let rel = p[prefix.len()..p.len()].clone()
+                if std.sys.Fs.exists(std.path.join(worktree, rel)) ?? false {
+                    hits += 1
+                }
+            }
+        }
+        if hits > best_hits {
+            best = cur.clone()
+            best_hits = hits
+        }
+        let par = std.path.parent(cur) catch { NotFound { .. } => break }
+        if par.is_empty() || par == cur { break }
+        cur = move par
+    }
+    move best
+}
+
+priv fn to_rel_path_with_roots(raw: str, sess_cwd: str, roots: [str]) -> Option<str> {
     let abs = if raw.starts_with("/") {
         raw.clone()
     } else {
         std.path.normalize(std.path.join(sess_cwd, raw))
     }
-    let clean_wt = trim_trailing_slashes(worktree)
-    if abs.starts_with("$clean_wt/") {
-        return .Some(abs[(clean_wt.len() + 1)..abs.len()].clone())
-    }
-    let clean_cwd = trim_trailing_slashes(sess_cwd)
-    if abs.starts_with("$clean_cwd/") {
-        return .Some(abs[(clean_cwd.len() + 1)..abs.len()].clone())
+    for rt in roots {
+        let clean_rt = trim_trailing_slashes(rt)
+        if !clean_rt.is_empty() && abs.starts_with("$clean_rt/") {
+            return .Some(abs[(clean_rt.len() + 1)..abs.len()].clone())
+        }
     }
     .None
 }
@@ -297,10 +334,22 @@ priv fn compute_drift(repo: RepoInfo, row: HandoffRow) -> Option<DriftOut> needs
     let touched_raw = parse_json_str_array(row.files_touched)
     let read_raw = parse_json_str_array(row.files_read)
 
+    let roots: Vec<str> = [repo.current_worktree.clone()]
+    if !(std.sys.Fs.exists(row.cwd) ?? false) && !row.cwd.is_empty() {
+        let all_abs: Vec<str> = []
+        for r in touched_raw {
+            all_abs.push(if r.starts_with("/") { r.clone() } else { std.path.normalize(std.path.join(row.cwd, r)) })
+        }
+        for r in read_raw {
+            all_abs.push(if r.starts_with("/") { r.clone() } else { std.path.normalize(std.path.join(row.cwd, r)) })
+        }
+        roots.push(lost_worktree_root(row.cwd, all_abs.view_of(), repo.current_worktree))
+    }
+
     let edited_paths: Vec<str> = []
     let edited_set: Set<str> = Set.new()
     for r in touched_raw {
-        if to_rel_path(r, row.cwd, repo.current_worktree) is .Some(rel) {
+        if to_rel_path_with_roots(r, row.cwd, roots.view_of()) is .Some(rel) {
             if edited_set.insert(rel.clone()) { edited_paths.push(move rel) }
         }
     }
@@ -378,7 +427,7 @@ priv fn compute_drift(repo: RepoInfo, row: HandoffRow) -> Option<DriftOut> needs
     let read_changed_all: Vec<str> = []
     let read_seen: Set<str> = Set.new()
     for r in read_raw {
-        if to_rel_path(r, row.cwd, repo.current_worktree) is .Some(rel) {
+        if to_rel_path_with_roots(r, row.cwd, roots.view_of()) is .Some(rel) {
             if edited_set.contains(rel) || !read_seen.insert(rel.clone()) { continue }
             let later = for c in commits {
                 if c.committed_ms > end_ms && commit_has_file(c.files.view_of(), rel) { break true }

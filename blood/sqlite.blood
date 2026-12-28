@@ -20,6 +20,7 @@ pub extern service Sqlite {
     fn bind_text(st: u64, idx: i32, @ptr s: [u8], len: i32) -> i32 = "sessions_sql_bind_text"
     fn bind_i64(st: u64, idx: i32, val: i64) -> i32 = "sessions_sql_bind_i64"
     fn bind_f64(st: u64, idx: i32, val: f64) -> i32 = "sessions_sql_bind_f64"
+    fn last_insert_rowid(db: u64) -> i64 = "sessions_sql_last_insert_rowid"
     fn step(st: u64) -> i32 = "sessions_sql_step"
     fn reset(st: u64) -> () = "sessions_sql_reset"
     fn finalize(st: u64) -> () = "sessions_sql_finalize"
@@ -92,6 +93,10 @@ pub fn Db.exec(db: Db, sql: str) needs { Sqlite } fails { SqlError } {
             fail SqlError { code: rc, message: db_errmsg(db.handle) }
         }
     }
+}
+
+pub fn Db.last_insert_rowid(db: Db) -> i64 needs { Sqlite } {
+    Sqlite.last_insert_rowid(db.handle)
 }
 
 pub fn Db.close(db: Db) needs { Sqlite } {

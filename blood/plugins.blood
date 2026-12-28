@@ -334,7 +334,7 @@ pub fn PluginClient.spawn(command: [str], is_mcp: bool) -> PluginClient needs { 
         rpc: jsonrpc.Client.new(),
         read_buf: std.bytes.Bytes.with_capacity(8192),
     }
-    errdefer PluginClient.close(move client)
+    errdefer PluginClient.abort(move client)
     let _: RpcOkResult = client.call<RpcInitParams, RpcOkResult>(
         "initialize",
         RpcInitParams {
@@ -404,10 +404,19 @@ pub fn PluginClient.build_resume_command(
     move res.command
 }
 
+/// Immediate non-blocking termination for failed/timed-out plugin processes.
+pub fn PluginClient.abort(move c: PluginClient) needs { std.sys.Process } {
+    let PluginClient { child: ch, .. } = move c
+    ch.abort()
+}
+
+/// Bounded graceful shutdown: close stdin, wait up to 500ms for normal exit, then abort
+/// so a stuck child can never hang indexing or MCP tool calls indefinitely.
 pub fn PluginClient.close(move c: PluginClient) needs { std.sys.Process } {
     let PluginClient { child: ch, .. } = move c
     ch.close_stdin()
-    let _ = ch.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+    let _ = try ch.wait_within(500_000_000u64)
+    ch.abort()
 }
 
 // ——— Lower NormalizedSession into standard JSONL bytes ———
@@ -526,7 +535,7 @@ pub fn serialize_normalized_session(s: NormalizedSession) -> Vec<u8> {
         if m.role == "user" {
             if m.text.trim().is_empty() { continue }
             let ps: Option<str> = match m.genuine {
-                .Some(false) => .None
+                .Some(false) => .Some("system")
                 _ => .Some("typed")
             }
             let ul = NormUserLine {

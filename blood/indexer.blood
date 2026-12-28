@@ -182,7 +182,7 @@ priv fn codex_dir() -> str needs { std.sys.Env } {
     }
 }
 
-priv fn ensure_schema(db: Db) needs { Sqlite } fails { SqlError } {
+pub fn ensure_schema(db: Db) needs { Sqlite } fails { SqlError } {
     db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?
     let ver: i64 = 0
     {
@@ -384,6 +384,10 @@ pub fn refresh_index(include_plugins: bool) -> IndexResult needs { Sqlite, std.s
     let db = Db.open_rw(db_path)?
     defer db.close()
     ensure_schema(db)?
+    refresh_index_db(db, include_plugins)?
+}
+
+pub fn refresh_index_db(db: Db, include_plugins: bool) -> IndexResult needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } fails { SqlError } {
 
     // 1. Load existing mtime+size maps from sessions and ignored_files.
     let existing: Map<str, CachedStat> = Map.new()
@@ -475,7 +479,7 @@ pub fn refresh_index(include_plugins: bool) -> IndexResult needs { Sqlite, std.s
     let live_paths: Set<str> = Set.new()
     let changed: Vec<DiscoveredFile> = []
     for d in discovered {
-        let _ = live_paths.insert(d.path.clone())
+        if !live_paths.insert(d.path.clone()) { continue }
         if existing.get_view(d.path) is .Some(prev) && stat_unchanged(prev, d.mtime_ms, d.size) {
             continue
         }
@@ -510,23 +514,38 @@ pub fn refresh_index(include_plugins: bool) -> IndexResult needs { Sqlite, std.s
     }
 
     // Read changed plugin sessions grouped by plugin index so each plugin spawns once.
+    // Track spawn/RPC failures separately so transient errors never delete rows or negative-cache.
     let plugin_blobs: Map<str, Vec<u8>> = Map.new()
     let plugin_subagents: Map<str, str> = Map.new()
+    let failed_plugin_paths: Set<str> = Set.new()
     let p_idx: u64 = 0
     while p_idx < plugins.len() {
         let has_work = for ch in changed {
             if ch.is_plugin && ch.plugin_idx == p_idx { break true }
         } else { false }
         if has_work {
-            if (try PluginClient.spawn(plugins[p_idx].manifest.command.view_of(), false)) is .Ok(client) {
-                defer PluginClient.close(move client)
-                for ch in changed {
-                    if !ch.is_plugin || ch.plugin_idx != p_idx { continue }
-                    if (try client.read_session(ch.tool, ch.path)) is .Ok(.Some(ns)) {
-                        plugin_blobs.insert(ch.path.clone(), serialize_normalized_session(ns))
+            match try PluginClient.spawn(plugins[p_idx].manifest.command.view_of(), false) {
+                .Ok(client) => {
+                    defer PluginClient.close(move client)
+                    for ch in changed {
+                        if !ch.is_plugin || ch.plugin_idx != p_idx { continue }
+                        match try client.read_session(ch.tool, ch.path) {
+                            .Ok(.Some(ns)) => {
+                                plugin_blobs.insert(ch.path.clone(), serialize_normalized_session(ns))
+                                if (try client.subagent_text(ch.tool, ch.path)) is .Ok(sub) && !sub.is_empty() {
+                                    plugin_subagents.insert(ch.path.clone(), move sub)
+                                }
+                            }
+                            .Ok(.None) => {}
+                            .Err(_) => { let _ = failed_plugin_paths.insert(ch.path.clone()) }
+                        }
                     }
-                    if (try client.subagent_text(ch.tool, ch.path)) is .Ok(sub) && !sub.is_empty() {
-                        plugin_subagents.insert(ch.path.clone(), move sub)
+                }
+                .Err(_) => {
+                    for ch in changed {
+                        if ch.is_plugin && ch.plugin_idx == p_idx {
+                            let _ = failed_plugin_paths.insert(ch.path.clone())
+                        }
                     }
                 }
             }
@@ -552,6 +571,16 @@ pub fn refresh_index(include_plugins: bool) -> IndexResult needs { Sqlite, std.s
         "INSERT INTO message_fts (file_path, msg_index, role, text) VALUES (?, ?, ?, ?)",
     )?
     defer st_ins_mfts.finalize()
+    let st_ins_scjk = db.prepare(
+        "INSERT INTO session_cjk_fts (file_path, headline, commands, paths, context_text, thinking) VALUES (?, ?, ?, ?, ?, ?)",
+    )?
+    defer st_ins_scjk.finalize()
+    let st_ins_mcjk = db.prepare(
+        "INSERT INTO message_cjk_fts (rowid, file_path, cjk) VALUES (?, ?, ?)",
+    )?
+    defer st_ins_mcjk.finalize()
+    let st_exists = db.prepare("SELECT 1 FROM sessions WHERE file_path = ? LIMIT 1")?
+    defer st_exists.finalize()
     let st_ins_ign = db.prepare(
         "INSERT OR REPLACE INTO ignored_files (file_path, mtime, size) VALUES (?, ?, ?)",
     )?
@@ -580,7 +609,11 @@ pub fn refresh_index(include_plugins: bool) -> IndexResult needs { Sqlite, std.s
     }
 
     for ch in changed {
-        let has_existing = existing.contains(ch.path)
+        if failed_plugin_paths.contains(ch.path) { continue }
+        st_exists.reset()
+        st_exists.bind_text(1, ch.path)?
+        let has_existing = st_exists.step()?
+
         let raw_opt: Option<Vec<u8>> = if ch.is_plugin {
             plugin_blobs.remove(ch.path)
         } else if ch.tool == "opencode" {
@@ -588,9 +621,24 @@ pub fn refresh_index(include_plugins: bool) -> IndexResult needs { Sqlite, std.s
         } else {
             read_session_bytes(ch.path)
         }
+        // If live transcript is empty/unusable, try the vault archive before discarding.
+        let use_raw: Option<Vec<u8>> = match raw_opt {
+            .Some(b) if !b.is_empty() => .Some(move b)
+            _ => if !ch.is_plugin && ch.tool != "opencode" { read_session_from_vault(ch.path) } else { .None }
+        }
         let usable = false
-        if raw_opt is .Some(raw) && !raw.is_empty() {
-            let ex = extract_session(raw.view_of(), ch.tool)
+        if use_raw is .Some(raw_live) && !raw_live.is_empty() {
+            let ex = extract_session(raw_live.view_of(), ch.tool)
+            let raw_final = move raw_live
+            if ex.cwd.is_empty() && !ch.is_plugin && ch.tool != "opencode" {
+                if read_session_from_vault(ch.path) is .Some(vraw) && !vraw.is_empty() {
+                    let vex = extract_session(vraw.view_of(), ch.tool)
+                    if !vex.cwd.is_empty() {
+                        ex = move vex
+                        raw_final = move vraw
+                    }
+                }
+            }
             if !ex.cwd.is_empty() && !ex.cwd.contains(".claude/worktrees") && !ex.cwd.contains("/.bare") {
                 usable = true
                 if has_existing {
@@ -609,6 +657,14 @@ pub fn refresh_index(include_plugins: bool) -> IndexResult needs { Sqlite, std.s
                 let files_read_json = std.json.encode(ex.files_read)
                 let cmds_json = std.json.encode(ex.commands)
                 let repo = main_checkout_of(ex.cwd)
+                let (branches_cnt, fork_points_json) = if ch.tool == "pi" {
+                    match build_pi_tree(raw_final.view_of()) {
+                        .Some(tree) => (tree.forks.len().to_i64(), std.json.encode(tree.forks))
+                        .None => (0i64, "[]")
+                    }
+                } else {
+                    (0i64, "[]")
+                }
 
                 st_ins_sess.reset()
                 st_ins_sess.bind_text(1, ch.path)?
@@ -632,8 +688,8 @@ pub fn refresh_index(include_plugins: bool) -> IndexResult needs { Sqlite, std.s
                 st_ins_sess.bind_text(19, ex.closing_user)?
                 st_ins_sess.bind_text(20, ex.closing_assistant)?
                 st_ins_sess.bind_text(21, ex.branch)?
-                st_ins_sess.bind_i64(22, 0)?
-                st_ins_sess.bind_text(23, "[]")?
+                st_ins_sess.bind_i64(22, branches_cnt)?
+                st_ins_sess.bind_text(23, fork_points_json)?
                 st_ins_sess.bind_text(24, ex.forked_from)?
                 st_ins_sess.bind_text(25, repo)?
                 let _ = st_ins_sess.step()?
@@ -662,6 +718,22 @@ pub fn refresh_index(include_plugins: bool) -> IndexResult needs { Sqlite, std.s
                 st_ins_sfts.bind_text(6, ex.thinking)?
                 let _ = st_ins_sfts.step()?
 
+                let cjk_hl = cjk_index_text(headline)
+                let cjk_cm = cjk_index_text(cmds_text)
+                let cjk_pt = cjk_index_text(paths_text)
+                let cjk_ct = cjk_index_text(ctx_text)
+                let cjk_th = cjk_index_text(ex.thinking)
+                if !cjk_hl.is_empty() || !cjk_cm.is_empty() || !cjk_pt.is_empty() || !cjk_ct.is_empty() || !cjk_th.is_empty() {
+                    st_ins_scjk.reset()
+                    st_ins_scjk.bind_text(1, ch.path)?
+                    st_ins_scjk.bind_text(2, cjk_hl)?
+                    st_ins_scjk.bind_text(3, cjk_cm)?
+                    st_ins_scjk.bind_text(4, cjk_pt)?
+                    st_ins_scjk.bind_text(5, cjk_ct)?
+                    st_ins_scjk.bind_text(6, cjk_th)?
+                    let _ = st_ins_scjk.step()?
+                }
+
                 for m in ex.messages {
                     if m.role == "user" && !m.genuine { continue }
                     st_ins_mfts.reset()
@@ -670,6 +742,15 @@ pub fn refresh_index(include_plugins: bool) -> IndexResult needs { Sqlite, std.s
                     st_ins_mfts.bind_text(3, m.role)?
                     st_ins_mfts.bind_text(4, m.text)?
                     let _ = st_ins_mfts.step()?
+                    let cjk_m = cjk_index_text(m.text)
+                    if !cjk_m.is_empty() {
+                        let rid = db.last_insert_rowid()
+                        st_ins_mcjk.reset()
+                        st_ins_mcjk.bind_i64(1, rid)?
+                        st_ins_mcjk.bind_text(2, ch.path)?
+                        st_ins_mcjk.bind_text(3, cjk_m)?
+                        let _ = st_ins_mcjk.step()?
+                    }
                 }
 
                 let sub_text = if ch.tool == "claude" {
@@ -688,6 +769,15 @@ pub fn refresh_index(include_plugins: bool) -> IndexResult needs { Sqlite, std.s
                     st_ins_mfts.bind_text(3, "user")?
                     st_ins_mfts.bind_text(4, sub_text)?
                     let _ = st_ins_mfts.step()?
+                    let cjk_sub = cjk_index_text(sub_text)
+                    if !cjk_sub.is_empty() {
+                        let rid = db.last_insert_rowid()
+                        st_ins_mcjk.reset()
+                        st_ins_mcjk.bind_i64(1, rid)?
+                        st_ins_mcjk.bind_text(2, ch.path)?
+                        st_ins_mcjk.bind_text(3, cjk_sub)?
+                        let _ = st_ins_mcjk.step()?
+                    }
                 }
                 updated += 1
             }

@@ -19,7 +19,7 @@ pub struct RepoInfo {
     pub branches: Map<str, str>
 }
 
-priv fn run_git(cwd: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+pub fn run_git_raw(cwd: str, args: [str]) -> Option<str> needs { std.sys.Process } {
     let cmd = std.sys.command("git")
     std.sys.arg(mut cmd, "-C")
     std.sys.arg(mut cmd, cwd)
@@ -30,7 +30,55 @@ priv fn run_git(cwd: str, args: [str]) -> Option<str> needs { std.sys.Process } 
         std.sys.IoError { .. } => return .None
         std.sys.Nonzero { .. } => return .None
     }
-    .Some(out.stdout.trim())
+    .Some(move out.stdout)
+}
+
+priv fn run_git(cwd: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    match run_git_raw(cwd, args) {
+        .Some(s) => .Some(s.trim())
+        .None => .None
+    }
+}
+
+/// Undo Git's C-style quoting (`"src/\303\251.ts"` -> `src/é.ts`, `"q\"x.ts"` -> `q"x.ts`).
+pub fn unquote_git_path(p: str) -> str {
+    let raw = std.bytes.of_str(p)
+    let v = raw.view_of()
+    if v.len() < 2 || v[0] != '"' || v[v.len() - 1] != '"' { return p.clone() }
+    let out = std.bytes.Bytes.with_capacity(v.len())
+    let i: u64 = 1
+    let end = v.len() - 1
+    while i < end {
+        if v[i] == '\\' && i + 1 < end {
+            let nxt = v[i + 1]
+            if nxt >= '0' && nxt <= '7' && i + 3 < end &&
+               v[i + 2] >= '0' && v[i + 2] <= '7' &&
+               v[i + 3] >= '0' && v[i + 3] <= '7' {
+                let d0: u8 = nxt - '0'
+                let d1: u8 = v[i + 2] - '0'
+                let d2: u8 = v[i + 3] - '0'
+                out.push_byte((d0 << 6u8) | (d1 << 3u8) | d2)
+                i += 4
+                continue
+            }
+            let mapped: u8 = if nxt == 'a' { 7u8 }
+                else if nxt == 'b' { 8u8 }
+                else if nxt == 't' { 9u8 }
+                else if nxt == 'n' { 10u8 }
+                else if nxt == 'v' { 11u8 }
+                else if nxt == 'f' { 12u8 }
+                else if nxt == 'r' { 13u8 }
+                else if nxt == '"' { '"' }
+                else if nxt == '\\' { '\\' }
+                else { nxt }
+            out.push_byte(mapped)
+            i += 2
+        } else {
+            out.push_byte(v[i])
+            i += 1
+        }
+    }
+    out.to_str() ?? p.clone()
 }
 
 pub fn resolve_repo(cwd: str) -> Option<RepoInfo> needs { std.sys.Process } {
@@ -562,6 +610,12 @@ pub fn run_context_primer(db: Db, args: ContextPrimerArgs, default_cwd: str) -> 
         clauses.push("tool = ?")
         binds.push(tool_f.clone())
     }
+    if args.days is .Some(d) && d > 0 {
+        let cutoff_iso = epoch_ms_to_iso(now_epoch_ms() - (d.to_i64() * 86_400_000i64))
+        let cutoff_day = if cutoff_iso.len() >= 10 { cutoff_iso[0..10].clone() } else { move cutoff_iso }
+        clauses.push("created_at >= ?")
+        binds.push(move cutoff_day)
+    }
     let where_sql = std.text.join(clauses, " AND ")
     let sql = "SELECT cwd, tool, session_id, date, created_at, first_prompt, custom_title, message_count, files_touched, closing_user, closing_assistant, branch FROM sessions WHERE $where_sql ORDER BY created_at DESC, date DESC LIMIT 80"
     let st = db.prepare(sql)?
@@ -572,8 +626,9 @@ pub fn run_context_primer(db: Db, args: ContextPrimerArgs, default_cwd: str) -> 
         bi += 1
     }
 
-    let recent: Vec<ContextSessionOut> = []
-    let headlines: Vec<ContextHeadlineOut> = []
+    let subst_indices: Vec<u64> = []
+    let all_rows: Vec<ContextSessionOut> = []
+    let row_idx: u64 = 0
     while st.step()? {
         let r_cwd = st.col_str(0)
         let r_tool = st.col_str(1)
@@ -594,46 +649,99 @@ pub fn run_context_primer(db: Db, args: ContextPrimerArgs, default_cwd: str) -> 
         }
         let intent = if !r_ct.is_empty() { move r_ct } else { r_fp.clone() }
         let files_all = parse_json_str_array(ft_json)
-        let is_substantive = mc >= 4 || files_all.len() > 0
+        let f_count = files_all.len()
+        let is_substantive = mc >= 4 || f_count > 0
+        if is_substantive { subst_indices.push(row_idx) }
+        let f_cap: Vec<str> = if f_count > MAX_SEARCH_FILES { files_all.slice(0, MAX_SEARCH_FILES) } else { move files_all }
+        all_rows.push(ContextSessionOut {
+            session_id: move r_sid,
+            tool: move r_tool,
+            branch: move branch,
+            date: move r_date,
+            message_count: mc,
+            intent: move intent,
+            files: move f_cap,
+            file_count: f_count,
+            opening: move r_fp,
+            closing: ClosingPairOut { user: move c_user, assistant: move c_asst },
+        })
+        row_idx += 1
+    }
 
-        if recent.len() < limit && (is_substantive || headlines.len() >= 10) {
-            let f_count = files_all.len()
-            let f_cap: Vec<str> = if f_count > MAX_SEARCH_FILES { files_all.slice(0, MAX_SEARCH_FILES) } else { move files_all }
+    // Populate detail tier with substantive sessions; fall back to all (trivial)
+    // candidates when the repo has no substantive sessions (matches src/cache.ts:2163-2167).
+    let chosen_set: Set<u64> = Set.new()
+    let recent: Vec<ContextSessionOut> = []
+    if !subst_indices.is_empty() {
+        for idx in subst_indices {
+            if recent.len() >= limit { break }
+            let _ = chosen_set.insert(idx)
+            let s = all_rows[idx]
             recent.push(ContextSessionOut {
-                session_id: move r_sid,
-                tool: move r_tool,
-                branch: move branch,
-                date: move r_date,
-                message_count: mc,
-                intent: move intent,
-                files: move f_cap,
-                file_count: f_count,
-                opening: move r_fp,
-                closing: ClosingPairOut { user: move c_user, assistant: move c_asst },
+                session_id: s.session_id.clone(), tool: s.tool.clone(), branch: s.branch.clone(),
+                date: s.date.clone(), message_count: s.message_count, intent: s.intent.clone(),
+                files: s.files.clone(), file_count: s.file_count, opening: s.opening.clone(),
+                closing: ClosingPairOut { user: s.closing.user.clone(), assistant: s.closing.assistant.clone() },
             })
-        } else if headlines.len() < 40 {
+        }
+    } else {
+        let idx: u64 = 0
+        while idx < all_rows.len() && recent.len() < limit {
+            let _ = chosen_set.insert(idx)
+            let s = all_rows[idx]
+            recent.push(ContextSessionOut {
+                session_id: s.session_id.clone(), tool: s.tool.clone(), branch: s.branch.clone(),
+                date: s.date.clone(), message_count: s.message_count, intent: s.intent.clone(),
+                files: s.files.clone(), file_count: s.file_count, opening: s.opening.clone(),
+                closing: ClosingPairOut { user: s.closing.user.clone(), assistant: s.closing.assistant.clone() },
+            })
+            idx += 1
+        }
+    }
+    let headlines: Vec<ContextHeadlineOut> = []
+    let hi: u64 = 0
+    while hi < all_rows.len() && headlines.len() < 40 {
+        if !chosen_set.contains(hi) {
+            let s = all_rows[hi]
             headlines.push(ContextHeadlineOut {
-                date: move r_date,
-                tool: move r_tool,
-                branch: move branch,
-                intent: move intent,
+                date: s.date.clone(),
+                tool: s.tool.clone(),
+                branch: s.branch.clone(),
+                intent: s.intent.clone(),
+            })
+        }
+        hi += 1
+    }
+
+    // Keep ALL always-on memories uncapped, capping only non-always-on rows to
+    // max(0, PRIMER_MEMORY_LIMIT - alwaysOn.length) and preserving alwaysOn.
+    let active_mem = load_active_memories_for_primer(memory_db_path(), repo.container)
+    let mem_total = active_mem.len()
+    let mem_out: Vec<PrimerMemoryOut> = []
+    let always_on_count: u64 = 0
+    for m in active_mem {
+        if m.always_on {
+            always_on_count += 1
+            mem_out.push(PrimerMemoryOut {
+                text: m.text.clone(),
+                kind: m.kind.clone(),
+                scope: m.scope.clone(),
+                always_on: true,
             })
         }
     }
-
-    let (mem_payload, _) = run_get_memory_from_db(memory_db_path(), repo.container, .None)
-    let mem_total = mem_payload.count
-    let mem_out: Vec<PrimerMemoryOut> = []
-    let mi: u64 = 0
-    while mi < mem_payload.results.len() && mi < PRIMER_MEMORY_LIMIT {
-        let m = mem_payload.results[mi]
-        mem_out.push(PrimerMemoryOut {
-            text: m.text.clone(),
-            kind: m.kind.clone(),
-            scope: m.scope.clone(),
-            always_on: false,
-        })
-        mi += 1
+    let rest_budget: u64 = if PRIMER_MEMORY_LIMIT > always_on_count { PRIMER_MEMORY_LIMIT - always_on_count } else { 0 }
+    let rest_added: u64 = 0
+    for m in active_mem {
+        if !m.always_on && rest_added < rest_budget {
+            mem_out.push(PrimerMemoryOut {
+                text: m.text.clone(),
+                kind: m.kind.clone(),
+                scope: m.scope.clone(),
+                always_on: false,
+            })
+            rest_added += 1
+        }
     }
 
     let is_empty = recent.is_empty() && headlines.is_empty() && mem_out.is_empty()
@@ -713,10 +821,10 @@ priv fn git_show_commit(cwd: str, rev: str) -> Option<CommitInfoOut> needs { std
     let subject = lines[4].trim()
     let is_merge = parents.contains(" ")
 
-    let files_raw = run_git(cwd, ["diff-tree", "--no-commit-id", "--name-only", "-r", sha.clone()]) ?? ""
+    let files_raw = run_git(cwd, ["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", sha.clone()]) ?? ""
     let files: Vec<str> = []
     for l in files_raw.lines() {
-        let t = l.trim()
+        let t = unquote_git_path(l.trim())
         if !t.is_empty() { files.push(move t) }
     }
     let trailers_raw = run_git(cwd, ["show", "-s", "--format=%(trailers:only,unfold)", sha.clone()]) ?? ""
@@ -784,6 +892,15 @@ priv fn fetch_session_excerpts(db: Db, file_path: str, fts_q: str) -> Vec<WhyExc
     } catch { SqlError { .. } => [] }
 }
 
+priv fn normalize_why_file_rel(raw: str, cwd: str, worktree: str) -> str {
+    let abs = if raw.starts_with("/") { raw.clone() } else { std.path.normalize(std.path.join(cwd, raw)) }
+    let wt = trim_trailing_slashes(worktree)
+    if abs.starts_with("$wt/") { return abs[(wt.len() + 1)..abs.len()].clone() }
+    let clean_cwd = trim_trailing_slashes(cwd)
+    if abs.starts_with("$clean_cwd/") { return abs[(clean_cwd.len() + 1)..abs.len()].clone() }
+    raw.clone()
+}
+
 pub fn run_why(db: Db, args: WhyArgs, default_cwd: str) -> Result<(WhyPayload, Option<str>), str> needs { Sqlite, std.sys.Fs, std.sys.Process } {
     let cwd = match args.cwd {
         .Some(c) if !c.is_empty() => c.clone()
@@ -797,7 +914,9 @@ pub fn run_why(db: Db, args: WhyArgs, default_cwd: str) -> Result<(WhyPayload, O
 
     let (path_part, line_opt) = split_path_line(args.target)
     let commit_opt: Option<CommitInfoOut> = .None
+    let file_target_path: Option<str> = .None
     if line_opt is .Some(ln) {
+        file_target_path = .Some(path_part.clone())
         let range = "$ln,$ln"
         if run_git(repo.current_worktree, ["blame", "--porcelain", "-L", range, "--", path_part.clone()]) is .Some(bl) {
             let first = bl.lines()
@@ -813,6 +932,7 @@ pub fn run_why(db: Db, args: WhyArgs, default_cwd: str) -> Result<(WhyPayload, O
     } else {
         let abs = if path_part.starts_with("/") { path_part.clone() } else { std.path.join(cwd, path_part) }
         if (std.sys.Fs.exists(abs) ?? false) || path_part.contains("/") {
+            file_target_path = .Some(path_part.clone())
             if run_git(repo.current_worktree, ["log", "-n", "1", "--format=%H", "--", path_part.clone()]) is .Some(sha) && !sha.is_empty() {
                 commit_opt = git_show_commit(repo.current_worktree, sha)
             }
@@ -854,8 +974,10 @@ pub fn run_why(db: Db, args: WhyArgs, default_cwd: str) -> Result<(WhyPayload, O
     }
 
     let commit_day = if commit.authored_at.len() >= 10 { commit.authored_at[0..10].clone() } else { "" }
+    let authored_ms = parse_iso_ms(commit.authored_at) ?? -1
+    let why_slack_ms: i64 = 7_200_000
     let (scope_clause, binds) = repo_scope_sql(repo, false)
-    let sql = "SELECT file_path, tool, session_id, cwd, date, started_at, ended_at, first_prompt, custom_title, files_touched FROM sessions WHERE $scope_clause AND date >= date(?, '-1 day') AND created_at <= date(?, '+1 day') ORDER BY date DESC"
+    let sql = "SELECT file_path, tool, session_id, cwd, date, started_at, ended_at, first_prompt, custom_title, files_touched FROM sessions WHERE $scope_clause AND date >= date(?, '-2 days') AND date <= date(?, '+1 day') ORDER BY date DESC"
     let st = db.prepare(sql) catch { e => return .Err(e.message) }
     defer st.finalize()
     let bi: i32 = 1
@@ -883,8 +1005,15 @@ pub fn run_why(db: Db, args: WhyArgs, default_cwd: str) -> Result<(WhyPayload, O
         let first_p = st.col_str(7)
         let cust_t = st.col_str(8)
         let ft_json = st.col_str(9)
-        let touched = parse_json_str_array(ft_json)
 
+        // Require commit author time to fall inside [session_start, session_end + SLACK_AFTER_MS]
+        // (matches src/why/correlate.ts:147-150).
+        let start_ms = if !started.is_empty() { parse_iso_ms(started) ?? -1 } else { parse_iso_ms("${r_date}T00:00:00.000Z") ?? -1 }
+        let end_ms = if !ended.is_empty() { parse_iso_ms(ended) ?? -1 } else { parse_iso_ms("${r_date}T23:59:59.999Z") ?? -1 }
+        if authored_ms < 0 || start_ms < 0 || end_ms < 0 { continue }
+        if !(start_ms <= authored_ms && authored_ms <= end_ms + why_slack_ms) { continue }
+
+        let touched = parse_json_str_array(ft_json)
         let overlap: Vec<str> = []
         for cf in commit.files {
             for tf in touched {
@@ -939,11 +1068,94 @@ pub fn run_why(db: Db, args: WhyArgs, default_cwd: str) -> Result<(WhyPayload, O
         })
     }
 
-    let is_empty = sessions.is_empty()
+    // For file targets, compute abandoned attempts: repo sessions that touched the file,
+    // finished more than SLACK_AFTER_MS ago, and have no file-history commit in their window.
+    let unlanded: Vec<WhySessionEvidenceOut> = []
+    if file_target_path is .Some(raw_fp) {
+        let rel_target = normalize_why_file_rel(raw_fp, cwd, repo.current_worktree)
+        if !rel_target.is_empty() {
+            let commit_times: Vec<i64> = []
+            if run_git(repo.current_worktree, ["log", "--follow", "--format=%aI", "-n", "500", "--", rel_target.clone()]) is .Some(hist_raw) {
+                for l in hist_raw.lines() {
+                    if parse_iso_ms(l.trim()) is .Some(tms) { commit_times.push(tms) }
+                }
+            }
+            let now_t = now_epoch_ms()
+            let (u_scope, u_binds) = repo_scope_sql(repo, false)
+            let u_sql = "SELECT file_path, tool, session_id, cwd, date, started_at, ended_at, first_prompt, custom_title, files_touched FROM sessions WHERE $u_scope AND files_touched LIKE ? ESCAPE '\\' ORDER BY created_at DESC, date DESC"
+            if (try db.prepare(u_sql)) is .Ok(ust) {
+                defer ust.finalize()
+                let u_bound = try {
+                    let ui: i32 = 1
+                    for b in u_binds {
+                        ust.bind_text(ui, b)?
+                        ui += 1
+                    }
+                    ust.bind_text(ui, "%${escape_like(basename_of(rel_target))}%")?
+                    true
+                } catch { SqlError { .. } => false }
+                if u_bound {
+                    let ex_q = build_fts_query(basename_of(rel_target))
+                    while ust.step() ?? false {
+                        if unlanded.len() >= limit { break }
+                        let ufp = ust.col_str(0)
+                        let utool = ust.col_str(1)
+                        let usid = ust.col_str(2)
+                        let ucwd = ust.col_str(3)
+                        let udate = ust.col_str(4)
+                        let ustart = ust.col_str(5)
+                        let uend = ust.col_str(6)
+                        let ufirst = ust.col_str(7)
+                        let ucust = ust.col_str(8)
+                        let uft = parse_json_str_array(ust.col_str(9))
+                        let exact_touch = false
+                        for tf in uft {
+                            let trel = normalize_why_file_rel(tf, ucwd, repo.current_worktree)
+                            if trel == rel_target || tf == rel_target || tf.ends_with("/$rel_target") {
+                                exact_touch = true
+                                break
+                            }
+                        }
+                        if !exact_touch { continue }
+                        let s_ms = if !ustart.is_empty() { parse_iso_ms(ustart) ?? -1 } else { parse_iso_ms("${udate}T00:00:00.000Z") ?? -1 }
+                        let e_ms = if !uend.is_empty() { parse_iso_ms(uend) ?? -1 } else { parse_iso_ms("${udate}T23:59:59.999Z") ?? -1 }
+                        if s_ms < 0 || e_ms < 0 { continue }
+                        if e_ms + why_slack_ms > now_t { continue }
+                        let landed = false
+                        for ct in commit_times {
+                            if s_ms <= ct && ct <= e_ms + why_slack_ms {
+                                landed = true
+                                break
+                            }
+                        }
+                        if landed { continue }
+                        let uhead = if !ucust.is_empty() { move ucust } else { move ufirst }
+                        let uend_opt: Option<str> = if uend.is_empty() { .None } else { .Some(move uend) }
+                        let ures = build_resume_command(utool, ucwd, usid, ufp)
+                        let uex = fetch_session_excerpts(db, ufp, ex_q)
+                        unlanded.push(WhySessionEvidenceOut {
+                            file_path: move ufp,
+                            tool: move utool,
+                            session_id: move usid,
+                            started_at: if ustart.is_empty() { move udate } else { move ustart },
+                            ended_at: uend_opt,
+                            headline: move uhead,
+                            overlapping_files: [rel_target.clone()],
+                            confidence: "time-only",
+                            excerpts: move uex,
+                            resume: move ures,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    let is_empty = sessions.is_empty() && unlanded.is_empty()
     let payload = WhyPayload {
         commit: .Some(move commit),
         sessions: move sessions,
-        unlanded_attempts: [],
+        unlanded_attempts: move unlanded,
     }
     let sent: Option<str> = if is_empty { .Some("No sessions correlate to this target.") } else { .None }
     .Ok((move payload, move sent))
@@ -956,7 +1168,7 @@ pub fn list_repo_resources(db: Db, cwd: str) -> Vec<mcp.Resource> needs { Sqlite
     let (scope_clause, binds) = repo_scope_sql(repo, false)
     let total_count: u64 = 0
     {
-        let cnt_st = db.prepare("SELECT count(*) FROM sessions WHERE $scope_clause") catch {
+        let cnt_st = db.prepare("SELECT COUNT(DISTINCT session_id) FROM sessions WHERE $scope_clause") catch {
             SqlError { .. } => return []
         }
         defer cnt_st.finalize()
@@ -971,7 +1183,7 @@ pub fn list_repo_resources(db: Db, cwd: str) -> Vec<mcp.Resource> needs { Sqlite
         }
     }
 
-    let sql = "SELECT session_id, tool, date, custom_title, first_prompt FROM sessions WHERE $scope_clause ORDER BY date DESC, mtime DESC LIMIT ?"
+    let sql = "SELECT session_id, tool, date, custom_title, first_prompt, MAX(created_at) AS created_at FROM sessions WHERE $scope_clause GROUP BY session_id ORDER BY created_at DESC, date DESC LIMIT ?"
     let st = db.prepare(sql) catch { SqlError { .. } => return [] }
     defer st.finalize()
     let bi: i32 = 1

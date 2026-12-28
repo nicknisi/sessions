@@ -100,6 +100,196 @@ pub fn build_resume_command(tool: str, cwd: str, session_id: str, file_path: str
     move cd
 }
 
+
+// ——— CJK bigram side index (matches src/cjk.ts) ———
+
+pub fn is_cjk_scalar(cp: u32) -> bool {
+    (cp >= 0x4E00u32 && cp <= 0x9FFFu32) ||
+    (cp >= 0x3400u32 && cp <= 0x4DBFu32) ||
+    (cp >= 0x20000u32 && cp <= 0x2FA1Fu32) ||
+    (cp >= 0xF900u32 && cp <= 0xFAFFu32) ||
+    (cp >= 0x3040u32 && cp <= 0x309Fu32) ||
+    (cp >= 0x30A0u32 && cp <= 0x30FFu32) ||
+    (cp >= 0x31F0u32 && cp <= 0x31FFu32) ||
+    (cp >= 0xFF65u32 && cp <= 0xFF9Fu32) ||
+    (cp >= 0xAC00u32 && cp <= 0xD7AFu32) ||
+    (cp >= 0x1100u32 && cp <= 0x11FFu32) ||
+    (cp >= 0x3130u32 && cp <= 0x318Fu32) ||
+    (cp >= 0xA960u32 && cp <= 0xA97Fu32) ||
+    (cp >= 0xD7B0u32 && cp <= 0xD7FFu32) ||
+    cp == 0x30FCu32
+}
+
+pub fn has_cjk(text: str) -> bool {
+    for c in text.chars() {
+        if is_cjk_scalar(c) { return true }
+    }
+    false
+}
+
+priv struct CjkSeg {
+    is_cjk: bool
+    chars: Vec<std.text.Char>
+    glued: bool
+}
+
+priv fn cjk_segment(text: str) -> Vec<CjkSeg> {
+    let out: Vec<CjkSeg> = []
+    let separated = true
+    for c in text.chars() {
+        let cjk = is_cjk_scalar(c)
+        let is_let = cjk || std.text.is_alphanumeric(c)
+        if !is_let {
+            separated = true
+            continue
+        }
+        if !separated && !out.is_empty() && out[out.len() - 1].is_cjk == cjk {
+            let last = out.len() - 1
+            out[last].chars.push(c)
+        } else {
+            let glued = !separated && !out.is_empty()
+            out.push(CjkSeg { is_cjk: cjk, chars: [c], glued })
+        }
+        separated = false
+    }
+    move out
+}
+
+priv fn seg_touches_cjk(segs: [CjkSeg], i: u64) -> bool {
+    let prev_hit = i > 0 && segs[i - 1].is_cjk && segs[i].glued
+    let next_hit = i + 1 < segs.len() && segs[i + 1].is_cjk && segs[i + 1].glued
+    prev_hit || next_hit
+}
+
+priv fn scalars_to_str(cs: [std.text.Char]) -> str {
+    let s = ""
+    for cp in cs { std.text.push_char(mut s, cp) }
+    move s
+}
+
+priv fn cjk_bigrams_of(cs: [std.text.Char]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i + 1 < cs.len() {
+        let bi = ""
+        std.text.push_char(mut bi, cs[i])
+        std.text.push_char(mut bi, cs[i + 1])
+        out.push(move bi)
+        i += 1
+    }
+    move out
+}
+
+/// Produce the bigram + glued-Latin + tail-char text for `session_cjk_fts` / `message_cjk_fts`.
+/// Returns `""` when `text` has no CJK characters so the side indexes stay sparse.
+pub fn cjk_index_text(text: str) -> str {
+    if !has_cjk(text) { return "" }
+    let segs = cjk_segment(text)
+    let tokens: Vec<str> = []
+    let tails: Vec<str> = []
+    let tail_seen: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < segs.len() {
+        let seg = segs[i]
+        if !seg.is_cjk {
+            if seg_touches_cjk(segs.view_of(), i) {
+                tokens.push(scalars_to_str(seg.chars.view_of()))
+            }
+        } else if seg.chars.len() == 1 {
+            tokens.push(scalars_to_str(seg.chars.view_of()))
+        } else if seg.chars.len() > 1 {
+            for bi in cjk_bigrams_of(seg.chars.view_of()) {
+                tokens.push(bi.clone())
+            }
+            let last_s = ""
+            std.text.push_char(mut last_s, seg.chars[seg.chars.len() - 1])
+            if tail_seen.insert(last_s.clone()) {
+                tails.push(move last_s)
+            }
+        }
+        i += 1
+    }
+    for t in tails { tokens.push(t.clone()) }
+    std.text.join(tokens, " ")
+}
+
+priv fn cjk_term_expr(term: str) -> str {
+    let clean = term.replace("\"", "").replace("'", "").trim()
+    if clean.is_empty() { return "" }
+    if !has_cjk(clean) { return "\"$clean\"" }
+    let segs = cjk_segment(clean)
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while i < segs.len() {
+        let seg = segs[i]
+        if !seg.is_cjk {
+            if seg_touches_cjk(segs.view_of(), i) {
+                parts.push("\"${scalars_to_str(seg.chars.view_of())}\"")
+            }
+        } else if seg.chars.len() == 1 {
+            parts.push("\"${scalars_to_str(seg.chars.view_of())}\"*")
+        } else if seg.chars.len() > 1 {
+            let bis = cjk_bigrams_of(seg.chars.view_of())
+            parts.push("\"${std.text.join(bis, " ")}\"")
+        }
+        i += 1
+    }
+    if parts.is_empty() { return "" }
+    if parts.len() == 1 { return parts[0].clone() }
+    "(${std.text.join(parts, " AND ")})"
+}
+
+pub fn build_cjk_query(raw: str) -> str {
+    let exprs: Vec<str> = []
+    for tok in raw.split(" ") {
+        let t = tok.trim()
+        if t.is_empty() { continue }
+        let e = cjk_term_expr(t)
+        if !e.is_empty() { exprs.push(move e) }
+    }
+    std.text.join(exprs, " OR ")
+}
+
+pub fn build_cjk_snippet(text: str, raw_query: str) -> str {
+    let hay = unicode_lower(text)
+    let best_byte: Option<u64> = .None
+    for tok in raw_query.split(" ") {
+        let t = unicode_lower(tok.replace("\"", "").replace("'", "").trim())
+        if t.is_empty() { continue }
+        if (try hay.find(t)) is .Ok(pos) {
+            let better = match best_byte { .Some(b) => pos < b, .None => true }
+            if better { best_byte = .Some(pos) }
+        }
+    }
+    let starts: Vec<u64> = []
+    let off: u64 = 0
+    while off < text.len() {
+        starts.push(off)
+        let dec = std.text.decode_char(text, off)
+        off += dec.len
+    }
+    let total_chars = starts.len()
+    if total_chars == 0 { return "" }
+    let match_char: u64 = 0
+    if best_byte is .Some(bb) {
+        let ci: u64 = 0
+        while ci < total_chars {
+            if starts[ci] >= bb {
+                match_char = ci
+                break
+            }
+            ci += 1
+        }
+    }
+    let start_c: u64 = if match_char > 25 { match_char - 25 } else { 0 }
+    let end_c: u64 = if start_c + 100 < total_chars { start_c + 100 } else { total_chars }
+    let b_start = starts[start_c]
+    let b_end = if end_c < total_chars { starts[end_c] } else { text.len() }
+    let prefix = if start_c > 0 { "…" } else { "" }
+    let suffix = if end_c < total_chars { "…" } else { "" }
+    "$prefix${text[b_start..b_end]}$suffix"
+}
+
 pub fn build_fts_query(query: str) -> str {
     let cleaned = query.replace("'", "").replace("\"", "")
     let bytes = std.bytes.of_str(cleaned)
@@ -239,6 +429,7 @@ priv struct RawMsgHit {
     msg_index: i64
     role: str
     rank: f64
+    from_cjk: bool
 }
 
 priv struct MsgAgg {
@@ -250,6 +441,7 @@ priv struct MsgAgg {
 priv struct SessionFtsHit {
     rowid: i64
     rank: f64
+    from_cjk: bool
 }
 
 priv struct RankedSession {
@@ -260,6 +452,24 @@ priv struct RankedSession {
 }
 
 priv fn insert_top3_hit(mut hits: Vec<RawMsgHit>, move cand: RawMsgHit) {
+    // Deduplicate by msg_index when primary and CJK lanes match the same message.
+    let d: u64 = 0
+    while d < hits.len() {
+        if hits[d].msg_index == cand.msg_index {
+            if cand.rank < hits[d].rank { hits[d].rank = cand.rank }
+            if !cand.from_cjk {
+                hits[d].from_cjk = false
+                hits[d].rowid = cand.rowid
+            }
+            hits.sort_by { a, b =>
+                if a.rank < b.rank { .Less }
+                else if a.rank > b.rank { .Greater }
+                else { .Equal }
+            }
+            return
+        }
+        d += 1
+    }
     // Keep up to 3 lowest (most negative) ranks in ascending rank order.
     let i: u64 = 0
     while i < hits.len() && hits[i].rank <= cand.rank {
@@ -275,12 +485,14 @@ priv fn insert_top3_hit(mut hits: Vec<RawMsgHit>, move cand: RawMsgHit) {
             msg_index: hits[prev].msg_index,
             role: hits[prev].role.clone(),
             rank: hits[prev].rank,
+            from_cjk: hits[prev].from_cjk,
         }
         hits[prev] = RawMsgHit {
             rowid: hits[j].rowid,
             msg_index: hits[j].msg_index,
             role: hits[j].role.clone(),
             rank: hits[j].rank,
+            from_cjk: hits[j].from_cjk,
         }
         hits[j] = move a
         j -= 1
@@ -353,6 +565,16 @@ priv fn fetch_msg_snippet(db: Db, rowid: i64, fts_query: str) -> str needs { Sql
     st.bind_text(2, fts_query)?
     if st.step()? { return st.col_str(0) }
     ""
+}
+
+priv fn fetch_msg_cjk_snippet(db: Db, rowid: i64, raw_query: str) -> Option<str> needs { Sqlite } {
+    let st = db.prepare("SELECT text FROM message_fts WHERE rowid = ?") catch { SqlError { .. } => return .None }
+    defer st.finalize()
+    if (try st.bind_i64(1, rowid)) is .Err(_) { return .None }
+    if st.step() ?? false {
+        return .Some(build_cjk_snippet(st.col_str(0), raw_query))
+    }
+    .None
 }
 
 priv fn fetch_session_snippet(db: Db, rowid: i64, fts_query: str) -> str needs { Sqlite } fails { SqlError } {
@@ -489,7 +711,7 @@ pub fn search_sessions_with_exclude(db: Db, args: SearchSessionsArgs, exclude: O
                 .None => true
             }
             if keep {
-                session_hits.insert(fp.clone(), SessionFtsHit { rowid: rid, rank })
+                session_hits.insert(fp.clone(), SessionFtsHit { rowid: rid, rank, from_cjk: false })
             }
             if seen_paths.insert(fp.clone()) {
                 candidate_paths.push(move fp)
@@ -520,9 +742,64 @@ pub fn search_sessions_with_exclude(db: Db, args: SearchSessionsArgs, exclude: O
             }
             if weighted < agg.best { agg.best = weighted }
             if msg_idx >= 0 {
-                insert_top3_hit(mut agg.hits, RawMsgHit { rowid: rid, msg_index: msg_idx, role: move role, rank: weighted })
+                insert_top3_hit(mut agg.hits, RawMsgHit { rowid: rid, msg_index: msg_idx, role: move role, rank: weighted, from_cjk: false })
             }
             msg_aggs.insert(move fp, move agg)
+        }
+    }
+
+    // CJK side-index lane (session_cjk_fts & message_cjk_fts): merges matches before
+    // candidate ranking so unspaced Han/Kana/Hangul queries and glued-Latin hits match.
+    let cjk_q = build_cjk_query(query)
+    if !cjk_q.is_empty() {
+        if (try db.prepare(
+            "SELECT rowid, file_path, bm25(session_cjk_fts, 0.0, 10.0, 6.0, 5.0, 2.0, 0.5) FROM session_cjk_fts WHERE session_cjk_fts MATCH ?",
+        )) is .Ok(cst) {
+            defer cst.finalize()
+            if (try cst.bind_text(1, cjk_q)) is .Ok(_) {
+                while cst.step() ?? false {
+                    let rid = cst.col_i64(0)
+                    let fp = cst.col_str(1)
+                    let rank = cst.col_f64(2)
+                    if session_hits.remove(fp) is .Some(prev) {
+                        let best_r = if rank < prev.rank { rank } else { prev.rank }
+                        session_hits.insert(fp.clone(), SessionFtsHit { rowid: prev.rowid, rank: best_r, from_cjk: prev.from_cjk })
+                    } else {
+                        session_hits.insert(fp.clone(), SessionFtsHit { rowid: rid, rank, from_cjk: true })
+                    }
+                    if seen_paths.insert(fp.clone()) {
+                        candidate_paths.push(move fp)
+                    }
+                }
+            }
+        }
+
+        if (try db.prepare(
+            "SELECT m.rowid, m.file_path, m.msg_index, m.role, bm25(message_cjk_fts, 0.0, 1.0) FROM message_cjk_fts JOIN message_fts m ON m.rowid = message_cjk_fts.rowid WHERE message_cjk_fts MATCH ?",
+        )) is .Ok(cmst) {
+            defer cmst.finalize()
+            if (try cmst.bind_text(1, cjk_q)) is .Ok(_) {
+                while cmst.step() ?? false {
+                    let rid = cmst.col_i64(0)
+                    let fp = cmst.col_str(1)
+                    let msg_idx = cmst.col_i64(2)
+                    let role = cmst.col_str(3)
+                    let raw_rank = cmst.col_f64(4)
+                    let weighted = if role == "user" { raw_rank * USER_HIT_BOOST } else { raw_rank }
+                    if seen_paths.insert(fp.clone()) {
+                        candidate_paths.push(fp.clone())
+                    }
+                    let agg = match msg_aggs.remove(fp) {
+                        .Some(existing) => move existing
+                        .None => MsgAgg { best: 0.0, hits: [] }
+                    }
+                    if weighted < agg.best { agg.best = weighted }
+                    if msg_idx >= 0 {
+                        insert_top3_hit(mut agg.hits, RawMsgHit { rowid: rid, msg_index: msg_idx, role: move role, rank: weighted, from_cjk: true })
+                    }
+                    msg_aggs.insert(move fp, move agg)
+                }
+            }
         }
     }
 
@@ -565,7 +842,7 @@ pub fn search_sessions_with_exclude(db: Db, args: SearchSessionsArgs, exclude: O
             let s_rid: Option<i64> = .None
             if session_hits.get_view(meta.file_path) is .Some(sh) {
                 srank = sh.rank
-                s_rid = .Some(sh.rowid)
+                if !sh.from_cjk { s_rid = .Some(sh.rowid) }
             }
             let mrank: f64 = 0.0
             let top_hits: Vec<RawMsgHit> = []
@@ -599,7 +876,11 @@ pub fn search_sessions_with_exclude(db: Db, args: SearchSessionsArgs, exclude: O
         let entry = ranked[idx]
         let formatted_hits: Vec<MessageHitOut> = []
         for mh in entry.top_msg_hits {
-            let snip = fetch_msg_snippet(db, mh.rowid, fts_query) ?? ""
+            let snip = if mh.from_cjk {
+                fetch_msg_cjk_snippet(db, mh.rowid, query) ?? ""
+            } else {
+                fetch_msg_snippet(db, mh.rowid, fts_query) ?? ""
+            }
             formatted_hits.push(MessageHitOut {
                 index: mh.msg_index.to_u64(),
                 role: mh.role.clone(),

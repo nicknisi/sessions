@@ -23,7 +23,11 @@ blood build sessions_blood.main -o sessions-blood
 # Incremental SQLite v14 index refresh
 ./sessions-blood index
 
-# Manage out-of-process O1 JSON-RPC plugins (native or JS/TS via plugin-bridge.ts)
+# For JS/TS plugins, install plugin-bridge.ts under data_dir() (or set SESSIONS_PLUGIN_BRIDGE)
+mkdir -p ~/.local/share/sessions
+install -m 0755 plugin-bridge.ts ~/.local/share/sessions/plugin-bridge.ts
+
+# Manage out-of-process O1 JSON-RPC plugins (native plugin.json or JS/TS via plugin-bridge.ts)
 ./sessions-blood plugin add /path/to/plugin
 ./sessions-blood plugin list
 ./sessions-blood plugin remove <name>

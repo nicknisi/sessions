@@ -21,6 +21,10 @@ pub struct SessionMessageOut {
     pub text: str
     @std.Json(omit_empty: true)
     pub tools: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true)
+    pub branch: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub fork: Option<PiForkMarker> = .None
 }
 
 @derive(std.Json, Eq, Show)
@@ -350,52 +354,99 @@ priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
     })?
 }
 
-priv fn ensure_index_db(mut cached: Option<Db>) -> Result<Db, SqlError> needs { Sqlite, std.sys.Env } {
-    if cached is .Some(db) { return .Ok(db) }
-    match try Db.open_ro(index_db_path()) {
-        .Ok(db) => {
-            cached = .Some(db)
-            .Ok(db)
-        }
-        .Err(e) => .Err(e)
-    }
+priv const INDEX_REFRESH_TTL_MS: i64 = 5000
+
+priv struct IndexHandle {
+    db: Option<Db>
+    last_refresh_ms: i64
 }
 
-/// Read session bytes from live disk, OpenCode SQLite, installed O1 plugin, or vault archive.
+priv fn ensure_index_db(mut handle: IndexHandle) -> Result<Db, SqlError> needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let external = (std.sys.Env.var("SESSIONS_REFRESH") ?? "") == "external"
+    if external {
+        if handle.db is .Some(db) { return .Ok(db) }
+        return match try Db.open_ro(index_db_path()) {
+            .Ok(db) => {
+                handle.db = .Some(db)
+                .Ok(db)
+            }
+            .Err(e) => .Err(e)
+        }
+    }
+
+    let db = match handle.db {
+        .Some(d) => d
+        .None => {
+            let db_p = index_db_path()
+            if (try std.path.parent(db_p)) is .Ok(par) && !par.is_empty() {
+                let _ = try std.sys.Fs.make_dir_all(par)
+            }
+            let d = match try Db.open_rw(db_p) {
+                .Ok(opened) => opened
+                .Err(e) => return .Err(e)
+            }
+            if (try ensure_schema(d)) is .Err(e) {
+                d.close()
+                return .Err(e)
+            }
+            handle.db = .Some(d)
+            d
+        }
+    }
+
+    let now = now_epoch_ms()
+    if handle.last_refresh_ms == 0 || (now - handle.last_refresh_ms) >= INDEX_REFRESH_TTL_MS {
+        let _ = try refresh_index_db(db, true)
+        handle.last_refresh_ms = now_epoch_ms()
+    }
+    .Ok(db)
+}
+
+/// Read session bytes from OpenCode SQLite, plugin reader (for plugin-owned files),
+/// live transcript disk, or vault archive.
 priv fn read_session_any(
     file_path: str,
     plugins: [InstalledPlugin],
-    mut index_db: Option<Db>,
+    mut index_db: IndexHandle,
 ) -> Option<Vec<u8>> needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if is_opencode_path(file_path) {
         if read_opencode_session_bytes(file_path) is .Some(raw) {
             return .Some(move raw)
         }
     }
-    if read_session_bytes(file_path) is .Some(raw) {
-        return .Some(move raw)
-    }
-    let target_plugin: Option<(u64, str)> = find_plugin_for_path(plugins, file_path)
-    if target_plugin is .None {
-        if ensure_index_db(mut index_db) is .Ok(db) {
-            if (try db.prepare("SELECT tool FROM sessions WHERE file_path = ? LIMIT 1")) is .Ok(st) {
-                defer st.finalize()
-                if (try st.bind_text(1, file_path)) is .Ok(_) && (st.step() ?? false) {
-                    let tool = st.col_str(0)
-                    if find_plugin_for_tool(plugins, tool) is .Some(idx) {
-                        target_plugin = .Some((idx, move tool))
+
+    // Route plugin-owned files through their plugin reader BEFORE generic disk reads,
+    // because plugins backed by plain JSON/SQLite files would otherwise be read raw.
+    if plugins.len() > 0 {
+        let target_plugin: Option<(u64, str)> = find_plugin_for_path(plugins, file_path)
+        if target_plugin is .None {
+            if ensure_index_db(mut index_db) is .Ok(db) {
+                if (try db.prepare("SELECT tool FROM sessions WHERE file_path = ? LIMIT 1")) is .Ok(st) {
+                    defer st.finalize()
+                    if (try st.bind_text(1, file_path)) is .Ok(_) && (st.step() ?? false) {
+                        let tool = st.col_str(0)
+                        if find_plugin_for_tool(plugins, tool) is .Some(idx) {
+                            target_plugin = .Some((idx, move tool))
+                        }
                     }
                 }
             }
         }
-    }
-    if target_plugin is .Some((idx, tool_id)) {
-        if (try PluginClient.spawn(plugins[idx].manifest.command.view_of(), true)) is .Ok(client) {
-            defer PluginClient.close(move client)
-            if (try client.read_session(tool_id, file_path)) is .Ok(.Some(ns)) {
-                return .Some(serialize_normalized_session(ns))
+        if target_plugin is .Some((idx, tool_id)) {
+            if (try PluginClient.spawn(plugins[idx].manifest.command.view_of(), true)) is .Ok(client) {
+                defer PluginClient.close(move client)
+                if (try client.read_session(tool_id, file_path)) is .Ok(.Some(ns)) {
+                    return .Some(serialize_normalized_session(ns))
+                }
             }
+            // Fall back to vault if the plugin source is unavailable, without misparsing
+            // plugin-native files as JSONL.
+            return read_session_from_vault(file_path)
         }
+    }
+
+    if read_session_bytes(file_path) is .Some(raw) {
+        return .Some(move raw)
     }
     read_session_from_vault(file_path)
 }
@@ -403,7 +454,7 @@ priv fn read_session_any(
 priv fn handle_get_session_messages(
     args: GetSessionMessagesArgs,
     plugins: [InstalledPlugin],
-    mut index_db: Option<Db>,
+    mut index_db: IndexHandle,
 ) -> mcp.Tool.Result needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let offset = args.offset ?? 0
     let raw_limit = args.limit ?? 20
@@ -424,6 +475,8 @@ priv fn handle_get_session_messages(
             role: m.role.clone(),
             text: m.text.clone(),
             tools: tools_opt,
+            branch: m.branch.clone(),
+            fork: m.fork.clone(),
         })
         i += 1
     }
@@ -439,7 +492,7 @@ priv fn handle_get_session_messages(
 priv fn handle_get_session_digest(
     args: GetSessionDigestArgs,
     plugins: [InstalledPlugin],
-    mut index_db: Option<Db>,
+    mut index_db: IndexHandle,
 ) -> mcp.Tool.Result needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let .Some(raw) = read_session_any(args.file_path, plugins, mut index_db) else {
         return mcp.Tool.Result.error("Could not read session: ${args.file_path}")
@@ -453,7 +506,7 @@ priv fn handle_tool_call(
     plugins: [InstalledPlugin],
     client_name: Option<str>,
     server_start_ms: i64,
-    mut index_db: Option<Db>,
+    mut index_db: IndexHandle,
 ) -> mcp.Tool.Result needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if call.name == "search_sessions" {
         let args = match try call.decode<SearchSessionsArgs>() {
@@ -671,7 +724,7 @@ priv fn handle_tool_call(
 priv fn handle_read_resource(
     req: mcp.Resource.Read,
     plugins: [InstalledPlugin],
-    mut index_db: Option<Db>,
+    mut index_db: IndexHandle,
     mut session: mcp.Session,
 ) needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let prefix = "sessions://"
@@ -879,8 +932,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
             let target = args[1]
             let plugins = load_installed_plugins(false)
             return provide { Sqlite } {
-                let index_db: Option<Db> = .None
-                defer { if index_db is .Some(db) { db.close() } }
+                let index_db = IndexHandle { db: .None, last_refresh_ms: 0 }
+                defer { if index_db.db is .Some(db) { db.close() } }
                 let fp = target.clone()
                 if !(std.sys.Fs.exists(fp) ?? false) {
                     if ensure_index_db(mut index_db) is .Ok(db) {
@@ -917,9 +970,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
     provide { Sqlite } {
         let server_start_ms = now_epoch_ms()
         let client_name: Option<str> = .None
-        let index_db: Option<Db> = .None
+        let index_db = IndexHandle { db: .None, last_refresh_ms: 0 }
         defer {
-            if index_db is .Some(db) { db.close() }
+            if index_db.db is .Some(db) { db.close() }
         }
         try {
             let catalog = build_catalog()?

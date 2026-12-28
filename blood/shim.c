@@ -67,6 +67,10 @@ int32_t sessions_sql_bind_i64(uint64_t st_h, int32_t idx, int64_t val) {
     return sqlite3_bind_int64((sqlite3_stmt *)(uintptr_t)st_h, idx, val);
 }
 
+int64_t sessions_sql_last_insert_rowid(uint64_t db_h) {
+    return (int64_t)sqlite3_last_insert_rowid((sqlite3 *)(uintptr_t)db_h);
+}
+
 int32_t sessions_sql_step(uint64_t st_h) {
     return sqlite3_step((sqlite3_stmt *)(uintptr_t)st_h);
 }

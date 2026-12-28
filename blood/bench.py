@@ -48,7 +48,13 @@ def run_suite(exe: str, runs: int = 3):
             if not line:
                 err = p.stderr.read()
                 raise RuntimeError(f"{exe} EOF on {msg.get('method')}: {err}")
-            return dt, json.loads(line)
+            resp = json.loads(line)
+            if "error" in resp:
+                raise RuntimeError(f"{exe} JSON-RPC error on {msg.get('method')}: {resp['error']}")
+            result = resp.get("result")
+            if isinstance(result, dict) and result.get("isError"):
+                raise RuntimeError(f"{exe} tool isError on {msg.get('params', {}).get('name')}: {result}")
+            return dt, resp
 
         t_init, _ = rpc(
             {
@@ -71,7 +77,7 @@ def run_suite(exe: str, runs: int = 3):
         t_s2, _ = rpc({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "search_sessions", "arguments": {"query": "sqlite fts5", "limit": 10}}})
         metrics["search_warm_ms"].append(t_s2)
 
-        t_rec, _ = rpc({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "search_sessions", "arguments": {"limit": 10}}})
+        t_rec, r_rec = rpc({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "search_sessions", "arguments": {"limit": 10}}})
         metrics["recent_ms"].append(t_rec)
 
         t_gl, r_gl = rpc({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "grep_sessions", "arguments": {"pattern": "blood-lang", "limit": 20}}})
@@ -81,9 +87,17 @@ def run_suite(exe: str, runs: int = 3):
         metrics["grep_regex_ms"].append(t_gr)
 
         s1_sc = r_s1["result"]["structuredContent"]
-        target_session = s1_sc["results"][0]
-        fp = target_session["filePath"]
-        sid = target_session["sessionId"]
+        rec_sc = r_rec["result"]["structuredContent"]
+        override_fp = os.environ.get("BENCH_FILE_PATH")
+        override_sid = os.environ.get("BENCH_SESSION_ID")
+        if override_fp and override_sid:
+            fp, sid = override_fp, override_sid
+        else:
+            candidates = s1_sc.get("results") or rec_sc.get("results") or []
+            if not candidates:
+                raise RuntimeError("Index contains no sessions; run `sessions index` first or set BENCH_FILE_PATH/BENCH_SESSION_ID")
+            fp = candidates[0]["filePath"]
+            sid = candidates[0]["sessionId"]
 
         t_msg, r_msg = rpc({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "get_session_messages", "arguments": {"filePath": fp, "offset": 0, "limit": 20, "include_tools": True}}})
         metrics["messages_ms"].append(t_msg)
@@ -122,6 +136,8 @@ def run_suite(exe: str, runs: int = 3):
         metrics["res_list_ms"].append(t_rlist)
 
         t_rread, r_rread = rpc({"jsonrpc": "2.0", "id": 20, "method": "resources/read", "params": {"uri": f"sessions://{sid}"}})
+        if not r_rread.get("result", {}).get("contents"):
+            raise RuntimeError(f"{exe} resources/read returned empty contents for sessions://{sid}")
         metrics["res_read_ms"].append(t_rread)
 
         t_pget, r_pget = rpc({"jsonrpc": "2.0", "id": 21, "method": "prompts/get", "params": {"name": "recall", "arguments": {"topic": "blood"}}})

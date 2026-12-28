@@ -5,12 +5,48 @@ pub const USER_MAX: u64 = 200
 pub const ASSISTANT_MAX: u64 = 300
 priv const CODEX_SNIFF_LINES: u64 = 20
 
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct PiForkMarker {
+    pub from_index: u64
+    pub abandoned_count: u64
+    pub first_user_text: str
+    pub timestamp: str
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct PiFork {
+    pub at_line: u64
+    pub from_entry_id: str
+    pub abandoned_count: u64
+    pub first_user_text: str
+    pub timestamp: str
+    pub line_indexes: Vec<u64>
+}
+
+pub struct PiEntry {
+    pub id: str
+    pub parent_id: Option<str>
+    pub kind: str
+    pub timestamp: str
+    pub line_index: u64
+}
+
+pub struct PiTree {
+    pub entries: Vec<PiEntry>
+    pub active_ids: Set<str>
+    pub forks: Vec<PiFork>
+}
+
 pub struct ExtractedMessage {
     pub role: str
     pub text: str
     pub index: u64
     pub genuine: bool
     pub tools: Vec<str>
+    pub branch: Option<str> = .None
+    pub fork: Option<PiForkMarker> = .None
 }
 
 @derive(std.Json, Eq, Show)
@@ -490,11 +526,15 @@ pub fn extract_messages(raw: [u8]) -> Vec<ExtractedMessage> {
     if is_codex_transcript(raw) { return extract_codex_messages(raw) }
 
     let messages: Vec<ExtractedMessage> = []
+    let msg_lines: Vec<u64> = []
     let pending: Vec<str> = []
     let idx: u64 = 0
+    let line_no: u64 = 0
     let pos: u64 = 0
     while next_line_slice(raw, pos) is .Some((s, e, next)) {
         pos = next
+        let cur_line = line_no
+        line_no += 1
         if e <= s { continue }
         let line = raw[s..e]
         let c = std.json.Cursor.new(line)
@@ -512,6 +552,7 @@ pub fn extract_messages(raw: [u8]) -> Vec<ExtractedMessage> {
                 let genuine = is_genuine_user_turn(c, trimmed)
                 let tools = std.mem.take(mut pending)
                 messages.push(ExtractedMessage { role: "user", text: move text, index: idx, genuine, tools: move tools })
+                msg_lines.push(cur_line)
                 idx += 1
             }
         } else if t == "assistant" {
@@ -532,6 +573,7 @@ pub fn extract_messages(raw: [u8]) -> Vec<ExtractedMessage> {
                 let merged = std.mem.take(mut pending)
                 for tc in tools { merged.push(tc.clone()) }
                 messages.push(ExtractedMessage { role: "assistant", text: move text, index: idx, genuine: true, tools: move merged })
+                msg_lines.push(cur_line)
                 idx += 1
             } else if tools.len() > 0 {
                 if messages.len() > 0 {
@@ -554,7 +596,8 @@ pub fn extract_messages(raw: [u8]) -> Vec<ExtractedMessage> {
                     let genuine = is_genuine_user_turn(c, trimmed)
                     let tools = std.mem.take(mut pending)
                     messages.push(ExtractedMessage { role: "user", text: move text, index: idx, genuine, tools: move tools })
-                    idx += 1
+                    msg_lines.push(cur_line)
+                idx += 1
                 }
             } else if role == "assistant" {
                 let text = match m.opt_field("content") ?? .None {
@@ -566,7 +609,8 @@ pub fn extract_messages(raw: [u8]) -> Vec<ExtractedMessage> {
                     let merged = std.mem.take(mut pending)
                     for tc in tools { merged.push(tc.clone()) }
                     messages.push(ExtractedMessage { role: "assistant", text: move text, index: idx, genuine: true, tools: move merged })
-                    idx += 1
+                    msg_lines.push(cur_line)
+                idx += 1
                 } else if tools.len() > 0 {
                     if messages.len() > 0 {
                         let last = messages.len() - 1
@@ -578,7 +622,245 @@ pub fn extract_messages(raw: [u8]) -> Vec<ExtractedMessage> {
             }
         }
     }
+    annotate_pi_branches(mut messages, msg_lines.view_of(), raw)
     move messages
+}
+
+
+/// Build Pi `/tree` topology (matches `src/pi-tree.ts`). Returns `.None` for non-Pi
+/// transcripts after sniffing the first 20 lines.
+pub fn build_pi_tree(raw: [u8]) -> Option<PiTree> {
+    let line_starts: Vec<u64> = []
+    let line_ends: Vec<u64> = []
+    let pos: u64 = 0
+    while next_line_slice(raw, pos) is .Some((s, e, next)) {
+        pos = next
+        line_starts.push(s)
+        line_ends.push(e)
+    }
+
+    let sniff_end = if line_starts.len() < 20 { line_starts.len() } else { 20 }
+    let detected = false
+    let si: u64 = 0
+    while si < sniff_end {
+        let s = line_starts[si]
+        let e = line_ends[si]
+        if e > s {
+            let c = std.json.Cursor.new(raw[s..e])
+            let has_id = (c.opt_str("id") ?? .None).is_some()
+            let has_parent = (c.opt_field("parentId") ?? .None).is_some()
+            if has_id && has_parent {
+                detected = true
+                break
+            }
+        }
+        si += 1
+    }
+    if !detected { return .None }
+
+    let entries: Vec<PiEntry> = []
+    let li: u64 = 0
+    while li < line_starts.len() {
+        let s = line_starts[li]
+        let e = line_ends[li]
+        if e > s {
+            let c = std.json.Cursor.new(raw[s..e])
+            if (c.opt_str("id") ?? .None) is .Some(eid) {
+                entries.push(PiEntry {
+                    id: move eid,
+                    parent_id: c.opt_str("parentId") ?? .None,
+                    kind: (c.opt_str("type") ?? .None) ?? "",
+                    timestamp: (c.opt_str("timestamp") ?? .None) ?? "",
+                    line_index: li,
+                })
+            }
+        }
+        li += 1
+    }
+    if entries.is_empty() { return .None }
+
+    let by_id: Map<str, u64> = Map.new()
+    let ei: u64 = 0
+    while ei < entries.len() {
+        if !by_id.contains(entries[ei].id) {
+            by_id.insert(entries[ei].id.clone(), ei)
+        }
+        ei += 1
+    }
+
+    let parent_idx: Vec<i64> = Vec.with_capacity(entries.len())
+    ei = 0
+    while ei < entries.len() {
+        let resolved: i64 = match entries[ei].parent_id {
+            .Some(pid) => match by_id.lookup(pid) {
+                .Some(pidx) => pidx.to_i64()
+                .None => ei.to_i64() - 1
+            }
+            .None => ei.to_i64() - 1
+        }
+        parent_idx.push(resolved)
+        ei += 1
+    }
+
+    let active_idx: Set<u64> = Set.new()
+    let cur: i64 = entries.len().to_i64() - 1
+    while cur >= 0 {
+        let ucur = cur.to_u64()
+        if !active_idx.insert(ucur) { break }
+        cur = parent_idx[ucur]
+    }
+
+    let active_ids: Set<str> = Set.new()
+    if cur >= 0 {
+        for e in entries { let _ = active_ids.insert(e.id.clone()) }
+        return .Some(PiTree { entries: move entries, active_ids: move active_ids, forks: [] })
+    }
+    for idx in active_idx.items_view() {
+        let _ = active_ids.insert(entries[idx].id.clone())
+    }
+
+    let child_idx: Map<u64, Vec<u64>> = Map.new()
+    ei = 0
+    while ei < entries.len() {
+        let p = parent_idx[ei]
+        if p >= 0 {
+            let up = p.to_u64()
+            let kids = child_idx.remove(up) ?? []
+            kids.push(ei)
+            child_idx.insert(up, move kids)
+        }
+        ei += 1
+    }
+
+    let forks: Vec<PiFork> = []
+    ei = 0
+    while ei < entries.len() {
+        if !active_idx.contains(ei) {
+            let p = parent_idx[ei]
+            if p >= 0 && active_idx.contains(p.to_u64()) {
+                let members: Vec<u64> = []
+                let seen_m: Set<u64> = Set.new()
+                let stack: Vec<u64> = [ei]
+                while !stack.is_empty() {
+                    let cidx = stack.pop() catch { NotFound { .. } => break }
+                    if !seen_m.insert(cidx) { continue }
+                    members.push(cidx)
+                    if child_idx.lookup(cidx) is .Some(kids) {
+                        for k in kids { stack.push(k) }
+                    }
+                }
+                members.sort()
+                let first_user_text = ""
+                let line_indexes: Vec<u64> = Vec.with_capacity(members.len())
+                for m in members {
+                    let mli = entries[m].line_index
+                    line_indexes.push(mli)
+                    if first_user_text.is_empty() {
+                        let s = line_starts[mli]
+                        let e = line_ends[mli]
+                        if e > s {
+                            let c = std.json.Cursor.new(raw[s..e])
+                            let t = (c.opt_str("type") ?? .None) ?? ""
+                            if t == "message" {
+                                if (c.opt_field("message") ?? .None) is .Some(msg_f) {
+                                    if ((msg_f.opt_str("role") ?? .None) ?? "") == "user" {
+                                        let ut = match msg_f.opt_field("content") ?? .None {
+                                            .Some(cf) => strip_injected(extract_cursor_text_blocks(cf, "text", "input_text")).trim()
+                                            .None => ""
+                                        }
+                                        if !ut.is_empty() && is_genuine_user_turn(c, ut) {
+                                            first_user_text = cap_str(ut, 80)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                forks.push(PiFork {
+                    at_line: entries[ei].line_index,
+                    from_entry_id: entries[p.to_u64()].id.clone(),
+                    abandoned_count: members.len(),
+                    first_user_text: move first_user_text,
+                    timestamp: entries[ei].timestamp.clone(),
+                    line_indexes: move line_indexes,
+                })
+            }
+        }
+        ei += 1
+    }
+
+    .Some(PiTree {
+        entries: move entries,
+        active_ids: move active_ids,
+        forks: move forks,
+    })
+}
+
+priv fn annotate_pi_branches(mut messages: Vec<ExtractedMessage>, msg_lines: [u64], raw: [u8]) {
+    let .Some(tree) = build_pi_tree(raw) else { return }
+    if tree.forks.is_empty() { return }
+    let line_to_entry: Map<u64, u64> = Map.new()
+    let id_to_line: Map<str, u64> = Map.new()
+    let ei: u64 = 0
+    while ei < tree.entries.len() {
+        line_to_entry.insert(tree.entries[ei].line_index, ei)
+        if !id_to_line.contains(tree.entries[ei].id) {
+            id_to_line.insert(tree.entries[ei].id.clone(), tree.entries[ei].line_index)
+        }
+        ei += 1
+    }
+
+    let any = false
+    let i: u64 = 0
+    while i < messages.len() && i < msg_lines.len() {
+        if line_to_entry.lookup(msg_lines[i]) is .Some(eidx) {
+            if !tree.active_ids.contains(tree.entries[eidx].id) {
+                messages[i].branch = .Some("abandoned")
+                any = true
+            }
+        }
+        i += 1
+    }
+    if !any { return }
+
+    for fork in tree.forks {
+        let fset: Set<u64> = Set.new()
+        for li in fork.line_indexes { let _ = fset.insert(li) }
+        let in_fork: Vec<u64> = []
+        let mi: u64 = 0
+        while mi < messages.len() && mi < msg_lines.len() {
+            if fset.contains(msg_lines[mi]) { in_fork.push(mi) }
+            mi += 1
+        }
+        if in_fork.is_empty() { continue }
+        let from_line = id_to_line.lookup(fork.from_entry_id) ?? 0u64
+        let before: i64 = -1
+        let after: i64 = -1
+        mi = 0
+        while mi < messages.len() && mi < msg_lines.len() {
+            let is_active = match line_to_entry.lookup(msg_lines[mi]) {
+                .Some(eidx) => tree.active_ids.contains(tree.entries[eidx].id)
+                .None => false
+            }
+            if is_active {
+                if msg_lines[mi] <= from_line {
+                    before = mi.to_i64()
+                } else {
+                    after = mi.to_i64()
+                    break
+                }
+            }
+            mi += 1
+        }
+        let from_idx: u64 = if before >= 0 { before.to_u64() } else if after >= 0 { after.to_u64() } else { in_fork[0] }
+        messages[in_fork[0]].fork = .Some(PiForkMarker {
+            from_index: from_idx,
+            abandoned_count: in_fork.len(),
+            first_user_text: fork.first_user_text.clone(),
+            timestamp: fork.timestamp.clone(),
+        })
+    }
 }
 
 priv fn make_digest_candidate(all: [DigestExchange], message_count: u64, k: u64) -> SessionDigest {

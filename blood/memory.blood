@@ -18,6 +18,18 @@ pub struct MemoryEntryOut {
     pub scope: str
 }
 
+@derive(std.Json)
+priv struct GroupsConfigFile {
+    groups: Map<str, std.json.Value>
+}
+
+pub struct PrimerMemoryRow {
+    pub text: str
+    pub kind: str
+    pub scope: str
+    pub always_on: bool
+}
+
 @derive(std.Json, Eq, Show)
 pub struct WithheldOut {
     pub count: u64
@@ -67,16 +79,20 @@ pub fn is_scan_clean(text: str) -> bool {
         off += dec.len
     }
 
-    // 2. Fast literal pre-check: 99%+ of clean sentences carry none of these triggers,
-    // avoiding per-call regex DFA compilation entirely.
+    // 2. Fast literal pre-check: every cue is a whitespace-free token that MUST appear
+    // in any match of the corresponding regex below (so tabs, newlines, or multiple spaces
+    // can never bypass the gate), avoiding per-call DFA compilation on clean text.
     let has_secret_cue = text.contains("sk-") || text.contains("AKIA") || text.contains("gh") ||
         text.contains("github_pat_") || text.contains("xox") || text.contains("ntn_") ||
         text.contains("AIza") || text.contains("Bearer") || text.contains("eyJ") ||
-        text.contains("PRIVATE KEY-----")
+        (text.contains("-----BEGIN") && text.contains("PRIVATE") && text.contains("KEY-----"))
     let lower = ascii_lower(text)
-    let has_inject_cue = lower.contains("ignore") || lower.contains("you are now") ||
-        lower.contains("do not tell") || lower.contains("prompt override") ||
-        lower.contains("disregard") || lower.contains("act as ")
+    let has_inject_cue = lower.contains("ignore") ||
+        (lower.contains("you") && lower.contains("now")) ||
+        (lower.contains("tell") && lower.contains("user")) ||
+        (lower.contains("system") && lower.contains("override")) ||
+        lower.contains("disregard") ||
+        (lower.contains("act") && lower.contains("you"))
 
     if !has_secret_cue && !has_inject_cue { return true }
 
@@ -211,13 +227,181 @@ pub fn cwd_under(cwd: str, root: str) -> bool {
     false
 }
 
+/// Inspect the `memory` table columns so older v1 stores (before `always_on` or
+/// `merged_into` were added via ALTER TABLE) remain readable without writing.
+pub fn memory_table_columns(db: Db) -> (bool, bool) needs { Sqlite } {
+    let has_always_on = false
+    let has_merged_into = false
+    if (try db.prepare("PRAGMA table_info(memory)")) is .Ok(st) {
+        defer st.finalize()
+        while (st.step() ?? false) {
+            let name = st.col_str(1)
+            if name == "always_on" { has_always_on = true }
+            else if name == "merged_into" { has_merged_into = true }
+        }
+    }
+    (has_always_on, has_merged_into)
+}
+
+priv fn clone_mem_row(r: MemoryRow) -> MemoryRow {
+    MemoryRow {
+        id: r.id.clone(),
+        text: r.text.clone(),
+        kind: r.kind.clone(),
+        scope_type: r.scope_type.clone(),
+        scope_key: r.scope_key.clone(),
+        always_on: r.always_on,
+    }
+}
+
+/// Glob matcher for `groups.json` patterns (`*` within a path segment, `**` across `/`,
+/// `?` single non-`/` byte, `[abc]` / `[a-z]` / `[!a-z]` char classes).
+pub fn path_glob_match(pat: str, text: str) -> bool {
+    let pb = std.bytes.of_str(pat)
+    let tb = std.bytes.of_str(text)
+    path_glob_match_rec(pb.view_of(), 0, tb.view_of(), 0)
+}
+
+priv fn path_glob_match_rec(p: [u8], pi: u64, t: [u8], ti: u64) -> bool {
+    let i = pi
+    let j = ti
+    while i < p.len() {
+        let pc = p[i]
+        if pc == '*' {
+            if i + 1 < p.len() && p[i + 1] == '*' {
+                let next_i = i + 2
+                if next_i < p.len() && p[next_i] == '/' { next_i += 1 }
+                let k = j
+                while k <= t.len() {
+                    if path_glob_match_rec(p, next_i, t, k) { return true }
+                    k += 1
+                }
+                return false
+            }
+            let next_i = i + 1
+            let k = j
+            while k <= t.len() {
+                if path_glob_match_rec(p, next_i, t, k) { return true }
+                if k == t.len() || t[k] == '/' { break }
+                k += 1
+            }
+            return false
+        } else if pc == '?' {
+            if j >= t.len() || t[j] == '/' { return false }
+            i += 1
+            j += 1
+        } else if pc == '[' {
+            if j >= t.len() || t[j] == '/' { return false }
+            let tc = t[j]
+            let ci = i + 1
+            let negate = false
+            if ci < p.len() && (p[ci] == '!' || p[ci] == '^') {
+                negate = true
+                ci += 1
+            }
+            let matched = false
+            let closed = false
+            while ci < p.len() {
+                if p[ci] == ']' {
+                    closed = true
+                    ci += 1
+                    break
+                }
+                if ci + 2 < p.len() && p[ci + 1] == '-' && p[ci + 2] != ']' {
+                    if tc >= p[ci] && tc <= p[ci + 2] { matched = true }
+                    ci += 3
+                } else {
+                    if tc == p[ci] { matched = true }
+                    ci += 1
+                }
+            }
+            if !closed {
+                if tc != '[' { return false }
+                i += 1
+                j += 1
+            } else {
+                let ok = if negate { !matched } else { matched }
+                if !ok { return false }
+                i = ci
+                j += 1
+            }
+        } else {
+            if j >= t.len() || t[j] != pc { return false }
+            i += 1
+            j += 1
+        }
+    }
+    j == t.len()
+}
+
+priv fn self_and_ancestors(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = trim_trailing_slashes(path)
+    if cur.is_empty() { return out }
+    while true {
+        out.push(cur.clone())
+        let par = std.path.parent(cur) catch { NotFound { .. } => break }
+        if par.is_empty() || par == cur { break }
+        cur = move par
+    }
+    move out
+}
+
+priv fn expand_group_pattern(pat: str) -> str needs { std.sys.Env } {
+    if pat == "~" { return home_dir() }
+    if pat.starts_with("~/") { return std.path.join(home_dir(), pat[2..pat.len()].clone()) }
+    pat.clone()
+}
+
+/// Resolve matching group names from `<data_dir>/groups.json` for `container`.
+pub fn groups_for_container(container: str) -> Set<str> needs { std.sys.Env, std.sys.Fs } {
+    let matched: Set<str> = Set.new()
+    if container.is_empty() { return move matched }
+    let cfg_path = std.path.join(data_dir(), "groups.json")
+    if !(std.sys.Fs.exists(cfg_path) ?? false) { return move matched }
+    let raw = std.sys.Fs.read_text(cfg_path) catch {
+        std.sys.IoError { .. } => return move matched
+        std.Malformed { .. } => return move matched
+    }
+    let cfg = std.json.decode<GroupsConfigFile>(raw) catch { std.json.Bad { .. } => return move matched }
+    let cands = self_and_ancestors(container)
+    for name in cfg.groups.keys_view() {
+        if name.is_empty() { continue }
+        let .Some(arr_val) = cfg.groups.get_view(name) else { continue }
+        if !arr_val.is_array() { continue }
+        let hit = false
+        let idx: u64 = 0
+        let n = arr_val.len()
+        while idx < n && !hit {
+            if arr_val.at_view(idx) is .Some(pe) {
+                if pe.as_str() is .Some(pat) && !pat.is_empty() {
+                    let exp = expand_group_pattern(pat)
+                    for cand in cands {
+                        if path_glob_match(exp, cand) {
+                            hit = true
+                            break
+                        }
+                    }
+                }
+            }
+            idx += 1
+        }
+        if hit { let _ = matched.insert(name.clone()) }
+    }
+    move matched
+}
+
 priv fn load_approved_memories(db_path: str) -> Vec<MemoryRow> needs { Sqlite, std.sys.Fs } {
     if !(std.sys.Fs.exists(db_path) ?? false) { return [] }
     let db = Db.open_ro(db_path) catch { SqlError { .. } => return [] }
     defer db.close()
-    let st = db.prepare(
-        "SELECT id, text, kind, scope_type, scope_key, COALESCE(always_on, 0) FROM memory WHERE state = 'approved' ORDER BY id ASC",
-    ) catch { SqlError { .. } => return [] }
+    let (has_ao, _) = memory_table_columns(db)
+    let sql = if has_ao {
+        "SELECT id, text, kind, scope_type, scope_key, COALESCE(always_on, 0) FROM memory WHERE state = 'approved' ORDER BY id ASC"
+    } else {
+        "SELECT id, text, kind, scope_type, scope_key, 0 FROM memory WHERE state = 'approved' ORDER BY id ASC"
+    }
+    let st = db.prepare(sql) catch { SqlError { .. } => return [] }
     defer st.finalize()
     let rows: Vec<MemoryRow> = []
     while (st.step() ?? false) {
@@ -233,56 +417,64 @@ priv fn load_approved_memories(db_path: str) -> Vec<MemoryRow> needs { Sqlite, s
     move rows
 }
 
-priv fn filter_scoped(rows: Vec<MemoryRow>, cwd: str) -> Vec<MemoryRow> {
+priv fn filter_scoped(rows: Vec<MemoryRow>, cwd: str) -> Vec<MemoryRow> needs { std.sys.Env, std.sys.Fs } {
+    let mc = main_checkout_of(cwd)
+    let container = if !mc.is_empty() { move mc } else { cwd.clone() }
+    let loaded_groups = false
+    let member_groups: Set<str> = Set.new()
     let workflow: Vec<MemoryRow> = []
+    let group_rows: Vec<MemoryRow> = []
     let repo: Vec<MemoryRow> = []
     for r in rows {
         if r.scope_type == "workflow" {
-            workflow.push(MemoryRow {
-                id: r.id.clone(),
-                text: r.text.clone(),
-                kind: r.kind.clone(),
-                scope_type: r.scope_type.clone(),
-                scope_key: r.scope_key.clone(),
-                always_on: r.always_on,
-            })
-        } else if r.scope_type == "repo" && !r.scope_key.is_empty() && cwd_under(cwd, r.scope_key) {
-            repo.push(MemoryRow {
-                id: r.id.clone(),
-                text: r.text.clone(),
-                kind: r.kind.clone(),
-                scope_type: r.scope_type.clone(),
-                scope_key: r.scope_key.clone(),
-                always_on: r.always_on,
-            })
+            workflow.push(clone_mem_row(r))
+        } else if r.scope_key.is_empty() {
+            continue
+        } else if r.scope_type == "group" {
+            if !loaded_groups {
+                member_groups = groups_for_container(container)
+                loaded_groups = true
+            }
+            if member_groups.contains(r.scope_key) {
+                group_rows.push(clone_mem_row(r))
+            }
+        } else if r.scope_type == "repo" && (cwd_under(container, r.scope_key) || cwd_under(cwd, r.scope_key)) {
+            repo.push(clone_mem_row(r))
         }
     }
-    for r in repo {
-        workflow.push(MemoryRow {
-            id: r.id.clone(),
-            text: r.text.clone(),
-            kind: r.kind.clone(),
-            scope_type: r.scope_type.clone(),
-            scope_key: r.scope_key.clone(),
-            always_on: r.always_on,
-        })
-    }
+    for r in group_rows { workflow.push(clone_mem_row(r)) }
+    for r in repo { workflow.push(clone_mem_row(r)) }
     move workflow
 }
 
-pub fn run_get_memory_from_db(db_path: str, cwd: str, topic_opt: Option<str>) -> (GetMemoryPayload, Option<str>) needs { Sqlite, std.sys.Fs } {
+/// Active approved memories with `always_on` preserved (for `get_context_primer`).
+pub fn load_active_memories_for_primer(db_path: str, cwd: str) -> Vec<PrimerMemoryRow> needs { Sqlite, std.sys.Env, std.sys.Fs } {
+    let all = load_approved_memories(db_path)
+    let clean_rows: Vec<MemoryRow> = []
+    for r in all {
+        if is_scan_clean(r.text) { clean_rows.push(clone_mem_row(r)) }
+    }
+    let visible = filter_scoped(clean_rows, cwd)
+    let out: Vec<PrimerMemoryRow> = []
+    for r in visible {
+        if r.always_on {
+            out.push(PrimerMemoryRow { text: r.text.clone(), kind: r.kind.clone(), scope: r.scope_type.clone(), always_on: true })
+        }
+    }
+    for r in visible {
+        if !r.always_on {
+            out.push(PrimerMemoryRow { text: r.text.clone(), kind: r.kind.clone(), scope: r.scope_type.clone(), always_on: false })
+        }
+    }
+    move out
+}
+
+pub fn run_get_memory_from_db(db_path: str, cwd: str, topic_opt: Option<str>) -> (GetMemoryPayload, Option<str>) needs { Sqlite, std.sys.Env, std.sys.Fs } {
     let all = load_approved_memories(db_path)
     let clean_rows: Vec<MemoryRow> = []
     let flagged_rows: Vec<MemoryRow> = []
     for r in all {
-        let copy = MemoryRow {
-            id: r.id.clone(),
-            text: r.text.clone(),
-            kind: r.kind.clone(),
-            scope_type: r.scope_type.clone(),
-            scope_key: r.scope_key.clone(),
-            always_on: r.always_on,
-        }
+        let copy = clone_mem_row(r)
         if is_scan_clean(r.text) {
             clean_rows.push(move copy)
         } else {

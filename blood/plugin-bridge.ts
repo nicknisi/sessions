@@ -338,15 +338,10 @@ async function handleRequest(req: RpcRequest): Promise<void> {
 }
 
 let buffer = '';
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', async (chunk: string) => {
-  buffer += chunk;
-  while (true) {
-    const nl = buffer.indexOf('\n');
-    if (nl < 0) break;
-    const line = buffer.slice(0, nl).trim();
-    buffer = buffer.slice(nl + 1);
-    if (!line) continue;
+let requestQueue: Promise<void> = Promise.resolve();
+
+function enqueueLine(line: string): void {
+  requestQueue = requestQueue.then(async () => {
     try {
       // SAFETY: JSON-RPC 2.0 frames arriving over stdin are validated field-by-field
       // inside handleRequest before invoking any plugin method.
@@ -359,14 +354,31 @@ process.stdin.on('data', async (chunk: string) => {
         error: { code: -32700, message: err instanceof Error ? err.message : 'parse error' },
       });
     }
+  });
+}
+
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk: string) => {
+  buffer += chunk;
+  while (true) {
+    const nl = buffer.indexOf('\n');
+    if (nl < 0) break;
+    const line = buffer.slice(0, nl).trim();
+    buffer = buffer.slice(nl + 1);
+    if (line) enqueueLine(line);
   }
 });
 
 process.stdin.on('end', () => {
-  for (const t of toolsById.values()) {
-    try {
-      t.close?.();
-    } catch {}
-  }
-  process.exit(0);
+  const trailing = buffer.trim();
+  buffer = '';
+  if (trailing) enqueueLine(trailing);
+  void requestQueue.finally(() => {
+    for (const t of toolsById.values()) {
+      try {
+        t.close?.();
+      } catch {}
+    }
+    process.exit(0);
+  });
 });

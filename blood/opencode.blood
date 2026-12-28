@@ -134,14 +134,36 @@ priv fn push_raw_part_block(part_json: str, force_type: str, mut blocks: Vec<str
             let blk = NormAssistantBlock { kind: "thinking", thinking: .Some(move t) }
             blocks.push(std.json.encode(blk))
         }
-    } else if ptype == "tool" || ptype == "patch" {
-        // Keep the raw JSON object verbatim (replacing/keeping type if already present)
-        if !force_type.is_empty() && !part_json.contains("\"type\"") {
-            if part_json.starts_with("{") && part_json.len() >= 2 {
-                blocks.push("{\"type\":\"$ptype\",${part_json[1..part_json.len()]}")
+    } else if ptype == "tool" {
+        // Rebuild the top-level tool block so `force_type` always wins over nested/conflicting
+        // `"type"` fields and OpenCode v2 `name` normalizes to `tool` (src/opencode.ts:356-364).
+        let buf = std.bytes.Bytes.with_capacity(part_json.len() + 32)
+        buf.push_str("{\"type\":\"tool\"")
+        let tname_opt: Option<str> = match c.opt_str("tool") ?? .None {
+            .Some(tn) if !tn.is_empty() => .Some(move tn)
+            _ => c.opt_str("name") ?? .None
+        }
+        if tname_opt is .Some(tn) && !tn.is_empty() {
+            buf.push_str(",\"tool\":")
+            buf.push_str(std.json.encode(tn))
+        }
+        if (c.opt_field("state") ?? .None) is .Some(sf) {
+            if (try sf.raw()) is .Ok(sb) {
+                buf.push_str(",\"state\":")
+                buf.push_bytes(sb)
             }
-        } else {
-            blocks.push(part_json.clone())
+        }
+        buf.push_byte('}')
+        if (try buf.to_str()) is .Ok(s) { blocks.push(move s) }
+    } else if ptype == "patch" {
+        if (c.opt_field("files") ?? .None) is .Some(ff) && ((ff.kind() ?? .Null) is .Array) {
+            if (try ff.raw()) is .Ok(fb) {
+                let buf = std.bytes.Bytes.with_capacity(fb.len() + 32)
+                buf.push_str("{\"type\":\"patch\",\"files\":")
+                buf.push_bytes(fb)
+                buf.push_byte('}')
+                if (try buf.to_str()) is .Ok(s) { blocks.push(move s) }
+            }
         }
     }
 }
@@ -315,7 +337,8 @@ pub fn collect_opencode_subagent_text(file_path: str) -> str needs { Sqlite, std
     defer db.close()
     let id = basename_of(file_path)
     let out = std.bytes.Bytes.new()
-    if oc_table_exists(db, "session_v2") {
+    let has_v2 = oc_table_exists(db, "session_v2")
+    if has_v2 {
         if (try db.prepare(
             "SELECT json_extract(data, '$.text') FROM session_message WHERE session_id IN (SELECT id FROM session_v2 WHERE parent_id = ?) AND type = 'user'",
         )) is .Ok(st) {
@@ -323,6 +346,25 @@ pub fn collect_opencode_subagent_text(file_path: str) -> str needs { Sqlite, std
             if (try st.bind_text(1, id)) is .Ok(_) {
                 while st.step() ?? false {
                     let t = st.col_str(0)
+                    if !t.is_empty() {
+                        if out.len() > 0 { out.push_byte('\n') }
+                        out.push_str(t)
+                    }
+                }
+            }
+        }
+    }
+    if oc_table_exists(db, "session") {
+        let leg_sql = if has_v2 {
+            "SELECT json_extract(p.data, '$.text') FROM part p JOIN message m ON m.id = p.message_id WHERE p.session_id IN (SELECT id FROM session WHERE parent_id = ?) AND p.session_id NOT IN (SELECT id FROM session_v2) AND json_extract(p.data, '$.type') = 'text' AND json_extract(m.data, '$.role') = 'user'"
+        } else {
+            "SELECT json_extract(p.data, '$.text') FROM part p JOIN message m ON m.id = p.message_id WHERE p.session_id IN (SELECT id FROM session WHERE parent_id = ?) AND json_extract(p.data, '$.type') = 'text' AND json_extract(m.data, '$.role') = 'user'"
+        }
+        if (try db.prepare(leg_sql)) is .Ok(st2) {
+            defer st2.finalize()
+            if (try st2.bind_text(1, id)) is .Ok(_) {
+                while st2.step() ?? false {
+                    let t = st2.col_str(0)
                     if !t.is_empty() {
                         if out.len() > 0 { out.push_byte('\n') }
                         out.push_str(t)
