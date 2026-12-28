@@ -25,6 +25,10 @@ priv fn encode_vault_filename(orig_path: str) -> str {
     if trimmed.ends_with(".jsonl") { move trimmed } else { "$trimmed.jsonl" }
 }
 
+priv fn is_vault_tool(tool: str) -> bool {
+    tool == "claude" || tool == "pi" || tool == "codex" || tool == "opencode"
+}
+
 pub fn load_vault_manifest(dir: str) -> Map<str, VaultEntry> needs { std.sys.Fs } {
     let out: Map<str, VaultEntry> = Map.new()
     let p = vault_manifest_path(dir)
@@ -33,6 +37,29 @@ pub fn load_vault_manifest(dir: str) -> Map<str, VaultEntry> needs { std.sys.Fs 
         std.sys.IoError { .. } => return move out
         std.Malformed { .. } => return move out
     }
+    // Fast path: single-pass typed decode avoids building an intermediate Value AST
+    // and re-encoding/re-decoding 16k+ manifest entries on large vaults.
+    if (try std.json.decode<Map<str, VaultEntry>>(raw)) is .Ok(fast) {
+        let all_valid = for k in fast.keys_view() {
+            if fast.get_view(k) is .Some(e) && !is_vault_tool(e.tool) { break false }
+        } else { true }
+        if all_valid { return move fast }
+        for k in fast.keys_view() {
+            if fast.get_view(k) is .Some(e) && is_vault_tool(e.tool) {
+                out.insert(k.clone(), VaultEntry {
+                    tool: e.tool.clone(),
+                    cwd: e.cwd.clone(),
+                    session_id: e.session_id.clone(),
+                    mtime: e.mtime,
+                    size: e.size,
+                    archived_at: e.archived_at.clone(),
+                    vault_path: e.vault_path.clone(),
+                })
+            }
+        }
+        return move out
+    }
+    // Tolerant fallback: keep valid entries even if one entry in manifest.json has a bad shape.
     let decoded = std.json.decode<Map<str, std.json.Value>>(raw) catch {
         std.json.Bad { .. } => return move out
     }
@@ -40,7 +67,7 @@ pub fn load_vault_manifest(dir: str) -> Map<str, VaultEntry> needs { std.sys.Fs 
         let .Some(val) = decoded.get_view(key) else { continue }
         let enc = val.encode()
         if (try std.json.decode<VaultEntry>(enc)) is .Ok(entry) {
-            if entry.tool == "claude" || entry.tool == "pi" || entry.tool == "codex" || entry.tool == "opencode" {
+            if is_vault_tool(entry.tool) {
                 out.insert(key.clone(), move entry)
             }
         }
@@ -52,7 +79,7 @@ pub fn save_vault_manifest(dir: str, manifest: Map<str, VaultEntry>) needs { Sql
     let _ = try std.sys.Fs.make_dir_all(dir)
     let path = vault_manifest_path(dir)
     let tmp = "$path.tmp-${now_epoch_ms()}"
-    let body = std.json.format_pretty(std.json.encode(manifest)) ?? std.json.encode(manifest)
+    let body = std.json.encode(manifest)
     let _ = try std.sys.write_text(tmp, body)
     let _ = try std.sys.Fs.rename(tmp, path)
 }

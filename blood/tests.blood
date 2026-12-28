@@ -205,7 +205,7 @@ test "sqlite search_sessions, grep_sessions, analytics, and get_memory work end 
         assert gr.total_sessions == 1
         assert gr.hits[0].msg_index == 1
 
-        let ih_ad = IndexHandle { db: .Some(ro), last_refresh_ms: 0 }
+        let ih_ad = IndexHandle { db: .Some(ro), last_refresh_ms: 0, vault_cache: VaultManifestCache.new() }
         let ad = run_activity_digest(ro, ActivityDigestArgs { start_date: "2026-12-01", end_date: "2026-12-31" }, [], mut ih_ad)?
         assert ad.total_sessions == 1
         assert ad.total_messages == 4
@@ -1019,6 +1019,57 @@ test "regression: SESSIONS_ARCHIVE=0 opt-out and vault-only rebuild after cache 
                 assert r3.updated == 1
                 let sr = search_sessions(db3, SearchSessionsArgs { query: .Some("vault"), limit: .Some(10) })?
                 assert sr.count == 1
+            }
+        }
+    }
+}
+
+test "vault manifest fast/fallback decode, cache reuse, and refresh interval env" {
+    provide { std.sys.Host } {
+        provide { Sqlite } {
+            let td = std.r#test.TempDir.with_prefix("sessions-vcache-")?
+            defer { let _ = try std.r#test.TempDir.close(move td) }
+            let root = td.path()
+            let adir = std.path.join(root, "archive")
+            let _ = try std.sys.Fs.make_dir_all(adir)
+
+            // 1. Valid manifest exercises fast-path direct decode
+            let vfile = std.path.join(adir, "a.jsonl")
+            let _ = try std.sys.write_text(vfile, "{}\n")
+            let good = "{\"/tmp/a.jsonl\":{\"tool\":\"pi\",\"cwd\":\"/tmp\",\"sessionId\":\"s1\",\"mtime\":1000.0,\"size\":3,\"archivedAt\":\"2026-01-01T00:00:00.000Z\",\"vaultPath\":\"$vfile\"}}"
+            let _ = try std.sys.write_text(vault_manifest_path(adir), good)
+            let m1 = load_vault_manifest(adir)
+            assert m1.len() == 1u64
+
+            // 2. Mixed manifest with one bad entry falls back cleanly and keeps valid entry
+            let mixed = "{\"/tmp/a.jsonl\":{\"tool\":\"pi\",\"cwd\":\"/tmp\",\"sessionId\":\"s1\",\"mtime\":1000.0,\"size\":3,\"archivedAt\":\"2026-01-01T00:00:00.000Z\",\"vaultPath\":\"$vfile\"},\"bad\":123}"
+            let _ = try std.sys.write_text(vault_manifest_path(adir), mixed)
+            let m2 = load_vault_manifest(adir)
+            assert m2.len() == 1u64
+
+            // 3. VaultManifestCache loads once and hits cache on repeat refresh; env controls TTL
+            let patch = std.sys.EnvPatch.new()
+                .set("SESSIONS_ARCHIVE_DIR", adir)?
+                .set("SESSIONS_CLAUDE_DIR", std.path.join(root, "no-claude"))?
+                .set("SESSIONS_PI_DIR", std.path.join(root, "no-pi"))?
+                .unset("SESSIONS_PI_EXTRA_DIRS")
+                .set("SESSIONS_CODEX_DIR", std.path.join(root, "no-codex"))?
+                .set("SESSIONS_OPENCODE_DB", std.path.join(root, "none.db"))?
+                .set("SESSIONS_DATA_DIR", std.path.join(root, "data"))?
+                .set("SESSIONS_REFRESH_INTERVAL_MS", "12345")?
+            provide { std.sys.Env.Overlay(move patch) } {
+                assert refresh_interval_ms() == 12345i64
+
+                let db_path = std.path.join(root, "idx.db")
+                let db = Db.open_rw(db_path)?
+                defer db.close()
+                ensure_schema(db)?
+                let vcache = VaultManifestCache.new()
+                let _ = refresh_index_db_cached(db, false, mut vcache)?
+                assert vcache.loaded
+                assert vcache.vault_paths.contains("/tmp/a.jsonl")
+                let _ = refresh_index_db_cached(db, false, mut vcache)?
+                assert vcache.loaded
             }
         }
     }

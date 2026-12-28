@@ -395,7 +395,36 @@ pub fn refresh_index(include_plugins: bool) -> IndexResult needs { Sqlite, std.s
     refresh_index_db(db, include_plugins)?
 }
 
+pub struct VaultManifestCache {
+    pub loaded: bool
+    pub dir: str
+    pub mtime_ms: f64
+    pub size: i64
+    pub vault_paths: Set<str>
+    pub vault_entries: Vec<DiscoveredFile>
+}
+
+pub fn VaultManifestCache.new() -> VaultManifestCache {
+    VaultManifestCache {
+        loaded: false,
+        dir: "",
+        mtime_ms: 0.0,
+        size: -1,
+        vault_paths: Set.new(),
+        vault_entries: [],
+    }
+}
+
 pub fn refresh_index_db(db: Db, include_plugins: bool) -> IndexResult needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } fails { SqlError } {
+    let cache = VaultManifestCache.new()
+    refresh_index_db_cached(db, include_plugins, mut cache)?
+}
+
+pub fn refresh_index_db_cached(
+    db: Db,
+    include_plugins: bool,
+    mut vcache: VaultManifestCache,
+) -> IndexResult needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } fails { SqlError } {
 
     // 1. Load existing mtime+size maps from sessions and ignored_files.
     let existing: Map<str, CachedStat> = Map.new()
@@ -485,17 +514,28 @@ pub fn refresh_index_db(db: Db, include_plugins: bool) -> IndexResult needs { Sq
 
     // 4. Merge vault-only sessions into discovery before filtering `changed`, so
     // rebuilding from scratch (e.g. after `--clear-cache`) restores archived sessions.
+    // Cache manifest metadata by (dir, mtime, size) on the long-lived IndexHandle so
+    // 5s MCP refreshes don't re-parse a multi-MB manifest.json or stat 16k+ vault files.
     let adir = archive_dir()
     let vault_enabled = vault_archiving_enabled()
-    let disc_manifest = load_vault_manifest(adir)
-    let vault_paths: Set<str> = Set.new()
-    let live_seen: Set<str> = Set.new()
-    for d in discovered { let _ = live_seen.insert(d.path.clone()) }
-    for vp_key in disc_manifest.keys_view() {
-        if disc_manifest.get_view(vp_key) is .Some(ve) && (std.sys.Fs.exists(ve.vault_path) ?? false) {
-            let _ = vault_paths.insert(vp_key.clone())
-            if !live_seen.contains(vp_key) {
-                discovered.push(DiscoveredFile {
+    let mpath = vault_manifest_path(adir)
+    let cur_mtime: f64 = 0.0
+    let cur_size: i64 = -1
+    if (try std.sys.Fs.stat(mpath)) is .Ok(mst) {
+        cur_mtime = mst.modified.ns.to_f64() / 1_000_000.0
+        cur_size = mst.len.to_i64()
+    }
+    let mdiff = vcache.mtime_ms - cur_mtime
+    let mabs = if mdiff < 0.0 { -mdiff } else { mdiff }
+    let cache_hit = vcache.loaded && vcache.dir == adir && vcache.size == cur_size && mabs < 1.0
+    if !cache_hit {
+        let disc_manifest = load_vault_manifest(adir)
+        let vp_set: Set<str> = Set.new()
+        let v_entries: Vec<DiscoveredFile> = []
+        for vp_key in disc_manifest.keys_view() {
+            if disc_manifest.get_view(vp_key) is .Some(ve) && (std.sys.Fs.exists(ve.vault_path) ?? false) {
+                let _ = vp_set.insert(vp_key.clone())
+                v_entries.push(DiscoveredFile {
                     path: vp_key.clone(),
                     tool: ve.tool.clone(),
                     mtime_ms: ve.mtime,
@@ -504,6 +544,26 @@ pub fn refresh_index_db(db: Db, include_plugins: bool) -> IndexResult needs { Sq
                     plugin_idx: 0,
                 })
             }
+        }
+        vcache.loaded = true
+        vcache.dir = adir.clone()
+        vcache.mtime_ms = cur_mtime
+        vcache.size = cur_size
+        vcache.vault_paths = move vp_set
+        vcache.vault_entries = move v_entries
+    }
+    let live_seen: Set<str> = Set.new()
+    for d in discovered { let _ = live_seen.insert(d.path.clone()) }
+    for ve in vcache.vault_entries {
+        if !live_seen.contains(ve.path) {
+            discovered.push(DiscoveredFile {
+                path: ve.path.clone(),
+                tool: ve.tool.clone(),
+                mtime_ms: ve.mtime_ms,
+                size: ve.size,
+                is_plugin: false,
+                plugin_idx: 0,
+            })
         }
     }
 
@@ -514,7 +574,7 @@ pub fn refresh_index_db(db: Db, include_plugins: bool) -> IndexResult needs { Sq
         if !live_paths.insert(d.path.clone()) { continue }
         let needs_vault_backfill = vault_enabled && !d.is_plugin
             && (d.tool == "claude" || d.tool == "pi" || d.tool == "codex" || d.tool == "opencode")
-            && !vault_paths.contains(d.path)
+            && !vcache.vault_paths.contains(d.path)
         if !needs_vault_backfill && existing.get_view(d.path) is .Some(prev) && stat_unchanged(prev, d.mtime_ms, d.size) {
             continue
         }
@@ -533,7 +593,7 @@ pub fn refresh_index_db(db: Db, include_plugins: bool) -> IndexResult needs { Sq
 
     let to_prune: Vec<str> = []
     for fp in existing.keys_view() {
-        if live_paths.contains(fp) || vault_paths.contains(fp) { continue }
+        if live_paths.contains(fp) || vcache.vault_paths.contains(fp) { continue }
         let tl = existing_tool.lookup(fp) ?? ""
         // Preserve opencode rows (read from opencode.db) and failed plugin tools.
         if tl == "opencode" || failed_tools.contains(tl) { continue }
@@ -838,6 +898,7 @@ pub fn refresh_index_db(db: Db, include_plugins: bool) -> IndexResult needs { Sq
 
     if vault_dirty && vault_enabled {
         save_vault_manifest(adir, vault_manifest)
+        vcache.loaded = false
     }
     db.exec("COMMIT")?
     embed_missing_vectors(db)

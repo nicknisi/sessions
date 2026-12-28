@@ -353,11 +353,29 @@ priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
     })?
 }
 
-priv const INDEX_REFRESH_TTL_MS: i64 = 5000
+priv const DEFAULT_INDEX_REFRESH_TTL_MS: i64 = 5000
+
+pub fn refresh_interval_ms() -> i64 needs { std.sys.Env } {
+    match std.sys.Env.var("SESSIONS_REFRESH_INTERVAL_MS") {
+        .Some(raw) if !raw.is_empty() => {
+            let parsed: Option<i64> = try std.num.parse_i64(raw.trim())
+            match parsed {
+                .Some(ms) => if ms < 0 { 0 } else { ms }
+                .None => DEFAULT_INDEX_REFRESH_TTL_MS
+            }
+        }
+        _ => DEFAULT_INDEX_REFRESH_TTL_MS
+    }
+}
 
 pub struct IndexHandle {
     pub db: Option<Db>
     pub last_refresh_ms: i64
+    pub vault_cache: VaultManifestCache
+}
+
+pub fn IndexHandle.new() -> IndexHandle {
+    IndexHandle { db: .None, last_refresh_ms: 0, vault_cache: VaultManifestCache.new() }
 }
 
 pub fn ensure_index_db(mut handle: IndexHandle) -> Result<Db, SqlError> needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -394,8 +412,9 @@ pub fn ensure_index_db(mut handle: IndexHandle) -> Result<Db, SqlError> needs { 
     }
 
     let now = now_epoch_ms()
-    if handle.last_refresh_ms == 0 || (now - handle.last_refresh_ms) >= INDEX_REFRESH_TTL_MS {
-        match try refresh_index_db(db, true) {
+    let ttl = refresh_interval_ms()
+    if handle.last_refresh_ms == 0 || (now - handle.last_refresh_ms) >= ttl {
+        match try refresh_index_db_cached(db, true, mut handle.vault_cache) {
             .Ok(_) => { handle.last_refresh_ms = now_epoch_ms() }
             .Err(e) => {
                 if handle.last_refresh_ms == 0 { return .Err(e) }
@@ -924,7 +943,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
                 let target = args[1]
                 let plugins = load_installed_plugins(false)
                 return provide { Sqlite } {
-                    let index_db = IndexHandle { db: .None, last_refresh_ms: 0 }
+                    let index_db = IndexHandle.new()
                     defer { if index_db.db is .Some(db) { db.close() } }
                     write_stdout("${render_preview_text(target, plugins.view_of(), mut index_db)}\n")
                     0
@@ -954,7 +973,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
             }
             if cmd == "context" {
                 return provide { Sqlite } {
-                    let index_db = IndexHandle { db: .None, last_refresh_ms: 0 }
+                    let index_db = IndexHandle.new()
                     defer { if index_db.db is .Some(db) { db.close() } }
                     run_context_cli(args.view_of()[1..args.len()], mut index_db)
                 }
@@ -962,7 +981,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
             if cmd == "digest" {
                 let plugins = load_installed_plugins(false)
                 return provide { Sqlite } {
-                    let index_db = IndexHandle { db: .None, last_refresh_ms: 0 }
+                    let index_db = IndexHandle.new()
                     defer { if index_db.db is .Some(db) { db.close() } }
                     run_digest_cli(args.view_of()[1..args.len()], plugins.view_of(), mut index_db)
                 }
@@ -970,14 +989,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
             if cmd == "continue" {
                 let plugins = load_installed_plugins(false)
                 return provide { Sqlite } {
-                    let index_db = IndexHandle { db: .None, last_refresh_ms: 0 }
+                    let index_db = IndexHandle.new()
                     defer { if index_db.db is .Some(db) { db.close() } }
                     run_continue_cli(args.view_of()[1..args.len()], plugins.view_of(), mut index_db)
                 }
             }
             if cmd == "why" {
                 return provide { Sqlite } {
-                    let index_db = IndexHandle { db: .None, last_refresh_ms: 0 }
+                    let index_db = IndexHandle.new()
                     defer { if index_db.db is .Some(db) { db.close() } }
                     run_why_cli(args.view_of()[1..args.len()], mut index_db)
                 }
@@ -994,7 +1013,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
             }
             if cmd == "memory" {
                 return provide { Sqlite } {
-                    let index_db = IndexHandle { db: .None, last_refresh_ms: 0 }
+                    let index_db = IndexHandle.new()
                     defer { if index_db.db is .Some(db) { db.close() } }
                     run_memory_cli(args.view_of()[1..args.len()], mut index_db)
                 }
@@ -1035,7 +1054,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
         // Default: interactive fuzzy session picker (matches Bun `sessions [query] [flags]`).
         let plugins = load_installed_plugins(false)
         return provide { Sqlite } {
-            let index_db = IndexHandle { db: .None, last_refresh_ms: 0 }
+            let index_db = IndexHandle.new()
             defer { if index_db.db is .Some(db) { db.close() } }
             run_interactive_picker(args.view_of(), plugins.view_of(), mut index_db)
         }
@@ -1046,7 +1065,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
     provide { Sqlite } {
         let server_start_ms = now_epoch_ms()
         let client_name: Option<str> = .None
-        let index_db = IndexHandle { db: .None, last_refresh_ms: 0 }
+        let index_db = IndexHandle.new()
         defer {
             if index_db.db is .Some(db) { db.close() }
         }
