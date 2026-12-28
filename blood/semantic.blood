@@ -375,6 +375,7 @@ priv struct EmbedCand {
 /// Embed any sessions missing/stale in `session_vectors` when an embedder is available.
 /// Fail-open: silently no-ops when no embedder is configured/running.
 pub fn embed_missing_vectors(db: Db) needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if Sqlite.embed_cooldown_active(now_epoch_ms()) != 0 { return }
     let .Some(cfg) = detect_embedder() else { return }
     let stale: Vec<EmbedCand> = []
     if (try db.prepare("""
@@ -424,8 +425,14 @@ pub fn embed_missing_vectors(db: Db) needs { Sqlite, std.sys.Env, std.sys.Fs, st
             docs.push(stale[j].doc.clone())
             j += 1
         }
-        let .Some(vecs) = embed_texts(cfg, docs.view_of(), "10") else { return }
-        if vecs.len() != docs.len() { return }
+        let .Some(vecs) = embed_texts(cfg, docs.view_of(), "10") else {
+            Sqlite.embed_mark_failed(now_epoch_ms(), 60_000)
+            return
+        }
+        if vecs.len() != docs.len() {
+            Sqlite.embed_mark_failed(now_epoch_ms(), 60_000)
+            return
+        }
         if (try db.exec("BEGIN IMMEDIATE")) is .Err(_) { return }
         let k: u64 = 0
         while k < vecs.len() {

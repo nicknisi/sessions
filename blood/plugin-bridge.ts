@@ -33,7 +33,10 @@ interface StatInfo {
 }
 
 interface DiscoveredItem {
-  path: string;
+  path?: string;
+  filePath?: string;
+  mtimeMs?: number;
+  size?: number;
 }
 
 interface ResumeTarget {
@@ -49,8 +52,8 @@ interface BridgePluginTool {
   color?: string;
   pathPrefixes?: string[];
   discover(): DiscoveredItem[] | Promise<DiscoveredItem[]>;
-  stat(filePath: string): StatInfo | null;
-  read(filePath: string): object | null;
+  stat?(filePath: string): StatInfo | null;
+  read(filePath: string): object | null | Promise<object | null>;
   collectSubagentText?(filePath: string): string;
   buildResumeCommand?(target: ResumeTarget, opts: { fork?: boolean }): string;
   launchArgs?(prompt: string): string[];
@@ -138,8 +141,18 @@ function redirectConsoleToStderr(): void {
   console.debug = write;
 }
 
+interface SingleToolPlugin extends BridgePluginTool {
+  displayName?: string;
+}
+
+type BridgePluginExport = BridgePlugin | SingleToolPlugin;
+
 interface ImportedModule {
-  default?: BridgePlugin | ((ctx: BridgeCtx) => BridgePlugin | Promise<BridgePlugin>);
+  default?: BridgePluginExport | ((ctx: BridgeCtx) => BridgePluginExport | Promise<BridgePluginExport>);
+}
+
+function isBridgePlugin(v: BridgePluginExport): v is BridgePlugin {
+  return 'name' in v && isNonEmptyString(v.name);
 }
 
 async function loadPlugin(entryPath: string, ctx: BridgeCtx): Promise<BridgePlugin> {
@@ -149,11 +162,35 @@ async function loadPlugin(entryPath: string, ctx: BridgeCtx): Promise<BridgePlug
   const mod = (await import(pathToFileURL(abs).href)) as ImportedModule;
   const exp = mod?.default;
   if (!exp) throw new Error(`plugin ${abs} has no default export`);
-  const plugin = exp instanceof Function ? await exp(ctx) : exp;
-  if (!plugin || !isNonEmptyString(plugin.name)) {
-    throw new Error(`plugin ${abs} default export missing required string field "name"`);
+  const raw = exp instanceof Function ? await exp(ctx) : exp;
+  if (!raw) throw new Error(`plugin ${abs} default export is empty`);
+  if (isBridgePlugin(raw)) return raw;
+  // Also accept single-tool shorthand exports `{ id, displayName?, discover, stat?, read }`
+  const single = raw;
+  if (isNonEmptyString(single.id) && single.discover instanceof Function && single.read instanceof Function) {
+    return {
+      name: single.id,
+      tools: [
+        {
+          id: single.id,
+          label: single.label ?? single.displayName ?? single.id,
+          color: single.color,
+          pathPrefixes: single.pathPrefixes,
+          discover: () => single.discover(),
+          stat: single.stat ? (fp: string) => single.stat!(fp) : undefined,
+          read: (fp: string) => single.read(fp),
+          collectSubagentText: single.collectSubagentText ? (fp: string) => single.collectSubagentText!(fp) : undefined,
+          buildResumeCommand: single.buildResumeCommand
+            ? (target: ResumeTarget, opts: { fork?: boolean }) => single.buildResumeCommand!(target, opts)
+            : undefined,
+          launchArgs: single.launchArgs ? (prompt: string) => single.launchArgs!(prompt) : undefined,
+          usage: single.usage ? (opts: { since?: string; offline?: boolean }) => single.usage!(opts) : undefined,
+          close: single.close ? () => single.close!() : undefined,
+        },
+      ],
+    };
   }
-  return plugin;
+  throw new Error(`plugin ${abs} default export missing required string field "name"`);
 }
 
 const args = process.argv.slice(2);
@@ -276,24 +313,27 @@ async function handleRequest(req: RpcRequest): Promise<void> {
     switch (method) {
       case 'tool/discover': {
         const discovered = (await tool.discover()) ?? [];
-        const sessions = discovered.map((d) => {
-          const st = tool.stat(d.path);
-          return {
-            path: d.path,
-            mtimeMs: st ? st.mtimeMs : 0,
-            size: st ? st.size : 0,
-          };
-        });
+        const sessions = discovered
+          .map((d) => {
+            const p = d.path ?? d.filePath ?? '';
+            const st = tool.stat ? tool.stat(p) : null;
+            return {
+              path: p,
+              mtimeMs: st ? st.mtimeMs : (d.mtimeMs ?? 0),
+              size: st ? st.size : (d.size ?? 0),
+            };
+          })
+          .filter((s) => s.path.length > 0);
         result = { sessions };
         break;
       }
       case 'tool/stat': {
-        const st = tool.stat(params.filePath ?? '');
+        const st = tool.stat ? tool.stat(params.filePath ?? '') : null;
         result = st ? { found: true, mtimeMs: st.mtimeMs, size: st.size } : { found: false, mtimeMs: 0, size: 0 };
         break;
       }
       case 'tool/read': {
-        const session = tool.read(params.filePath ?? '');
+        const session = await tool.read(params.filePath ?? '');
         result = session ? { found: true, session } : { found: false };
         break;
       }

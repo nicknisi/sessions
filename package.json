@@ -17,7 +17,7 @@
     "format": "oxfmt . '!plugin/**/plugin.json'",
     "format:check": "oxfmt --check . '!plugin/**/plugin.json'",
     "typecheck": "tsc --noEmit",
-    "test": "bun test",
+    "test": "bun test src",
     "eval": "bun test src/eval/",
     "site:dev": "cd site && bun run dev",
     "site:build": "cd site && bun install --frozen-lockfile && bun run build",

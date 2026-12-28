@@ -156,11 +156,28 @@ pub fn plugins_dir() -> str needs { std.sys.Env } {
     }
 }
 
-pub fn plugin_bridge_path() -> str needs { std.sys.Env } {
+pub fn plugin_bridge_path() -> str needs { std.sys.Env, std.sys.Fs } {
     match std.sys.Env.var("SESSIONS_PLUGIN_BRIDGE") {
-        .Some(p) if !p.is_empty() => move p
-        _ => std.path.join(data_dir(), "plugin-bridge.ts")
+        .Some(p) if !p.is_empty() => return move p
+        _ => {}
     }
+    let dest = std.path.join(data_dir(), "plugin-bridge.ts")
+    let cur_opt: Option<str> = try std.sys.Fs.read_text(dest)
+    let need_write = match cur_opt {
+        .Some(cur) => cur != EMBEDDED_PLUGIN_BRIDGE_TS
+        .None => true
+    }
+    if need_write {
+        let _ = try std.sys.Fs.make_dir_all(data_dir())
+        let tmp = "$dest.tmp"
+        if (try std.sys.write_text(tmp, EMBEDDED_PLUGIN_BRIDGE_TS)) is .Ok(_) {
+            if (try std.sys.Fs.rename(tmp, dest)) is .Err(_) {
+                let _ = try std.sys.Fs.remove(tmp)
+                let _ = try std.sys.write_text(dest, EMBEDDED_PLUGIN_BRIDGE_TS)
+            }
+        }
+    }
+    move dest
 }
 
 priv fn is_js_entry(name: str) -> bool {
@@ -218,6 +235,14 @@ pub fn load_installed_plugins(allow_js_probe: bool) -> Vec<InstalledPlugin> need
             }
             if (try std.json.decode<PluginManifest>(raw)) is .Ok(m) {
                 if !m.name.is_empty() && !m.command.is_empty() {
+                    // Keep materialized plugin-bridge.ts fresh across upgrades/data_dir wipes.
+                    let ci: u64 = 0
+                    while ci < m.command.len() {
+                        if m.command[ci].ends_with("plugin-bridge.ts") {
+                            m.command[ci] = plugin_bridge_path()
+                        }
+                        ci += 1
+                    }
                     out.push(InstalledPlugin {
                         install_name: entry.name.clone(),
                         dir_path: move full,

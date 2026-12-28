@@ -116,6 +116,7 @@ $digest
 
 priv fn run_roast_cmd(bin: str, argv: [str]) -> Option<str> needs { std.sys.Process } {
     let cmd = std.sys.command(bin)
+    cmd.timeout_ns = DEFAULT_ROAST_TIMEOUT_MS * 1_000_000u64
     for a in argv { cmd.args.push(a.clone()) }
     let out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
     match out {

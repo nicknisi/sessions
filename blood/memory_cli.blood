@@ -692,7 +692,9 @@ priv fn run_memory_report(
         db,
         GetMemoryRecurrenceArgs { repo: repo_arg.clone(), all: .Some(all_flag), since: since_opt },
         cwd.clone(),
-    )
+    ) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+    }
     if json {
         let pretty = std.json.format_pretty(std.json.encode(rep)) ?? std.json.encode(rep)
         write_stdout("$pretty\n")
@@ -1003,29 +1005,44 @@ priv fn run_memory_triage(action: str, argv: [str]) -> u8 needs { Sqlite, std.sy
     }
 
     let write_ok = try {
-        let st = db.prepare("UPDATE memory SET state = 'approved', snoozed_until = NULL, updated_at = ? WHERE id = ?")?
-        defer st.finalize()
-        st.bind_text(1, now_ts)?
-        st.bind_text(2, kept_id)?
-        let _ = st.step()?
-        if always_on_opt is .Some(ao) {
-            let st2 = db.prepare("UPDATE memory SET always_on = ?, updated_at = ? WHERE id = ?")?
-            defer st2.finalize()
-            st2.bind_i64(1, if ao { 1 } else { 0 })?
-            st2.bind_text(2, now_ts)?
-            st2.bind_text(3, kept_id)?
-            let _ = st2.step()?
+        db.exec("BEGIN IMMEDIATE")?
+        let inner_ok = try {
+            let st = db.prepare("UPDATE memory SET state = 'approved', snoozed_until = NULL, updated_at = ? WHERE id = ?")?
+            defer st.finalize()
+            st.bind_text(1, now_ts)?
+            st.bind_text(2, kept_id)?
+            let _ = st.step()?
+            if always_on_opt is .Some(ao) {
+                let st2 = db.prepare("UPDATE memory SET always_on = ?, updated_at = ? WHERE id = ?")?
+                defer st2.finalize()
+                st2.bind_i64(1, if ao { 1 } else { 0 })?
+                st2.bind_text(2, now_ts)?
+                st2.bind_text(3, kept_id)?
+                let _ = st2.step()?
+            }
+            if canon_scope is .Some(cs) {
+                let st3 = db.prepare("UPDATE memory SET scope_type = ?, scope_key = ?, updated_at = ? WHERE id = ?")?
+                defer st3.finalize()
+                st3.bind_text(1, cs.kind)?
+                st3.bind_text(2, cs.key)?
+                st3.bind_text(3, now_ts)?
+                st3.bind_text(4, kept_id)?
+                let _ = st3.step()?
+            }
+            true
+        } catch {
+            e => {
+                let _ = try db.exec("ROLLBACK")
+                std.sys.Stdio.eprintln("error: ${e.message}")
+                false
+            }
         }
-        if canon_scope is .Some(cs) {
-            let st3 = db.prepare("UPDATE memory SET scope_type = ?, scope_key = ?, updated_at = ? WHERE id = ?")?
-            defer st3.finalize()
-            st3.bind_text(1, cs.kind)?
-            st3.bind_text(2, cs.key)?
-            st3.bind_text(3, now_ts)?
-            st3.bind_text(4, kept_id)?
-            let _ = st3.step()?
+        if inner_ok {
+            db.exec("COMMIT")?
+            true
+        } else {
+            false
         }
-        true
     } catch { e => { std.sys.Stdio.eprintln("error: ${e.message}"); false } }
     if !write_ok { return 1 }
 

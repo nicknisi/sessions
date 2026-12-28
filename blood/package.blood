@@ -1,6 +1,6 @@
 Package {
     name: "sessions_blood"
-    version: "0.1.0"
+    version: "1.35.2" // x-release-please-version
     entry: "sessions_blood.main"
     deps: [
         Dep { name: "mcp", source: .Blood }
@@ -11,8 +11,12 @@ Package {
     ffi: Ffi {
         symbols: ["sessions_sql_*"]
         common: Link {
-            c_sources: ["shim.c"]
-            libs: ["sqlite3"]
+            c_sources: ["vendor/sqlite/sqlite3.c", "shim.c"]
+            include_dirs: ["vendor/sqlite"]
+            c_flags: ["-DSQLITE_ENABLE_FTS5", "-DSQLITE_THREADSAFE=1", "-DSQLITE_OMIT_LOAD_EXTENSION", "-O2"]
+        }
+        linux: Link {
+            libs: ["pthread", "dl", "m"]
         }
     }
 }

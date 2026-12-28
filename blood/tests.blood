@@ -474,7 +474,7 @@ prefix_rule(pattern=["git", "status"], decision="allow")
             idb.close()
             let ro = Db.open_ro(idx_db_path)?
             defer ro.close()
-            let (rec, rec_sent) = run_get_memory_recurrence(ro, GetMemoryRecurrenceArgs {}, repo_dir)
+            let (rec, rec_sent) = run_get_memory_recurrence(ro, GetMemoryRecurrenceArgs {}, repo_dir)?
             assert rec_sent is .Some(_)
             assert rec.violations.is_empty()
             assert !(std.sys.Fs.exists(memory_db_path()) ?? false)

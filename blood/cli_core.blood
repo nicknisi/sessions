@@ -96,6 +96,11 @@ pub fn copy_to_clipboard(text: str) -> bool needs { std.sys.Env, std.sys.Fs, std
     } else if std.sys.which("xclip", std.sys.WhichMode.AllowScripts) is .Some(p) {
         prog = move p
         extra = ["-selection", "clipboard"]
+    } else if std.sys.which("xsel", std.sys.WhichMode.AllowScripts) is .Some(p) {
+        prog = move p
+        extra = ["--clipboard", "--input"]
+    } else if std.sys.which("clip", std.sys.WhichMode.AllowScripts) is .Some(p) {
+        prog = move p
     } else {
         return false
     }
@@ -118,16 +123,26 @@ pub fn copy_to_clipboard(text: str) -> bool needs { std.sys.Env, std.sys.Fs, std
 // ——— Open file/URL in default browser ———
 
 pub fn open_in_browser(target: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let opener = if std.sys.which("open", std.sys.WhichMode.AllowScripts) is .Some(p) {
-        move p
-    } else if std.sys.which("xdg-open", std.sys.WhichMode.AllowScripts) is .Some(p) {
-        move p
-    } else {
+    if std.sys.which("open", std.sys.WhichMode.AllowScripts) is .Some(p) {
+        let cmd = std.sys.command(p)
+        std.sys.arg(mut cmd, target)
+        let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
         return
     }
-    let cmd = std.sys.command(opener)
-    std.sys.arg(mut cmd, target)
-    let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if std.sys.which("xdg-open", std.sys.WhichMode.AllowScripts) is .Some(p) {
+        let cmd = std.sys.command(p)
+        std.sys.arg(mut cmd, target)
+        let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        return
+    }
+    if std.sys.which("cmd", std.sys.WhichMode.AllowScripts) is .Some(p) {
+        let cmd = std.sys.command(p)
+        std.sys.arg(mut cmd, "/c")
+        std.sys.arg(mut cmd, "start")
+        std.sys.arg(mut cmd, "")
+        std.sys.arg(mut cmd, target)
+        let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    }
 }
 
 // ——— Background index spawn after report / wrapped ———

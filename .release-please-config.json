@@ -6,10 +6,33 @@
     ".": {
       "package-name": "sessions",
       "extra-files": [
-        { "type": "json", "path": "plugin/.claude-plugin/plugin.json", "jsonpath": "$.version" },
-        { "type": "json", "path": "plugin/.codex-plugin/plugin.json", "jsonpath": "$.version" },
-        { "type": "json", "path": "plugin/.cursor-plugin/plugin.json", "jsonpath": "$.version" },
-        { "type": "generic", "path": "src/setup.ts" }
+        {
+          "type": "json",
+          "path": "plugin/.claude-plugin/plugin.json",
+          "jsonpath": "$.version"
+        },
+        {
+          "type": "json",
+          "path": "plugin/.codex-plugin/plugin.json",
+          "jsonpath": "$.version"
+        },
+        {
+          "type": "json",
+          "path": "plugin/.cursor-plugin/plugin.json",
+          "jsonpath": "$.version"
+        },
+        {
+          "type": "generic",
+          "path": "src/setup.ts"
+        },
+        {
+          "type": "generic",
+          "path": "blood/version.blood"
+        },
+        {
+          "type": "generic",
+          "path": "blood/package.blood"
+        }
       ]
     }
   }

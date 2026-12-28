@@ -8,6 +8,9 @@ permissions:
   contents: write
   pull-requests: write
 
+env:
+  BLOOD_VERSION: '0.0.25'
+
 jobs:
   release-please:
     runs-on: ubuntu-latest
@@ -28,23 +31,23 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            target: bun-darwin-arm64
+            target: ''
             artifact: sessions-darwin-arm64
             binary: sessions
           - os: macos-latest
-            target: bun-darwin-x64
+            target: macos-x64
             artifact: sessions-darwin-x86_64
             binary: sessions
           - os: ubuntu-latest
-            target: bun-linux-x64
+            target: ''
             artifact: sessions-linux-x86_64
             binary: sessions
-          - os: ubuntu-latest
-            target: bun-linux-arm64
+          - os: ubuntu-24.04-arm
+            target: ''
             artifact: sessions-linux-arm64
             binary: sessions
-          - os: ubuntu-latest
-            target: bun-windows-x64
+          - os: windows-latest
+            target: ''
             artifact: sessions-windows-x86_64
             binary: sessions.exe
     runs-on: ${{ matrix.os }}
@@ -53,16 +56,68 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: '1.3.13'
 
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
+      - name: Regenerate embedded plugin files
+        run: bun scripts/generate-plugin-embed.ts
 
-      - name: Compile binary
-        run: bun build --compile --minify --target=${{ matrix.target }} index.ts --outfile ${{ matrix.binary }}
+      - name: Set up MSVC environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Package tarball
-        run: tar czf ${{ matrix.artifact }}.tar.gz ${{ matrix.binary }}
+      - name: Install Blood (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install Blood (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installScript = Join-Path $env:RUNNER_TEMP 'install-blood.ps1'
+          Invoke-WebRequest -Uri 'https://blood-lang.org/install.ps1' -OutFile $installScript -UseBasicParsing
+          & $installScript -Version $env:BLOOD_VERSION -InstallRoot "$env:LOCALAPPDATA\Programs\Blood" -NoPathUpdate
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Compile binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        working-directory: blood
+        env:
+          BLOOD_TARGET: ${{ matrix.target }}
+          BINARY: ${{ matrix.binary }}
+        run: |
+          if [ -n "$BLOOD_TARGET" ]; then
+            blood build sessions_blood.main --release --target "$BLOOD_TARGET" -o "../$BINARY"
+          else
+            blood build sessions_blood.main --release -o "../$BINARY"
+          fi
+
+      - name: Compile binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: blood
+        env:
+          BINARY: ${{ matrix.binary }}
+        run: blood build sessions_blood.main --release -o "../$env:BINARY"
+
+      - name: Package tarball (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          ARTIFACT: ${{ matrix.artifact }}
+          BINARY: ${{ matrix.binary }}
+        run: tar -czf "$ARTIFACT.tar.gz" "$BINARY"
+
+      - name: Package tarball (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          ARTIFACT: ${{ matrix.artifact }}
+          BINARY: ${{ matrix.binary }}
+        run: tar -czf "$env:ARTIFACT.tar.gz" "$env:BINARY"
 
       - uses: actions/upload-artifact@v4
         with:

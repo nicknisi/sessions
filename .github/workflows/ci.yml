@@ -11,6 +11,7 @@ concurrency:
 
 env:
   BUN_VERSION: '1.3.13'
+  BLOOD_VERSION: '0.0.25'
 
 jobs:
   lint:
@@ -110,3 +111,55 @@ jobs:
           bun-version: ${{ env.BUN_VERSION }}
       - run: bun install --frozen-lockfile
       - run: bun run test
+
+  blood-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun install --frozen-lockfile
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check Blood sources
+        working-directory: blood
+        run: blood check
+      - name: Lint Blood sources
+        working-directory: blood
+        run: blood lint
+      - name: Run Blood unit tests
+        working-directory: blood
+        run: blood test
+      - name: Build Blood release binary
+        working-directory: blood
+        run: blood build sessions_blood.main --release -o sessions-blood
+      - name: Verify static SQLite linkage
+        run: '! ldd blood/sessions-blood | grep -qi libsqlite3'
+      - name: Run Blood acceptance tests
+        run: bun test blood/acceptance.test.ts
+
+  blood-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Install Blood
+        run: |
+          $installScript = Join-Path $env:RUNNER_TEMP 'install-blood.ps1'
+          Invoke-WebRequest -Uri 'https://blood-lang.org/install.ps1' -OutFile $installScript -UseBasicParsing
+          & $installScript -Version $env:BLOOD_VERSION -InstallRoot "$env:LOCALAPPDATA\Programs\Blood" -NoPathUpdate
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Check Blood sources
+        working-directory: blood
+        run: blood check
+      - name: Build Blood release binary
+        working-directory: blood
+        run: blood build sessions_blood.main --release -o sessions.exe
+      - name: Smoke test Windows binary
+        run: ./blood/sessions.exe --version

@@ -335,12 +335,20 @@ priv fn session_id_from_path(path: str) -> str {
     }
 }
 
-priv fn collect_claude_subagent_text(file_path: str) -> str needs { std.sys.Fs } {
+priv fn collect_claude_subagent_text(file_path: str, adir: str) -> str needs { std.sys.Fs } {
     if !file_path.ends_with(".jsonl") { return "" }
     let base = file_path[0..(file_path.len() - 6)].clone()
-    let sub_dir = std.path.join(base, "subagents")
-    let entries = std.sys.Fs.list(sub_dir) catch {
-        std.sys.IoError { .. } => return ""
+    let live_sub = std.path.join(base, "subagents")
+    let vault_fp = std.path.join(std.path.join(adir, "claude"), encode_vault_filename(file_path))
+    let vault_sub = subagents_dir_for(vault_fp)
+    let sub_dir = live_sub.clone()
+    let entries = std.sys.Fs.list(live_sub) catch {
+        std.sys.IoError { .. } => {
+            sub_dir = vault_sub.clone()
+            std.sys.Fs.list(vault_sub) catch {
+                std.sys.IoError { .. } => return ""
+            }
+        }
     }
     let out = std.bytes.Bytes.new()
     for e in entries {
@@ -504,7 +512,10 @@ pub fn refresh_index_db(db: Db, include_plugins: bool) -> IndexResult needs { Sq
     let changed: Vec<DiscoveredFile> = []
     for d in discovered {
         if !live_paths.insert(d.path.clone()) { continue }
-        if existing.get_view(d.path) is .Some(prev) && stat_unchanged(prev, d.mtime_ms, d.size) {
+        let needs_vault_backfill = vault_enabled && !d.is_plugin
+            && (d.tool == "claude" || d.tool == "pi" || d.tool == "codex" || d.tool == "opencode")
+            && !vault_paths.contains(d.path)
+        if !needs_vault_backfill && existing.get_view(d.path) is .Some(prev) && stat_unchanged(prev, d.mtime_ms, d.size) {
             continue
         }
         if ignored.get_view(d.path) is .Some(prev) && stat_unchanged(prev, d.mtime_ms, d.size) {
@@ -780,7 +791,7 @@ pub fn refresh_index_db(db: Db, include_plugins: bool) -> IndexResult needs { Sq
                 }
 
                 let sub_text = if ch.tool == "claude" {
-                    collect_claude_subagent_text(ch.path)
+                    collect_claude_subagent_text(ch.path, adir)
                 } else if ch.tool == "opencode" {
                     collect_opencode_subagent_text(ch.path)
                 } else if ch.is_plugin {

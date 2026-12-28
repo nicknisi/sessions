@@ -1,7 +1,6 @@
 namespace sessions_blood
 
 pub const MAX_MESSAGES_PER_PAGE: u64 = 100
-pub const VERSION: str = "0.3.0"
 
 priv const INSTRUCTIONS: str = "Searchable history of every past AI coding session (Claude Code, Codex, Pi, OpenCode, and installed O1 plugins) on this machine - the conversations behind the commits. Decisions, rationale, abandoned approaches, and unfinished threads live here, not in git. Use proactively when the user references prior work, when resuming a repo after a gap (call get_context_primer), when a why-question isn't answered by git (why_did_this_change), or before re-solving a past problem (search_sessions for ranked lookup, grep_sessions for exhaustive literal/regex matches). Prefer get_session_digest over paging full transcripts, and get_handoff_brief when continuing an earlier session. Call get_memory when starting work in a repo and treat what it returns as binding; use get_memory_sources, review_agent_memories, and get_memory_recurrence to inspect other agents' stores and recurring corrections."
 
@@ -643,7 +642,9 @@ priv fn handle_tool_call(
             .Ok(d) => d
             .Err(e) => return mcp.Tool.Result.error("index unavailable: ${e.message}")
         }
-        let (payload, sent) = run_get_memory_recurrence(db, args, process_cwd())
+        let (payload, sent) = run_get_memory_recurrence(db, args, process_cwd()) catch {
+            e => return mcp.Tool.Result.error("memory recurrence failed: ${e.message}")
+        }
         if sent is .Some(msg) { return sentinel_result(move msg, payload) }
         return structured_result(payload)
     }
@@ -913,7 +914,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
         if args.len() > 0 {
             let cmd = args[0]
             if cmd == "--version" || cmd == "-v" {
-                let s = "sessions $VERSION (blood)\n"
+                let s = "sessions $VERSION\n"
                 return try { std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?; 0 } catch { std.sys.IoError { .. } => 1 }
             }
             if cmd == "--clear-cache" {
@@ -1015,8 +1016,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
             }
             if cmd == "cleanup" {
                 return provide { Sqlite } {
-                    let _ = run_uninstall_cli()
-                    run_clear_cache()
+                    let rc1 = run_uninstall_cli()
+                    let rc2 = run_clear_cache()
+                    if rc1 != 0 { rc1 } else { rc2 }
                 }
             }
             if !cmd.starts_with("-") {
@@ -1050,7 +1052,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
         }
         try {
             let catalog = build_catalog()?
-            let cfg = mcp.Session.Config.new("sessions", "$VERSION-blood")
+            let cfg = mcp.Session.Config.new("sessions", VERSION.clone())
             cfg.instructions = .Some(INSTRUCTIONS)
             let session = mcp.Session.new(move cfg, move catalog)?
             let runner = mcp.stdio.Runner.new()

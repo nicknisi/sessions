@@ -200,6 +200,8 @@ priv fn parse_toml_header(line: str, line_no: u64) -> Option<TomlHeader> {
             continue
         }
         if ch == '"' || ch == '\'' {
+            // Discard unquoted leading whitespace before an opening quote (e.g. `[mcp_servers. "sessions"]`).
+            if !quoted { cur.clear() }
             quote = ch
             quoted = true
             i += 1
@@ -218,7 +220,10 @@ priv fn parse_toml_header(line: str, line_no: u64) -> Option<TomlHeader> {
             parts.push(if quoted { move p } else { p.trim() })
             return .Some(TomlHeader { line: line_no, parts: move parts, is_array })
         }
-        cur.push_byte(ch)
+        // Ignore trailing whitespace after a closing quote before `.` or `]`.
+        if !(quoted && (ch == ' ' || ch == '\t')) {
+            cur.push_byte(ch)
+        }
         i += 1
     }
     .None
@@ -392,27 +397,31 @@ pub fn remove_codex_config(source: str) -> Result<(str, bool), str> {
         }
         li += 1
     }
-    let ours_line: Option<u64> = .None
-    for h in headers {
-        if is_our_toml_table(h) { ours_line = .Some(h.line); break }
-    }
-    let .Some(ol) = ours_line else { return .Ok((source.clone(), false)) }
-    let end = lines.len()
-    for h in headers {
-        if h.line > ol && !is_our_toml_child(h) {
-            end = h.line
-            break
+    let drop_ranges: Vec<(u64, u64)> = []
+    let hi: u64 = 0
+    while hi < headers.len() {
+        if is_our_toml_table(headers[hi]) || is_our_toml_child(headers[hi]) {
+            let start = headers[hi].line
+            let end = if hi + 1 < headers.len() { headers[hi + 1].line } else { lines.len() }
+            drop_ranges.push((start, end))
         }
+        hi += 1
     }
+    if drop_ranges.is_empty() { return .Ok((source.clone(), false)) }
     let kept: Vec<str> = []
     let k: u64 = 0
-    while k < ol { kept.push(lines[k].clone()); k += 1 }
-    k = end
-    while k < lines.len() { kept.push(lines[k].clone()); k += 1 }
+    while k < lines.len() {
+        let dropped = false
+        for dr in drop_ranges {
+            if k >= dr.0 && k < dr.1 { dropped = true; break }
+        }
+        if !dropped { kept.push(lines[k].clone()) }
+        k += 1
+    }
     let cleaned: Vec<str> = []
     let ci: u64 = 0
     while ci < kept.len() {
-        if ci == ol && ci > 0 && kept[ci].is_empty() && kept[ci - 1].is_empty() {
+        if ci > 0 && kept[ci].is_empty() && kept[ci - 1].is_empty() {
             ci += 1
             continue
         }

@@ -2,3 +2,4 @@ sessions-blood
 .blood/
 __pycache__/
 *.pyc
+sessions.exe

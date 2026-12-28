@@ -1,4 +1,5 @@
-// Auto-generated from plugin/ directory.
+// Auto-generated from plugin/ directory. Do not edit manually.
+// Regenerate with: bun run generate-plugin-embed
 namespace sessions_blood
 
 pub struct EmbeddedPluginFile {

@@ -13,9 +13,14 @@ pub struct SessionKey {
 
 pub fn home_dir() -> str needs { std.sys.Env } {
     match std.sys.Env.var("SESSIONS_HOME") {
-        .Some(h) if !h.is_empty() => move h
-        _ => std.sys.Env.var("HOME") ?? ""
+        .Some(h) if !h.is_empty() => return move h
+        _ => {}
     }
+    match std.sys.Env.var("HOME") {
+        .Some(h) if !h.is_empty() => return move h
+        _ => {}
+    }
+    std.sys.Env.var("USERPROFILE") ?? ""
 }
 
 pub fn index_db_path() -> str needs { std.sys.Env } {
@@ -372,7 +377,8 @@ pub fn build_cjk_query(raw: str) -> str {
 }
 
 pub fn build_cjk_snippet(text: str, raw_query: str) -> str {
-    let hay = unicode_lower(normalize_cjk_text(text))
+    let norm = normalize_cjk_text(text)
+    let hay = unicode_lower(norm)
     let best_byte: Option<u64> = .None
     for tok in collapse_ws(normalize_cjk_text(raw_query)).split(" ") {
         let t = unicode_lower(tok.replace("\"", "").replace("'", "").trim())
@@ -384,9 +390,9 @@ pub fn build_cjk_snippet(text: str, raw_query: str) -> str {
     }
     let starts: Vec<u64> = []
     let off: u64 = 0
-    while off < text.len() {
+    while off < norm.len() {
         starts.push(off)
-        let dec = std.text.decode_char(text, off)
+        let dec = std.text.decode_char(norm, off)
         off += dec.len
     }
     let total_chars = starts.len()
@@ -405,10 +411,10 @@ pub fn build_cjk_snippet(text: str, raw_query: str) -> str {
     let start_c: u64 = if match_char > 25 { match_char - 25 } else { 0 }
     let end_c: u64 = if start_c + 100 < total_chars { start_c + 100 } else { total_chars }
     let b_start = starts[start_c]
-    let b_end = if end_c < total_chars { starts[end_c] } else { text.len() }
+    let b_end = if end_c < total_chars { starts[end_c] } else { norm.len() }
     let prefix = if start_c > 0 { "…" } else { "" }
     let suffix = if end_c < total_chars { "…" } else { "" }
-    "$prefix${text[b_start..b_end]}$suffix"
+    "$prefix${norm[b_start..b_end]}$suffix"
 }
 
 pub fn build_fts_query(query: str) -> str {

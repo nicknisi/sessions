@@ -557,7 +557,7 @@ pub fn run_get_memory_from_db(db_path: str, cwd: str, topic_opt: Option<str>) ->
     for r in ordered {
         if r.always_on {
             always_on_count += 1
-            always_on_chars += r.text.len()
+            always_on_chars += utf16_len(r.text)
         }
         results.push(MemoryEntryOut {
             text: r.text.clone(),

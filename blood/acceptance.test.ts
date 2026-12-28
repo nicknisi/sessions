@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
@@ -171,7 +171,11 @@ describe('sessions-blood drop-in replacement acceptance suite', () => {
   test('T3: JS/TS plugins work without an external plugin-bridge.ts on disk', () => {
     const env = makeTempEnv(join(tmpRoot, 't3'));
     const pluginDir = join(tmpRoot, 't3', 'test-plugin');
+    const projDirRaw = join(tmpRoot, 't3', 'smoke-proj');
     mkdirSync(pluginDir, { recursive: true });
+    mkdirSync(projDirRaw, { recursive: true });
+    const projDir = realpathSync(projDirRaw);
+    expect(runCmd(['git', 'init', '-q'], env, projDir).code).toBe(0);
     writeFileSync(
       join(pluginDir, 'index.ts'),
       [
@@ -180,7 +184,7 @@ describe('sessions-blood drop-in replacement acceptance suite', () => {
         '  displayName: "Smoke Plugin",',
         '  discover: async () => [{ filePath: "/virtual/smoke-1.json", mtimeMs: 1700000000000, size: 42 }],',
         '  read: async () => ({',
-        '    cwd: "/tmp/smoke-proj",',
+        `    cwd: ${JSON.stringify(projDir)},`,
         '    messages: [{ role: "user", text: "smoke plugin embedded bridge test", genuine: true }],',
         '  }),',
         '};',
@@ -194,7 +198,7 @@ describe('sessions-blood drop-in replacement acceptance suite', () => {
     const idxRes = runCmd([BLOOD_BIN, 'index'], env);
     expect(idxRes.code).toBe(0);
 
-    const ctxRes = runCmd([BLOOD_BIN, 'context', '--limit', '5'], env, '/tmp/smoke-proj');
+    const ctxRes = runCmd([BLOOD_BIN, 'context', '--limit', '5'], env, projDir);
     expect(ctxRes.code).toBe(0);
     expect(ctxRes.stdout + ctxRes.stderr).toContain('smoke plugin embedded bridge test');
   });

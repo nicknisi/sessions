@@ -153,6 +153,7 @@ footer{margin-top:36px;padding-top:16px;border-top:1px solid var(--rule);display
     let maxCost = 0;
     (R.daily || []).forEach(d => { byDate.set(d.date, d); if (d.costUSD > maxCost) maxCost = d.costUSD; });
     const endDate = new Date((R.period.to || new Date().toISOString().slice(0,10)) + 'T12:00:00Z');
+    if (isNaN(endDate.getTime())) return;
     const weeks = 53, cell = 13, gap = 3, step = cell + gap;
     const endSun = new Date(endDate.getTime() + (6 - endDate.getUTCDay()) * 86400000);
     const startSun = new Date(endSun.getTime() - (weeks * 7 - 1) * 86400000);

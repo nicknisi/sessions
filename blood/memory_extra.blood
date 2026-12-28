@@ -1261,7 +1261,7 @@ pub fn run_get_memory_recurrence(
     index_db: Db,
     args: GetMemoryRecurrenceArgs,
     default_cwd: str,
-) -> (GetMemoryRecurrencePayload, Option<str>) needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> (GetMemoryRecurrencePayload, Option<str>) needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } fails { SqlError } {
     let today = today_iso_date()
     let mem_path = memory_db_path()
     if !(std.sys.Fs.exists(mem_path) ?? false) {
@@ -1302,13 +1302,15 @@ pub fn run_get_memory_recurrence(
         } else if m.state == "snoozed" {
             snoozed_by_id.insert(m.id.clone(), clone_mem_record(m))
         } else if m.state == "approved" {
-            approved.push(clone_mem_record(m))
+            if is_scan_clean(m.text) {
+                approved.push(clone_mem_record(m))
+            }
         } else if m.state == "candidate" {
             candidates.push(clone_mem_record(m))
         }
     }
 
-    let clusters = mine_corrective_clusters(index_db, repo_scope) catch { SqlError { .. } => [] }
+    let clusters = mine_corrective_clusters(index_db, repo_scope)?
     let violations: Vec<RecurrenceMatchOut> = []
     let fuzzy: Vec<RecurrenceMatchOut> = []
     let repeats: Vec<RecurrenceRepeatOut> = []
