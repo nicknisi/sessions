@@ -1,0 +1,969 @@
+namespace sessions_blood
+
+pub const MAX_MESSAGES_PER_PAGE: u64 = 100
+pub const VERSION: str = "0.3.0"
+
+priv const INSTRUCTIONS: str = "Searchable history of every past AI coding session (Claude Code, Codex, Pi, OpenCode, and installed O1 plugins) on this machine - the conversations behind the commits. Decisions, rationale, abandoned approaches, and unfinished threads live here, not in git. Use proactively when the user references prior work, when resuming a repo after a gap (call get_context_primer), when a why-question isn't answered by git (why_did_this_change), or before re-solving a past problem (search_sessions for ranked lookup, grep_sessions for exhaustive literal/regex matches). Prefer get_session_digest over paging full transcripts, and get_handoff_brief when continuing an earlier session. Call get_memory when starting work in a repo and treat what it returns as binding; use get_memory_sources, review_agent_memories, and get_memory_recurrence to inspect other agents' stores and recurring corrections."
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GetSessionMessagesArgs {
+    pub file_path: str
+    pub offset: Option<u64> = .None
+    pub limit: Option<u64> = .None
+    @std.Json(rename: "include_tools")
+    pub include_tools: Option<bool> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SessionMessageOut {
+    pub role: str
+    pub text: str
+    @std.Json(omit_empty: true)
+    pub tools: Option<Vec<str>> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GetSessionMessagesPayload {
+    pub total: u64
+    pub offset: u64
+    pub returned: u64
+    pub messages: Vec<SessionMessageOut>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GetSessionDigestArgs {
+    pub file_path: str
+}
+
+priv fn read_only_annotations() -> Option<mcp.Tool.Annotations> {
+    .Some(mcp.Tool.Annotations {
+        read_only_hint: .Some(true),
+        open_world_hint: .Some(false),
+    })
+}
+
+priv fn sentinel_result<T: std.Json>(move text: str, payload: T) -> mcp.Tool.Result {
+    match try mcp.JsonObject.from_typed<T>(payload) {
+        .Ok(obj) => mcp.Tool.Result {
+            content: [.Text { text: move text }],
+            structured: .Some(move obj),
+            status: .Ok,
+        }
+        .Err(_) => mcp.Tool.Result.text(move text)
+    }
+}
+
+priv fn structured_result<T: std.Json>(payload: T) -> mcp.Tool.Result {
+    match try mcp.Tool.Result.structured<T>(payload) {
+        .Ok(r) => move r
+        .Err(e) => mcp.Tool.Result.error("failed to serialize tool result: ${e.message}")
+    }
+}
+
+priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let s_memory = mcp.Schema.parse(r#"{
+        "type": "object",
+        "properties": {
+            "cwd": { "type": "string", "description": "Repo path to scope to. Defaults to server process cwd." },
+            "topic": { "type": "string", "description": "Task description to narrow returned facts. Omit for everything." }
+        }
+    }"#)?
+
+    let s_mem_sources = mcp.Schema.parse(r#"{
+        "type": "object",
+        "properties": {
+            "cwd": { "type": "string", "description": "Repo path to scope repo-level stores to. Defaults to server process cwd." }
+        }
+    }"#)?
+
+    let s_review_mem = mcp.Schema.parse(r#"{
+        "type": "object",
+        "properties": {
+            "cwd": { "type": "string", "description": "Repo path to scope repo-level stores to. Defaults to server process cwd." },
+            "agent": { "type": "string", "enum": ["pi", "claude", "codex"], "description": "Restrict to one agent family." },
+            "topic": { "type": "string", "description": "Narrow entries to those relevant to this topic." }
+        }
+    }"#)?
+
+    let s_recurrence = mcp.Schema.parse(r#"{
+        "type": "object",
+        "properties": {
+            "repo": { "type": "string", "description": "Repo path to scope the report to. Defaults to server process cwd." },
+            "all": { "type": "boolean", "default": false, "description": "Report across every repo in the index. Overrides repo." }
+        }
+    }"#)?
+
+    let s_search = mcp.Schema.parse(r#"{
+        "type": "object",
+        "properties": {
+            "query": { "type": "string", "description": "Text to search across session messages, commands, file paths, and thinking. Omit for recent sessions." },
+            "tool": { "type": "string", "description": "Filter to one tool (claude, codex, pi, opencode, or an installed plugin tool)." },
+            "project": { "type": "string", "description": "Filter to sessions from this project directory path." },
+            "errored": { "type": "boolean", "description": "Only return sessions that hit an error." },
+            "files": { "type": "array", "items": { "type": "string" }, "description": "Filter to sessions touching or reading these path suffixes." },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20, "description": "Max results (default 20, max 50)." }
+        }
+    }"#)?
+
+    let s_why = mcp.Schema.parse(r#"{
+        "type": "object",
+        "properties": {
+            "target": { "type": "string", "minLength": 1, "description": "Repo-relative path, path:line, commit-ish, or free-text topic." },
+            "cwd": { "type": "string", "description": "Repo path to scope to. Defaults to server process cwd." },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 5, "default": 5, "description": "Max correlated sessions (default 5, max 5)." }
+        },
+        "required": ["target"]
+    }"#)?
+
+    let s_grep = mcp.Schema.parse(r#"{
+        "type": "object",
+        "properties": {
+            "pattern": { "type": "string", "minLength": 1, "description": "Literal substring by default, or regex when regex=true." },
+            "regex": { "type": "boolean", "default": false, "description": "Treat pattern as a regular expression." },
+            "ignoreCase": { "type": "boolean", "default": true, "description": "Case-insensitive match (default true)." },
+            "role": { "type": "string", "enum": ["user", "assistant"], "description": "Restrict to user or assistant turns." },
+            "tool": { "type": "string", "description": "Filter to one tool." },
+            "project": { "type": "string", "description": "Filter to project path." },
+            "after": { "type": "string", "description": "Only sessions on/after YYYY-MM-DD." },
+            "before": { "type": "string", "description": "Only sessions on/before YYYY-MM-DD." },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "Max hit snippets (default 50, max 200)." }
+        },
+        "required": ["pattern"]
+    }"#)?
+
+    let s_messages = mcp.Schema.parse(r#"{
+        "type": "object",
+        "properties": {
+            "filePath": { "type": "string", "description": "Session filePath from search_sessions or grep_sessions." },
+            "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Message index to start from." },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20, "description": "Max messages to return (default 20, max 100)." },
+            "include_tools": { "type": "boolean", "default": false, "description": "Include assistant tool calls as Name(summary) one-liners." }
+        },
+        "required": ["filePath"]
+    }"#)?
+
+    let s_digest = mcp.Schema.parse(r#"{
+        "type": "object",
+        "properties": {
+            "filePath": { "type": "string", "description": "Session filePath from search_sessions or grep_sessions." }
+        },
+        "required": ["filePath"]
+    }"#)?
+
+    let s_handoff = mcp.Schema.parse(r#"{
+        "type": "object",
+        "properties": {
+            "filePath": { "type": "string", "description": "Session filePath from search_sessions results." },
+            "cwd": { "type": "string", "description": "Fallback repo dir when the session's cwd is gone. Defaults to server process cwd." }
+        },
+        "required": ["filePath"]
+    }"#)?
+
+    let s_activity = mcp.Schema.parse(r#"{
+        "type": "object",
+        "properties": {
+            "startDate": { "type": "string", "description": "Start date inclusive (YYYY-MM-DD)." },
+            "endDate": { "type": "string", "description": "End date inclusive (YYYY-MM-DD)." },
+            "tool": { "type": "string", "description": "Filter to one tool." },
+            "project": { "type": "string", "description": "Filter to project directory path." },
+            "detail": { "type": "string", "enum": ["compact", "highlights", "full"], "default": "compact", "description": "Detail level." }
+        },
+        "required": ["startDate", "endDate"]
+    }"#)?
+
+    let s_metrics = mcp.Schema.parse(r#"{
+        "type": "object",
+        "properties": {
+            "startDate": { "type": "string", "description": "Start date inclusive (YYYY-MM-DD)." },
+            "endDate": { "type": "string", "description": "End date inclusive (YYYY-MM-DD)." },
+            "tool": { "type": "string", "description": "Filter to one tool." },
+            "project": { "type": "string", "description": "Filter to project directory path." }
+        },
+        "required": ["startDate", "endDate"]
+    }"#)?
+
+    let s_primer = mcp.Schema.parse(r#"{
+        "type": "object",
+        "properties": {
+            "cwd": { "type": "string", "description": "Repo path to scope to. Defaults to server process cwd." },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 25, "description": "Recent-tier size (default 10, max 25)." },
+            "days": { "type": "integer", "minimum": 1, "description": "Only include sessions from the last N days." },
+            "tool": { "type": "string", "description": "Filter to one tool." },
+            "worktree": { "type": "boolean", "description": "Restrict to current worktree only." }
+        }
+    }"#)?
+
+    let tools: Vec<mcp.Tool> = [
+        mcp.Tool {
+            name: "get_memory",
+            title: .Some("Standing instructions for this repo"),
+            description: .Some("Durable facts and standing instructions this user has established across past coding sessions. Call at the start of any non-trivial task in a repo and treat returned rules as binding."),
+            input_schema: move s_memory,
+            annotations: read_only_annotations(),
+        },
+        mcp.Tool {
+            name: "get_memory_sources",
+            title: .Some("Inventory agent memory stores"),
+            description: .Some("Inventory every memory store the coding agents on this machine keep (pi-hermes, Claude Code CLAUDE.md/AGENTS.md/project memory, Codex rules/goals). Read-only."),
+            input_schema: move s_mem_sources,
+            annotations: read_only_annotations(),
+        },
+        mcp.Tool {
+            name: "review_agent_memories",
+            title: .Some("Read what other agents remember"),
+            description: .Some("Read the contents of other agents' memory stores for this repo with provenance, content scan gating, and similarTo redundancy flags against stored memories."),
+            input_schema: move s_review_mem,
+            annotations: read_only_annotations(),
+        },
+        mcp.Tool {
+            name: "get_memory_recurrence",
+            title: .Some("What recurs against stored memory"),
+            description: .Some("Freshly mined corrections classified against the memory store: violations of approved memories, untriaged repeats, fuzzy paraphrase pairs, and trend deltas. Read-only."),
+            input_schema: move s_recurrence,
+            annotations: read_only_annotations(),
+        },
+        mcp.Tool {
+            name: "search_sessions",
+            title: .Some("Search past AI coding sessions"),
+            description: .Some("Search across past AI coding sessions (Claude Code, Codex, Pi, OpenCode, and plugins) ranked by BM25 relevance. Excludes your own live session when identifiable."),
+            input_schema: move s_search,
+            annotations: read_only_annotations(),
+        },
+        mcp.Tool {
+            name: "why_did_this_change",
+            title: .Some("Why does this code exist?"),
+            description: .Some("Correlate a file, path:line, commit-ish, or topic to the AI coding sessions that produced it. Read-only on git and the index."),
+            input_schema: move s_why,
+            annotations: read_only_annotations(),
+        },
+        mcp.Tool {
+            name: "grep_sessions",
+            title: .Some("Grep every past session message"),
+            description: .Some("Exhaustively find every message matching a literal string or regex across all indexed sessions, returning exact totals and snippets."),
+            input_schema: move s_grep,
+            annotations: read_only_annotations(),
+        },
+        mcp.Tool {
+            name: "get_session_messages",
+            title: .Some("Read messages from one session"),
+            description: .Some("Retrieve paginated user and assistant messages from a session transcript, optionally including assistant tool calls as one-liners."),
+            input_schema: move s_messages,
+            annotations: read_only_annotations(),
+        },
+        mcp.Tool {
+            name: "get_session_digest",
+            title: .Some("Digest one session end to end"),
+            description: .Some("Bounded arc of one session (~2k tokens): genuine user turns paired with final assistant replies, eliding middle exchanges when long."),
+            input_schema: move s_digest,
+            annotations: read_only_annotations(),
+        },
+        mcp.Tool {
+            name: "get_handoff_brief",
+            title: .Some("Brief for continuing a past session"),
+            description: .Some("Everything needed to pick a past session back up against the code as it is now: its digest, whether its work landed, git drift in edited/read files, and repo memory."),
+            input_schema: move s_handoff,
+            annotations: read_only_annotations(),
+        },
+        mcp.Tool {
+            name: "get_activity_digest",
+            title: .Some("Digest activity over a date range"),
+            description: .Some("Digest AI coding sessions within a date range, grouped by day and project."),
+            input_schema: move s_activity,
+            annotations: read_only_annotations(),
+        },
+        mcp.Tool {
+            name: "get_session_metrics",
+            title: .Some("Usage metrics over a date range"),
+            description: .Some("Tool breakdown, project breakdown, daily activity counts, and local active-hours histogram over a date range."),
+            input_schema: move s_metrics,
+            annotations: read_only_annotations(),
+        },
+        mcp.Tool {
+            name: "get_context_primer",
+            title: .Some("Prime context for this repo"),
+            description: .Some("Repo-scoped context primer (recent sessions + older headlines + standing memory)."),
+            input_schema: move s_primer,
+            annotations: read_only_annotations(),
+        },
+    ]
+
+    let templates: Vec<mcp.Resource.Template> = [
+        mcp.Resource.Template {
+            uri_template: "sessions://{sessionId}",
+            name: "session",
+            description: .Some("A past Claude Code, Codex, Pi, OpenCode, or plugin session transcript digest."),
+            mime_type: .Some("text/markdown"),
+        },
+    ]
+
+    let prompts: Vec<mcp.Prompt> = [
+        mcp.Prompt {
+            name: "standup",
+            title: .Some("Standup summary"),
+            description: .Some("Summarize yesterday and today's AI coding sessions as a standup."),
+        },
+        mcp.Prompt {
+            name: "weekly-summary",
+            title: .Some("Weekly summary"),
+            description: .Some("A structured summary of the past week of AI coding sessions."),
+            arguments: [
+                mcp.Prompt.Argument {
+                    name: "weeksAgo",
+                    description: .Some("How many weeks back to summarize (default: current week)."),
+                    required: .Some(false),
+                },
+            ],
+        },
+        mcp.Prompt {
+            name: "context",
+            title: .Some("Repo context primer"),
+            description: .Some("Prior decisions, dead ends, and open threads for this repo."),
+            arguments: [
+                mcp.Prompt.Argument {
+                    name: "cwd",
+                    description: .Some("Repo path to scope to (defaults to server cwd)."),
+                    required: .Some(false),
+                },
+            ],
+        },
+        mcp.Prompt {
+            name: "recall",
+            title: .Some("Recall past work"),
+            description: .Some("What past sessions did on a specific project, file, or topic."),
+            arguments: [
+                mcp.Prompt.Argument {
+                    name: "topic",
+                    description: .Some("The project, file, feature, or topic to recall."),
+                    required: .Some(true),
+                },
+            ],
+        },
+    ]
+
+    mcp.Catalog.new(mcp.Catalog.Spec {
+        tools: move tools,
+        resources: .Dynamic,
+        resource_templates: move templates,
+        prompts: .Static { items: move prompts },
+    })?
+}
+
+priv fn ensure_index_db(mut cached: Option<Db>) -> Result<Db, SqlError> needs { Sqlite, std.sys.Env } {
+    if cached is .Some(db) { return .Ok(db) }
+    match try Db.open_ro(index_db_path()) {
+        .Ok(db) => {
+            cached = .Some(db)
+            .Ok(db)
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Read session bytes from live disk, OpenCode SQLite, installed O1 plugin, or vault archive.
+priv fn read_session_any(
+    file_path: str,
+    plugins: [InstalledPlugin],
+    mut index_db: Option<Db>,
+) -> Option<Vec<u8>> needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if is_opencode_path(file_path) {
+        if read_opencode_session_bytes(file_path) is .Some(raw) {
+            return .Some(move raw)
+        }
+    }
+    if read_session_bytes(file_path) is .Some(raw) {
+        return .Some(move raw)
+    }
+    let target_plugin: Option<(u64, str)> = find_plugin_for_path(plugins, file_path)
+    if target_plugin is .None {
+        if ensure_index_db(mut index_db) is .Ok(db) {
+            if (try db.prepare("SELECT tool FROM sessions WHERE file_path = ? LIMIT 1")) is .Ok(st) {
+                defer st.finalize()
+                if (try st.bind_text(1, file_path)) is .Ok(_) && (st.step() ?? false) {
+                    let tool = st.col_str(0)
+                    if find_plugin_for_tool(plugins, tool) is .Some(idx) {
+                        target_plugin = .Some((idx, move tool))
+                    }
+                }
+            }
+        }
+    }
+    if target_plugin is .Some((idx, tool_id)) {
+        if (try PluginClient.spawn(plugins[idx].manifest.command.view_of(), true)) is .Ok(client) {
+            defer PluginClient.close(move client)
+            if (try client.read_session(tool_id, file_path)) is .Ok(.Some(ns)) {
+                return .Some(serialize_normalized_session(ns))
+            }
+        }
+    }
+    read_session_from_vault(file_path)
+}
+
+priv fn handle_get_session_messages(
+    args: GetSessionMessagesArgs,
+    plugins: [InstalledPlugin],
+    mut index_db: Option<Db>,
+) -> mcp.Tool.Result needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let offset = args.offset ?? 0
+    let raw_limit = args.limit ?? 20
+    let limit = if raw_limit < 1 { 1 } else if raw_limit > MAX_MESSAGES_PER_PAGE { MAX_MESSAGES_PER_PAGE } else { raw_limit }
+    let include_tools = args.include_tools ?? false
+
+    let .Some(raw) = read_session_any(args.file_path, plugins, mut index_db) else {
+        return mcp.Tool.Result.error("Could not read session: ${args.file_path}")
+    }
+    let all = extract_messages(raw.view_of())
+    let total = all.len()
+    let page: Vec<SessionMessageOut> = []
+    let i = offset
+    while i < total && page.len() < limit {
+        let m = all[i]
+        let tools_opt: Option<Vec<str>> = if include_tools { .Some(m.tools.clone()) } else { .None }
+        page.push(SessionMessageOut {
+            role: m.role.clone(),
+            text: m.text.clone(),
+            tools: tools_opt,
+        })
+        i += 1
+    }
+    let returned = page.len()
+    structured_result(GetSessionMessagesPayload {
+        total,
+        offset,
+        returned,
+        messages: move page,
+    })
+}
+
+priv fn handle_get_session_digest(
+    args: GetSessionDigestArgs,
+    plugins: [InstalledPlugin],
+    mut index_db: Option<Db>,
+) -> mcp.Tool.Result needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(raw) = read_session_any(args.file_path, plugins, mut index_db) else {
+        return mcp.Tool.Result.error("Could not read session: ${args.file_path}")
+    }
+    let digest = build_session_digest(raw.view_of())
+    structured_result(digest)
+}
+
+priv fn handle_tool_call(
+    call: mcp.Tool.Call,
+    plugins: [InstalledPlugin],
+    client_name: Option<str>,
+    server_start_ms: i64,
+    mut index_db: Option<Db>,
+) -> mcp.Tool.Result needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if call.name == "search_sessions" {
+        let args = match try call.decode<SearchSessionsArgs>() {
+            .Ok(a) => move a
+            .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}")
+        }
+        let db = match ensure_index_db(mut index_db) {
+            .Ok(d) => d
+            .Err(e) => return mcp.Tool.Result.error("index unavailable: ${e.message}")
+        }
+        let own = identify_own_session(db, client_name, server_start_ms, process_cwd())
+        match try search_sessions_with_exclude(db, args, own) {
+            .Ok(payload) => {
+                if payload.count == 0 { return sentinel_result("No sessions found.", payload) }
+                let i: u64 = 0
+                while i < payload.results.len() {
+                    let t = payload.results[i].tool.clone()
+                    if t != "claude" && t != "codex" && t != "pi" && t != "opencode" {
+                        if resolve_plugin_resume_command(
+                            plugins,
+                            t,
+                            payload.results[i].project,
+                            payload.results[i].session_id,
+                            payload.results[i].file_path,
+                        ) is .Some(rcmd) {
+                            payload.results[i].resume_command = move rcmd
+                        }
+                    }
+                    i += 1
+                }
+                return structured_result(payload)
+            }
+            .Err(e) => return mcp.Tool.Result.error("search failed: ${e.message}")
+        }
+    }
+
+    if call.name == "grep_sessions" {
+        let args = match try call.decode<GrepSessionsArgs>() {
+            .Ok(a) => move a
+            .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}")
+        }
+        let db = match ensure_index_db(mut index_db) {
+            .Ok(d) => d
+            .Err(e) => return mcp.Tool.Result.error("index unavailable: ${e.message}")
+        }
+        let own = identify_own_session(db, client_name, server_start_ms, process_cwd())
+        match try grep_sessions(db, args, own) {
+            .Ok(payload) => {
+                if payload.total_hits == 0 { return sentinel_result("No matching messages found.", payload) }
+                return structured_result(payload)
+            }
+            .Err(e) => return mcp.Tool.Result.error(e.message)
+        }
+    }
+
+    if call.name == "get_session_messages" {
+        let args = match try call.decode<GetSessionMessagesArgs>() {
+            .Ok(a) => move a
+            .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}")
+        }
+        return handle_get_session_messages(args, plugins, mut index_db)
+    }
+
+    if call.name == "get_session_digest" {
+        let args = match try call.decode<GetSessionDigestArgs>() {
+            .Ok(a) => move a
+            .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}")
+        }
+        return handle_get_session_digest(args, plugins, mut index_db)
+    }
+
+    if call.name == "get_handoff_brief" {
+        let args = match try call.decode<GetHandoffBriefArgs>() {
+            .Ok(a) => move a
+            .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}")
+        }
+        let db = match ensure_index_db(mut index_db) {
+            .Ok(d) => d
+            .Err(e) => return mcp.Tool.Result.error("index unavailable: ${e.message}")
+        }
+        let raw = read_session_any(args.file_path, plugins, mut index_db)
+        match run_get_handoff_brief(db, args, process_cwd(), raw) {
+            .Some(brief) => return structured_result(brief)
+            .None => return mcp.Tool.Result.error("Not an indexed, readable session: ${args.file_path}")
+        }
+    }
+
+    if call.name == "get_memory" {
+        let args = match try call.decode<GetMemoryArgs>() {
+            .Ok(a) => move a
+            .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}")
+        }
+        let cwd = match args.cwd {
+            .Some(c) if !c.is_empty() => move c
+            _ => process_cwd()
+        }
+        let (payload, sentinel_msg) = run_get_memory_from_db(memory_db_path(), cwd, args.topic)
+        if sentinel_msg is .Some(msg) { return sentinel_result(move msg, payload) }
+        return structured_result(payload)
+    }
+
+    if call.name == "get_memory_sources" {
+        let args = match try call.decode<GetMemorySourcesArgs>() {
+            .Ok(a) => move a
+            .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}")
+        }
+        let (payload, sent) = run_get_memory_sources(args, process_cwd())
+        if sent is .Some(msg) { return sentinel_result(move msg, payload) }
+        return structured_result(payload)
+    }
+
+    if call.name == "review_agent_memories" {
+        let args = match try call.decode<ReviewAgentMemoriesArgs>() {
+            .Ok(a) => move a
+            .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}")
+        }
+        let (payload, sent) = run_review_agent_memories(args, process_cwd())
+        if sent is .Some(msg) { return sentinel_result(move msg, payload) }
+        return structured_result(payload)
+    }
+
+    if call.name == "get_memory_recurrence" {
+        let args = match try call.decode<GetMemoryRecurrenceArgs>() {
+            .Ok(a) => move a
+            .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}")
+        }
+        let db = match ensure_index_db(mut index_db) {
+            .Ok(d) => d
+            .Err(e) => return mcp.Tool.Result.error("index unavailable: ${e.message}")
+        }
+        let (payload, sent) = run_get_memory_recurrence(db, args, process_cwd())
+        if sent is .Some(msg) { return sentinel_result(move msg, payload) }
+        return structured_result(payload)
+    }
+
+    if call.name == "get_activity_digest" {
+        let args = match try call.decode<ActivityDigestArgs>() {
+            .Ok(a) => move a
+            .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}")
+        }
+        let db = match ensure_index_db(mut index_db) {
+            .Ok(d) => d
+            .Err(e) => return mcp.Tool.Result.error("index unavailable: ${e.message}")
+        }
+        match try run_activity_digest(db, args) {
+            .Ok(payload) => {
+                if payload.total_sessions == 0 {
+                    return sentinel_result("No sessions found in that date range.", payload)
+                }
+                return structured_result(payload)
+            }
+            .Err(e) => return mcp.Tool.Result.error("activity digest failed: ${e.message}")
+        }
+    }
+
+    if call.name == "get_session_metrics" {
+        let args = match try call.decode<SessionMetricsArgs>() {
+            .Ok(a) => move a
+            .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}")
+        }
+        let db = match ensure_index_db(mut index_db) {
+            .Ok(d) => d
+            .Err(e) => return mcp.Tool.Result.error("index unavailable: ${e.message}")
+        }
+        match try run_session_metrics(db, args) {
+            .Ok(payload) => {
+                if payload.total_sessions == 0 {
+                    return sentinel_result("No sessions found in that date range.", payload)
+                }
+                return structured_result(payload)
+            }
+            .Err(e) => return mcp.Tool.Result.error("metrics failed: ${e.message}")
+        }
+    }
+
+    if call.name == "get_context_primer" {
+        let args = match try call.decode<ContextPrimerArgs>() {
+            .Ok(a) => move a
+            .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}")
+        }
+        let db = match ensure_index_db(mut index_db) {
+            .Ok(d) => d
+            .Err(e) => return mcp.Tool.Result.error("index unavailable: ${e.message}")
+        }
+        match try run_context_primer(db, args, process_cwd()) {
+            .Ok((payload, sent)) => {
+                if sent is .Some(msg) { return sentinel_result(move msg, payload) }
+                return structured_result(payload)
+            }
+            .Err(e) => return mcp.Tool.Result.error("context primer failed: ${e.message}")
+        }
+    }
+
+    if call.name == "why_did_this_change" {
+        let args = match try call.decode<WhyArgs>() {
+            .Ok(a) => move a
+            .Err(e) => return mcp.Tool.Result.error("invalid arguments: ${e.format()}")
+        }
+        let db = match ensure_index_db(mut index_db) {
+            .Ok(d) => d
+            .Err(e) => return mcp.Tool.Result.error("index unavailable: ${e.message}")
+        }
+        match run_why(db, args, process_cwd()) {
+            .Ok((payload, sent)) => {
+                if sent is .Some(msg) { return sentinel_result(move msg, payload) }
+                return structured_result(payload)
+            }
+            .Err(msg) => return mcp.Tool.Result.error(move msg)
+        }
+    }
+
+    mcp.Tool.Result.error("Unknown tool: ${call.name}")
+}
+
+priv fn handle_read_resource(
+    req: mcp.Resource.Read,
+    plugins: [InstalledPlugin],
+    mut index_db: Option<Db>,
+    mut session: mcp.Session,
+) needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let prefix = "sessions://"
+    if !req.uri.starts_with(prefix) {
+        let _ = session.reply_error(req.id, mcp.resource_not_found(req.uri))
+        return
+    }
+    let session_id = req.uri[prefix.len()..req.uri.len()]
+    let db = match ensure_index_db(mut index_db) {
+        .Ok(d) => d
+        .Err(_) => {
+            let _ = session.reply_error(req.id, mcp.resource_not_found(req.uri))
+            return
+        }
+    }
+    let .Some(fp) = (resolve_session_file(db, session_id) ?? .None) else {
+        let _ = session.reply_error(req.id, mcp.resource_not_found(req.uri))
+        return
+    }
+    let label = basename_of(fp)
+    let md = match read_session_any(fp, plugins, mut index_db) {
+        .Some(raw) => render_digest_markdown(build_session_digest(raw.view_of()), label)
+        .None => "# Session digest: $label\n\n_Indexed at $fp, but its transcript could not be read._\n"
+    }
+    let _ = session.reply_resource_contents(req.id, [
+        mcp.Resource.Contents.Text {
+            uri: req.uri.clone(),
+            mime_type: .Some("text/markdown"),
+            text: move md,
+        },
+    ])
+}
+
+priv fn prompt_arg(args: [(str, str)], key: str) -> Option<str> {
+    for pair in args {
+        if pair.0 == key { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+priv fn handle_get_prompt(req: mcp.Prompt.Get, mut session: mcp.Session) {
+    let text = if req.name == "standup" {
+        "Call get_activity_digest for yesterday and today with detail=\"highlights\", then summarize completed work, active threads, and blockers concisely."
+    } else if req.name == "weekly-summary" {
+        let note = match prompt_arg(req.arguments.view_of(), "weeksAgo") {
+            .Some(w) if !w.is_empty() => " Cover the 7-day window ending $w week(s) before today."
+            _ => ""
+        }
+        "Call get_activity_digest (detail=\"highlights\") and get_session_metrics for the past 7 days, then write a concise weekly summary grouped by project.$note"
+    } else if req.name == "context" {
+        let note = match prompt_arg(req.arguments.view_of(), "cwd") {
+            .Some(c) if !c.is_empty() => " Scope the primer to `$c`."
+            _ => ""
+        }
+        "Call get_context_primer and get_memory for this repo, then synthesize prior decisions, dead ends, standing rules, and the current open thread.$note"
+    } else if req.name == "recall" {
+        let topic = prompt_arg(req.arguments.view_of(), "topic") ?? ""
+        if topic.is_empty() {
+            let _ = session.reply_error(req.id, jsonrpc.RpcError { code: -32602, message: "missing required prompt argument: topic" })
+            return
+        }
+        "Call search_sessions for topic \"$topic\" (and grep_sessions if an exact term matters), inspect the top matches with get_session_digest, and summarize what was tried and decided."
+    } else {
+        let _ = session.reply_error(req.id, jsonrpc.RpcError { code: -32602, message: "unknown prompt: ${req.name}" })
+        return
+    }
+    let _ = session.reply_prompt(req.id, mcp.Prompt.Result {
+        description: .None,
+        messages: [mcp.Prompt.Message { role: .User, content: .Text { text: move text } }],
+    })
+}
+
+priv fn run_plugin_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if args.len() == 0 || args[0] == "-h" || args[0] == "--help" {
+        let help = "sessions-blood plugin - manage O1 JSON-RPC plugins\n\nUsage:\n  sessions-blood plugin list\n  sessions-blood plugin add <path> [--name <name>]\n  sessions-blood plugin remove <name>\n"
+        return try { std.sys.Stdio.write_out(std.bytes.of_str(help).view_of())?; 0 } catch { std.sys.IoError { .. } => 1 }
+    }
+    let sub = args[0]
+    if sub == "list" || sub == "ls" {
+        let loaded = load_installed_plugins(true)
+        let text = format_plugin_list(loaded.view_of(), plugins_dir())
+        return try { std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())?; 0 } catch { std.sys.IoError { .. } => 1 }
+    }
+    if sub == "add" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("error: plugin add requires <path>")
+            return 1
+        }
+        let target = args[1]
+        let custom_name = ""
+        let i: u64 = 2
+        while i < args.len() {
+            if args[i] == "--name" && i + 1 < args.len() {
+                custom_name = args[i + 1].clone()
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        if !(std.sys.Fs.exists(target) ?? false) {
+            std.sys.Stdio.eprintln("error: path does not exist: $target")
+            return 1
+        }
+        let manifest_path = std.path.join(target, "plugin.json")
+        let manifest_json = ""
+        let install_name = if !custom_name.is_empty() { custom_name.clone() } else { basename_of(target) }
+        if std.sys.Fs.exists(manifest_path) ?? false {
+            manifest_json = std.sys.Fs.read_text(manifest_path) catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: could not read $manifest_path"); return 1 }
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("error: invalid UTF-8 in $manifest_path"); return 1 }
+            }
+        } else {
+            let entry = if is_js_entry(basename_of(target)) {
+                target.clone()
+            } else {
+                match find_dir_js_entry(target) {
+                    .Some(ep) => move ep
+                    .None => {
+                        std.sys.Stdio.eprintln("error: expected plugin.json or index.{ts,js,mjs} in $target")
+                        return 1
+                    }
+                }
+            }
+            let .Some(m) = probe_js_manifest(entry) else {
+                std.sys.Stdio.eprintln("error: failed to load JS/TS plugin manifest (ensure bun and ~/.local/share/sessions/plugin-bridge.ts exist)")
+                return 1
+            }
+            if custom_name.is_empty() && !m.name.is_empty() { install_name = m.name.clone() }
+            manifest_json = std.json.encode(m)
+        }
+        let dest_dir = std.path.join(plugins_dir(), install_name)
+        let _ = try std.sys.Fs.make_dir_all(dest_dir)
+        let dest_manifest = std.path.join(dest_dir, "plugin.json")
+        return try {
+            std.sys.write_text(dest_manifest, manifest_json)?
+            let msg = "installed plugin $install_name -> $dest_manifest\n"
+            std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())?
+            0
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to write $dest_manifest")
+                1
+            }
+        }
+    }
+    if sub == "remove" || sub == "rm" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("error: plugin remove requires <name>")
+            return 1
+        }
+        let name = args[1]
+        if name.contains("/") || name.contains("..") || name.starts_with(".") {
+            std.sys.Stdio.eprintln("error: invalid plugin name: $name")
+            return 1
+        }
+        let dest = std.path.join(plugins_dir(), name)
+        if !(std.sys.Fs.exists(dest) ?? false) {
+            std.sys.Stdio.eprintln("error: plugin not installed: $name")
+            return 1
+        }
+        let manifest_file = std.path.join(dest, "plugin.json")
+        let _ = try std.sys.Fs.remove(manifest_file)
+        let _ = try std.sys.Fs.remove(dest)
+        return try {
+            std.sys.Stdio.write_out(std.bytes.of_str("removed plugin $name\n").view_of())?
+            0
+        } catch { std.sys.IoError { .. } => 1 }
+    }
+    std.sys.Stdio.eprintln("error: unknown plugin subcommand: $sub")
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() > 0 {
+        let cmd = args[0]
+        if cmd == "--version" || cmd == "-v" {
+            return try {
+                std.sys.Stdio.write_out(std.bytes.of_str("sessions-blood $VERSION\n").view_of())?
+                0
+            } catch { std.sys.IoError { .. } => 1 }
+        }
+        if cmd == "index" {
+            let no_plugins = for a in args {
+                if a == "--no-plugins" { break true }
+            } else { false }
+            return provide { Sqlite } {
+                match try refresh_index(!no_plugins) {
+                    .Ok(res) => try {
+                        let out = "indexed ${res.updated} changed of ${res.total} transcript files (pruned ${res.pruned})\n"
+                        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+                        0
+                    } catch { std.sys.IoError { .. } => 1 }
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("sessions-blood index: ${e.message}")
+                        1
+                    }
+                }
+            }
+        }
+        if cmd == "plugin" {
+            return run_plugin_cli(args.view_of()[1..args.len()])
+        }
+        if cmd == "digest" && args.len() >= 2 {
+            let target = args[1]
+            let plugins = load_installed_plugins(false)
+            return provide { Sqlite } {
+                let index_db: Option<Db> = .None
+                defer { if index_db is .Some(db) { db.close() } }
+                let fp = target.clone()
+                if !(std.sys.Fs.exists(fp) ?? false) {
+                    if ensure_index_db(mut index_db) is .Ok(db) {
+                        if (resolve_session_file(db, target) ?? .None) is .Some(resolved) {
+                            fp = move resolved
+                        }
+                    }
+                }
+                let .Some(raw) = read_session_any(fp, plugins.view_of(), mut index_db) else {
+                    std.sys.Stdio.eprintln("error: could not read session: $target")
+                    return 1
+                }
+                let md = render_digest_markdown(build_session_digest(raw.view_of()), basename_of(fp))
+                try {
+                    std.sys.Stdio.write_out(std.bytes.of_str(md).view_of())?
+                    0
+                } catch { std.sys.IoError { .. } => 1 }
+            }
+        }
+        if cmd != "--mcp" && !cmd.starts_with("-") {
+            let plugins = load_installed_plugins(false)
+            for p in plugins {
+                for pc in p.manifest.commands {
+                    if pc.name == cmd {
+                        return run_plugin_command_tty(p, cmd, args.view_of()[1..args.len()])
+                    }
+                }
+            }
+        }
+    }
+
+    // Default / --mcp: zero-spawn startup (static plugin.json manifests only).
+    let plugins = load_installed_plugins(false)
+    provide { Sqlite } {
+        let server_start_ms = now_epoch_ms()
+        let client_name: Option<str> = .None
+        let index_db: Option<Db> = .None
+        defer {
+            if index_db is .Some(db) { db.close() }
+        }
+        try {
+            let catalog = build_catalog()?
+            let cfg = mcp.Session.Config.new("sessions", "$VERSION-blood")
+            cfg.instructions = .Some(INSTRUCTIONS)
+            let session = mcp.Session.new(move cfg, move catalog)?
+            let runner = mcp.stdio.Runner.new()
+            while runner.next(mut session)? is .Some(event) {
+                match move event {
+                    .Initialized { client, .. } => {
+                        if !client.name.is_empty() {
+                            client_name = .Some(client.name.clone())
+                        }
+                    }
+                    .CallTool { call } => {
+                        let out = handle_tool_call(call, plugins.view_of(), client_name, server_start_ms, mut index_db)
+                        let _ = session.reply_tool(call.id, move out)
+                    }
+                    .ListResources { request } => {
+                        let items: Vec<mcp.Resource> = match ensure_index_db(mut index_db) {
+                            .Ok(db) => list_repo_resources(db, process_cwd())
+                            .Err(_) => []
+                        }
+                        let _ = session.reply_resources(request.id, mcp.Page<mcp.Resource> { items: move items })
+                    }
+                    .ReadResource { request } => {
+                        handle_read_resource(request, plugins.view_of(), mut index_db, mut session)
+                    }
+                    .GetPrompt { request } => {
+                        handle_get_prompt(request, mut session)
+                    }
+                    _ => ()
+                }
+            }
+            0
+        } catch {
+            mcp.Error { message, .. } => {
+                std.sys.Stdio.eprintln("sessions-blood: $message")
+                1
+            }
+            mcp.stdio.Error { message, .. } => {
+                std.sys.Stdio.eprintln("sessions-blood: $message")
+                1
+            }
+        }
+    }
+}

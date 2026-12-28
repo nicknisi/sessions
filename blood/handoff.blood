@@ -1,0 +1,590 @@
+namespace sessions_blood
+
+pub const START_SLACK_MS: i64 = 10_000
+pub const HANDOFF_SLACK_AFTER_MS: i64 = 7_200_000
+pub const MAX_HANDOFF_EDITED: u64 = 15
+pub const MAX_HANDOFF_READ_CHANGED: u64 = 10
+pub const MAX_HANDOFF_COMMITS_PER_FILE: u64 = 3
+pub const MAX_HANDOFF_LANDED: u64 = 5
+pub const DRIFT_LOG_LIMIT: u64 = 500
+
+// ——— Own-session detection (src/own-session.ts) ———
+
+pub fn identify_own_session(
+    db: Db,
+    client_name: Option<str>,
+    server_start_ms: i64,
+    cwd: str,
+) -> Option<SessionKey> needs { Sqlite, std.sys.Env } {
+    if std.sys.Env.var("CLAUDE_CODE_SESSION_ID") is .Some(env_id) && !env_id.is_empty() {
+        let ok = match client_name {
+            .None => true
+            .Some(c) => c.is_empty() || c == "claude-code"
+        }
+        if ok {
+            return .Some(SessionKey { tool: "claude", session_id: move env_id })
+        }
+    }
+    let cname = match client_name {
+        .Some(c) => c
+        .None => return .None
+    }
+    let tool = if cname == "claude-code" {
+        "claude"
+    } else if cname == "codex-mcp-client" {
+        "codex"
+    } else if cname == "opencode" {
+        "opencode"
+    } else {
+        return .None
+    }
+    let since_iso = epoch_ms_to_iso(server_start_ms - START_SLACK_MS - 86_400_000)
+    let since_day = if since_iso.len() >= 10 { since_iso[0..10].clone() } else { "1970-01-01" }
+    let st = db.prepare(
+        "SELECT tool, session_id, started_at, ended_at FROM sessions WHERE cwd = ? AND tool = ? AND date >= ?",
+    ) catch { SqlError { .. } => return .None }
+    defer st.finalize()
+    let earliest = server_start_ms - START_SLACK_MS
+    let latest = server_start_ms + START_SLACK_MS
+    let matched_id = ""
+    let match_count: u64 = 0
+    try {
+        st.bind_text(1, cwd)?
+        st.bind_text(2, tool)?
+        st.bind_text(3, since_day)?
+        while st.step()? {
+            let sid = st.col_str(1)
+            let started_s = st.col_str(2)
+            let ended_s = st.col_str(3)
+            if parse_iso_ms(started_s) is .Some(st_ms) && parse_iso_ms(ended_s) is .Some(en_ms) {
+                if st_ms >= earliest && st_ms <= latest && en_ms >= server_start_ms {
+                    matched_id = move sid
+                    match_count += 1
+                }
+            }
+        }
+    } catch { SqlError { .. } => return .None }
+    if match_count == 1 {
+        .Some(SessionKey { tool: move tool, session_id: move matched_id })
+    } else {
+        .None
+    }
+}
+
+// ——— Vault fallback reader (reads .jsonl.gz archive when live file vanished) ———
+
+pub fn read_session_from_vault(file_path: str) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs } {
+    let adir = archive_dir()
+    let mf = std.path.join(adir, "manifest.json")
+    let raw = std.sys.Fs.read(mf) catch { std.sys.IoError { .. } => return .None }
+    let cur = std.json.Cursor.new(raw.view_of())
+    let .Some(entry) = (cur.opt_field(file_path) ?? .None) else { return .None }
+    let .Some(rel) = (entry.opt_str("archivePath") ?? .None) else { return .None }
+    if rel.is_empty() { return .None }
+    let full = if rel.starts_with("/") { move rel } else { std.path.join(adir, rel) }
+    read_session_bytes(full)
+}
+
+// ——— get_handoff_brief (src/continue.ts) ———
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GetHandoffBriefArgs {
+    pub file_path: str
+    pub cwd: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct CommitRefOut {
+    pub sha: str
+    pub subject: str
+    pub authored_at: str
+    pub committed_at: str
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct FileDriftOut {
+    pub path: str
+    pub commits_since: Vec<CommitRefOut>
+    pub commits_since_total: u64
+    pub dirty: bool
+    pub deleted: bool
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct DriftOut {
+    pub commits_since: u64
+    pub capped: bool
+    pub edited: Vec<FileDriftOut>
+    pub edited_total: u64
+    pub read_changed: Vec<str>
+    pub read_changed_total: u64
+    pub landed: Vec<CommitRefOut>
+    pub landed_total: u64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct HandoffBriefPayload {
+    pub tool: str
+    pub session_id: str
+    pub file_path: str
+    pub cwd: str
+    pub launch_dir: str
+    pub started_at: str
+    pub ended_at: str
+    pub drift: Option<DriftOut>
+    pub markdown: str
+}
+
+priv struct HandoffRow {
+    file_path: str
+    cwd: str
+    tool: str
+    session_id: str
+    date: str
+    started_at: str
+    ended_at: str
+    first_prompt: str
+    custom_title: str
+    files_touched: str
+    files_read: str
+}
+
+priv struct LogCommit {
+    sha: str
+    authored_at: str
+    committed_at: str
+    authored_ms: i64
+    committed_ms: i64
+    subject: str
+    files: Vec<str>
+}
+
+priv fn git_log_since(worktree: str, since_iso: str, limit: u64) -> Vec<LogCommit> needs { Sqlite, std.sys.Process } {
+    let raw = run_git(worktree, [
+        "log",
+        "--since=$since_iso",
+        "-n",
+        "$limit",
+        "--format=\x1e%H\x1f%aI\x1f%cI\x1f%s",
+        "--name-only",
+    ]) ?? ""
+    let out: Vec<LogCommit> = []
+    if raw.is_empty() { return move out }
+    for chunk in raw.split("\x1e") {
+        let t = chunk.trim()
+        if t.is_empty() { continue }
+        let lines = t.lines()
+        if lines.is_empty() { continue }
+        let hdr = lines[0].split("\x1f")
+        if hdr.len() < 4 { continue }
+        let sha = hdr[0].trim()
+        let authored = hdr[1].trim()
+        let committed = hdr[2].trim()
+        let subject = hdr[3].trim()
+        let files: Vec<str> = []
+        let i: u64 = 1
+        while i < lines.len() {
+            let fl = lines[i].trim()
+            if !fl.is_empty() { files.push(move fl) }
+            i += 1
+        }
+        out.push(LogCommit {
+            sha: move sha,
+            authored_ms: parse_iso_ms(authored) ?? -1,
+            committed_ms: parse_iso_ms(committed) ?? -1,
+            authored_at: move authored,
+            committed_at: move committed,
+            subject: move subject,
+            files: move files,
+        })
+    }
+    move out
+}
+
+priv fn git_dirty_paths(worktree: str) -> Set<str> needs { std.sys.Process } {
+    let set: Set<str> = Set.new()
+    if run_git(worktree, ["status", "--porcelain"]) is .Some(raw) {
+        for line in raw.lines() {
+            if line.len() > 3 {
+                let p = line[3..line.len()].trim()
+                if !p.is_empty() { let _ = set.insert(move p) }
+            }
+        }
+    }
+    move set
+}
+
+priv fn to_rel_path(raw: str, sess_cwd: str, worktree: str) -> Option<str> {
+    let abs = if raw.starts_with("/") {
+        raw.clone()
+    } else {
+        std.path.normalize(std.path.join(sess_cwd, raw))
+    }
+    let clean_wt = trim_trailing_slashes(worktree)
+    if abs.starts_with("$clean_wt/") {
+        return .Some(abs[(clean_wt.len() + 1)..abs.len()].clone())
+    }
+    let clean_cwd = trim_trailing_slashes(sess_cwd)
+    if abs.starts_with("$clean_cwd/") {
+        return .Some(abs[(clean_cwd.len() + 1)..abs.len()].clone())
+    }
+    .None
+}
+
+priv fn commit_has_file(files: [str], target: str) -> bool {
+    for f in files {
+        if f == target { return true }
+    }
+    false
+}
+
+priv fn commit_has_any(files: [str], set: Set<str>) -> bool {
+    for f in files {
+        if set.contains(f) { return true }
+    }
+    false
+}
+
+priv fn to_commit_ref(c: LogCommit) -> CommitRefOut {
+    let short_sha = if c.sha.len() > 7 { c.sha[0..7].clone() } else { c.sha.clone() }
+    CommitRefOut {
+        sha: move short_sha,
+        subject: c.subject.clone(),
+        authored_at: c.authored_at.clone(),
+        committed_at: c.committed_at.clone(),
+    }
+}
+
+priv fn format_ago(iso: str, now_ms: i64) -> str needs { Sqlite } {
+    let .Some(t) = parse_iso_ms(iso) else { return "at an unknown time" }
+    let diff_ms = now_ms - t
+    if diff_ms < 3_600_000 { return "less than an hour ago" }
+    let h = diff_ms / 3_600_000
+    if h < 48 { return "${h}h ago" }
+    let d = (h + 12) / 24
+    "$d days ago"
+}
+
+priv fn format_commit_list(shown: [CommitRefOut], total: u64, now_ms: i64) -> str needs { Sqlite } {
+    let parts: Vec<str> = []
+    for c in shown {
+        let subj = clip(c.subject, 80)
+        parts.push("${c.sha} \"$subj\" (${format_ago(c.committed_at, now_ms)})")
+    }
+    let base = std.text.join(parts, ", ")
+    if total > shown.len() {
+        "$base and ${total - shown.len()} more"
+    } else {
+        move base
+    }
+}
+
+priv fn compute_drift(repo: RepoInfo, row: HandoffRow) -> Option<DriftOut> needs { Sqlite, std.sys.Fs, std.sys.Process } {
+    let start_ms = parse_iso_ms(row.started_at) ?? (parse_iso_ms("${row.date}T00:00:00.000Z") ?? -1)
+    let end_ms = parse_iso_ms(row.ended_at)
+        ?? (parse_iso_ms(row.started_at) ?? (parse_iso_ms("${row.date}T23:59:59.999Z") ?? -1))
+    if start_ms < 0 || end_ms < 0 { return .None }
+
+    let since_iso = epoch_ms_to_iso(start_ms - 86_400_000)
+    let commits = git_log_since(repo.current_worktree, since_iso, DRIFT_LOG_LIMIT)
+    let dirty = git_dirty_paths(repo.current_worktree)
+
+    let touched_raw = parse_json_str_array(row.files_touched)
+    let read_raw = parse_json_str_array(row.files_read)
+
+    let edited_paths: Vec<str> = []
+    let edited_set: Set<str> = Set.new()
+    for r in touched_raw {
+        if to_rel_path(r, row.cwd, repo.current_worktree) is .Some(rel) {
+            if edited_set.insert(rel.clone()) { edited_paths.push(move rel) }
+        }
+    }
+
+    let landed_shas: Set<str> = Set.new()
+    let landed_all: Vec<CommitRefOut> = []
+    for c in commits {
+        if c.authored_ms >= start_ms && c.authored_ms <= end_ms + HANDOFF_SLACK_AFTER_MS && commit_has_any(c.files.view_of(), edited_set) {
+            let _ = landed_shas.insert(c.sha.clone())
+            landed_all.push(to_commit_ref(c))
+        }
+    }
+
+    let after_commits: Vec<LogCommit> = []
+    for c in commits {
+        if c.committed_ms > end_ms && !landed_shas.contains(c.sha) {
+            after_commits.push(LogCommit {
+                sha: c.sha.clone(),
+                authored_at: c.authored_at.clone(),
+                committed_at: c.committed_at.clone(),
+                authored_ms: c.authored_ms,
+                committed_ms: c.committed_ms,
+                subject: c.subject.clone(),
+                files: c.files.clone(),
+            })
+        }
+    }
+
+    let moved_files: Vec<FileDriftOut> = []
+    let unchanged_files: Vec<FileDriftOut> = []
+    for p in edited_paths {
+        let file_commits: Vec<CommitRefOut> = []
+        let total_fc: u64 = 0
+        for ac in after_commits {
+            if commit_has_file(ac.files.view_of(), p) {
+                total_fc += 1
+                if file_commits.len() < MAX_HANDOFF_COMMITS_PER_FILE {
+                    file_commits.push(to_commit_ref(ac))
+                }
+            }
+        }
+        let is_dirty = dirty.contains(p)
+        let is_deleted = !(std.sys.Fs.exists(std.path.join(repo.current_worktree, p)) ?? false)
+        let fd = FileDriftOut {
+            path: p.clone(),
+            commits_since: move file_commits,
+            commits_since_total: total_fc,
+            dirty: is_dirty,
+            deleted: is_deleted,
+        }
+        if total_fc > 0 || is_dirty || is_deleted {
+            moved_files.push(move fd)
+        } else {
+            unchanged_files.push(move fd)
+        }
+    }
+    let edited_out: Vec<FileDriftOut> = []
+    for f in moved_files {
+        if edited_out.len() < MAX_HANDOFF_EDITED {
+            edited_out.push(FileDriftOut {
+                path: f.path.clone(), commits_since: f.commits_since.clone(),
+                commits_since_total: f.commits_since_total, dirty: f.dirty, deleted: f.deleted,
+            })
+        }
+    }
+    for f in unchanged_files {
+        if edited_out.len() < MAX_HANDOFF_EDITED {
+            edited_out.push(FileDriftOut {
+                path: f.path.clone(), commits_since: f.commits_since.clone(),
+                commits_since_total: f.commits_since_total, dirty: f.dirty, deleted: f.deleted,
+            })
+        }
+    }
+
+    let read_changed_all: Vec<str> = []
+    let read_seen: Set<str> = Set.new()
+    for r in read_raw {
+        if to_rel_path(r, row.cwd, repo.current_worktree) is .Some(rel) {
+            if edited_set.contains(rel) || !read_seen.insert(rel.clone()) { continue }
+            let later = for c in commits {
+                if c.committed_ms > end_ms && commit_has_file(c.files.view_of(), rel) { break true }
+            } else { false }
+            let concrete = (row.tool == "pi" || r.starts_with("/")) && !r.contains("*") && !r.contains("?")
+            let missing = concrete && !(std.sys.Fs.exists(std.path.join(repo.current_worktree, rel)) ?? false)
+            if dirty.contains(rel) || later || missing {
+                read_changed_all.push(move rel)
+            }
+        }
+    }
+    let read_cap: Vec<str> = if read_changed_all.len() > MAX_HANDOFF_READ_CHANGED {
+        read_changed_all.slice(0, MAX_HANDOFF_READ_CHANGED)
+    } else {
+        read_changed_all.clone()
+    }
+    let landed_cap: Vec<CommitRefOut> = []
+    let li: u64 = 0
+    while li < landed_all.len() && li < MAX_HANDOFF_LANDED {
+        let l = landed_all[li]
+        landed_cap.push(CommitRefOut {
+            sha: l.sha.clone(), subject: l.subject.clone(),
+            authored_at: l.authored_at.clone(), committed_at: l.committed_at.clone(),
+        })
+        li += 1
+    }
+
+    .Some(DriftOut {
+        commits_since: after_commits.len(),
+        capped: commits.len() >= DRIFT_LOG_LIMIT,
+        edited: move edited_out,
+        edited_total: edited_paths.len(),
+        read_changed: move read_cap,
+        read_changed_total: read_changed_all.len(),
+        landed: move landed_cap,
+        landed_total: landed_all.len(),
+    })
+}
+
+priv fn tool_display_name(tool: str) -> str {
+    if tool == "claude" { return "Claude Code" }
+    if tool == "codex" { return "Codex" }
+    if tool == "pi" { return "Pi" }
+    if tool == "opencode" { return "OpenCode" }
+    tool.clone()
+}
+
+priv fn render_handoff_markdown(
+    row: HandoffRow,
+    digest: SessionDigest,
+    drift: Option<DriftOut>,
+    drift_note: str,
+    mem: GetMemoryPayload,
+    now_ms: i64,
+) -> str needs { Sqlite } {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let ended = if !row.ended_at.is_empty() { row.ended_at.clone() } else if !row.started_at.is_empty() { row.started_at.clone() } else { row.date.clone() }
+    out.push_str("# Continuing an earlier session\n\n")
+    out.push_str("This picks up a ${tool_display_name(row.tool)} session in `${row.cwd}` that was last active ${format_ago(ended, now_ms)} ($ended).\n")
+    out.push_str("Transcript: `${row.file_path}`. To expand any exchange below, call the sessions MCP tool get_session_messages with this filePath and the exchange's [index] as offset, or read the file.\n\n")
+
+    out.push_str("## What happened\n\n")
+    let title = if !row.custom_title.is_empty() { row.custom_title.clone() } else { row.first_prompt.clone() }
+    if !title.is_empty() {
+        out.push_str("Opened with: ${clip(title, 200)}\n\n")
+    }
+    let elided_s = if digest.elided > 0 { ", ${digest.elided} in the middle elided" } else { "" }
+    out.push_str("_${digest.message_count} messages, ${digest.exchange_count} exchanges${elided_s}._\n\n")
+    let head_len = (digest.exchanges.len() + 1) / 2
+    let i: u64 = 0
+    for ex in digest.exchanges {
+        if digest.elided > 0 && i == head_len {
+            out.push_str("- _… ${digest.elided} exchanges elided …_\n")
+        }
+        out.push_str("- **[${ex.index}] user:** ${ex.user}\n")
+        if !ex.assistant.is_empty() {
+            out.push_str("  **assistant:** ${ex.assistant}\n")
+        }
+        i += 1
+    }
+    if digest.exchanges.is_empty() {
+        out.push_str("No genuine user turns in this session.\n")
+    }
+    out.push_str("\n## What changed since\n\n")
+    match drift {
+        .None => {
+            out.push_str("$drift_note, so what changed since could not be checked. Re-read files before editing.\n\n")
+        }
+        .Some(d) => {
+            let plus = if d.capped { "+" } else { "" }
+            let plural = if d.commits_since == 1 { "" } else { "s" }
+            out.push_str("${d.commits_since}${plus} commit${plural} on this branch since the session ended.\n\n")
+            if !d.landed.is_empty() {
+                out.push_str("Its work landed in: ${format_commit_list(d.landed.view_of(), d.landed_total, now_ms)}.\n\n")
+            } else if d.edited_total > 0 {
+                out.push_str("No commit touching its files was authored during the session or soon after: its edits may be uncommitted, abandoned, or landed under another history.\n\n")
+            }
+            if d.edited_total > 0 {
+                out.push_str("Files it edited:\n")
+                for f in d.edited {
+                    let notes: Vec<str> = []
+                    if f.deleted { notes.push("deleted") }
+                    if f.commits_since_total > 0 {
+                        notes.push("changed by ${format_commit_list(f.commits_since.view_of(), f.commits_since_total, now_ms)}")
+                    }
+                    if f.dirty { notes.push("uncommitted changes now") }
+                    let summary = if notes.is_empty() { "unchanged since" } else { std.text.join(notes, "; ") }
+                    out.push_str("- `${f.path}`: $summary\n")
+                }
+                if d.edited_total > d.edited.len() {
+                    out.push_str("- …and ${d.edited_total - d.edited.len()} more\n")
+                }
+                out.push_byte('\n')
+            }
+            if !d.read_changed.is_empty() {
+                let items: Vec<str> = []
+                for p in d.read_changed { items.push("`$p`") }
+                let more = if d.read_changed_total > d.read_changed.len() {
+                    " and ${d.read_changed_total - d.read_changed.len()} more"
+                } else {
+                    ""
+                }
+                out.push_str("Files it read that have changed since: ${std.text.join(items, ", ")}$more.\n\n")
+            }
+            out.push_str("File contents quoted in that session may be stale. Re-read a file before editing it.\n\n")
+        }
+    }
+
+    if mem.count > 0 {
+        out.push_str("## Standing memory for this repo\n\n")
+        let mi: u64 = 0
+        while mi < mem.results.len() && mi < 8 {
+            out.push_str("- ${mem.results[mi].text}\n")
+            mi += 1
+        }
+        if mem.count > 8 {
+            out.push_str("- …and ${mem.count - 8} more (call get_memory)\n")
+        }
+        out.push_byte('\n')
+    }
+    out.push_str("## Before you start\n\nRe-read the files flagged above, then give a short status: what the session was doing, where it stopped, and what has moved since. Ask what to do next before changing anything.\n")
+    out.to_str() ?? ""
+}
+
+pub fn run_get_handoff_brief(
+    db: Db,
+    args: GetHandoffBriefArgs,
+    default_cwd: str,
+    raw_bytes: Option<Vec<u8>>,
+) -> Option<HandoffBriefPayload> needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(raw) = raw_bytes else { return .None }
+    if raw.is_empty() { return .None }
+    let st = db.prepare(
+        "SELECT file_path, cwd, tool, session_id, date, started_at, ended_at, first_prompt, custom_title, files_touched, files_read FROM sessions WHERE file_path = ? LIMIT 1",
+    ) catch { SqlError { .. } => return .None }
+    defer st.finalize()
+    let row_opt: Option<HandoffRow> = try {
+        st.bind_text(1, args.file_path)?
+        if st.step()? {
+            .Some(HandoffRow {
+                file_path: st.col_str(0),
+                cwd: st.col_str(1),
+                tool: st.col_str(2),
+                session_id: st.col_str(3),
+                date: st.col_str(4),
+                started_at: st.col_str(5),
+                ended_at: st.col_str(6),
+                first_prompt: st.col_str(7),
+                custom_title: st.col_str(8),
+                files_touched: st.col_str(9),
+                files_read: st.col_str(10),
+            })
+        } else {
+            .None
+        }
+    } catch { SqlError { .. } => .None }
+
+    let .Some(row) = row_opt else { return .None }
+    let fallback = match args.cwd {
+        .Some(c) if !c.is_empty() => c.clone()
+        _ => default_cwd.clone()
+    }
+    let launch_dir = if std.sys.Fs.exists(row.cwd) ?? false { row.cwd.clone() } else { move fallback }
+    let repo_opt = resolve_repo(launch_dir)
+    let drift: Option<DriftOut> = match repo_opt {
+        .Some(r) => compute_drift(r, row)
+        .None => .None
+    }
+    let mem_scope = match repo_opt {
+        .Some(r) => r.container.clone()
+        .None => launch_dir.clone()
+    }
+    let (mem_payload, _) = run_get_memory_from_db(memory_db_path(), mem_scope, .None)
+    let drift_note = if repo_opt.is_some() { "The session has no usable timestamps" } else { "Not a git repository here" }
+    let digest = build_session_digest(raw.view_of())
+    let md = render_handoff_markdown(row, digest, drift, drift_note, mem_payload, now_epoch_ms())
+
+    .Some(HandoffBriefPayload {
+        tool: row.tool.clone(),
+        session_id: row.session_id.clone(),
+        file_path: row.file_path.clone(),
+        cwd: row.cwd.clone(),
+        launch_dir: move launch_dir,
+        started_at: row.started_at.clone(),
+        ended_at: row.ended_at.clone(),
+        drift,
+        markdown: move md,
+    })
+}

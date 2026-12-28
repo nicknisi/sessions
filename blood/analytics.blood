@@ -1,0 +1,1007 @@
+namespace sessions_blood
+
+pub const MAX_PRIMER_RECENT: u64 = 25
+pub const MAX_LISTED_RESOURCES: u64 = 50
+pub const MAX_WHY_SESSIONS: u64 = 5
+priv const MAX_TOPICS: u64 = 10
+priv const MAX_FILEPATHS: u64 = 5
+priv const MAX_SESSIONS_DETAIL: u64 = 10
+priv const MAX_USER_MESSAGES: u64 = 20
+priv const PRIMER_MEMORY_LIMIT: u64 = 8
+
+// ——— Read-only Git helpers ———
+
+pub struct RepoInfo {
+    pub git_common_dir: str
+    pub container: str
+    pub current_worktree: str
+    pub worktrees: Vec<str>
+    pub branches: Map<str, str>
+}
+
+priv fn run_git(cwd: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, cwd)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return .None
+        std.sys.Nonzero { .. } => return .None
+    }
+    .Some(out.stdout.trim())
+}
+
+pub fn resolve_repo(cwd: str) -> Option<RepoInfo> needs { std.sys.Process } {
+    let common_raw = run_git(cwd, ["rev-parse", "--git-common-dir"])?
+    if common_raw.is_empty() { return .None }
+    let toplevel = match run_git(cwd, ["rev-parse", "--show-toplevel"]) {
+        .Some(t) if !t.is_empty() => move t
+        _ => cwd.clone()
+    }
+    let git_common_dir = if common_raw.starts_with("/") {
+        move common_raw
+    } else {
+        std.path.normalize(std.path.join(cwd, common_raw))
+    }
+    let container = if basename_of(git_common_dir) == ".bare" {
+        std.path.parent(git_common_dir) ?? toplevel.clone()
+    } else {
+        toplevel.clone()
+    }
+    let worktrees: Vec<str> = []
+    let branches: Map<str, str> = Map.new()
+    if run_git(cwd, ["worktree", "list", "--porcelain"]) is .Some(wt_out) {
+        let cur_path = ""
+        for line in wt_out.lines() {
+            if line.starts_with("worktree ") {
+                cur_path = line[9..line.len()].trim()
+                if !cur_path.is_empty() { worktrees.push(cur_path.clone()) }
+            } else if line.starts_with("branch ") && !cur_path.is_empty() {
+                let ref_s = line[7..line.len()].trim()
+                let bname = if ref_s.starts_with("refs/heads/") {
+                    ref_s[11..ref_s.len()].clone()
+                } else {
+                    move ref_s
+                }
+                branches.insert(cur_path.clone(), move bname)
+            } else if line.starts_with("detached") && !cur_path.is_empty() {
+                branches.insert(cur_path.clone(), "detached")
+            }
+        }
+    }
+    .Some(RepoInfo {
+        git_common_dir: move git_common_dir,
+        container: move container,
+        current_worktree: move toplevel,
+        worktrees: move worktrees,
+        branches: move branches,
+    })
+}
+
+priv fn repo_scope_sql(repo: RepoInfo, worktree_only: bool) -> (str, Vec<str>) {
+    let roots: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    if worktree_only {
+        roots.push(repo.current_worktree.clone())
+    } else {
+        if seen.insert(repo.container.clone()) { roots.push(repo.container.clone()) }
+        for wt in repo.worktrees {
+            if !wt.is_empty() && seen.insert(wt.clone()) { roots.push(wt.clone()) }
+        }
+    }
+    if roots.is_empty() { return ("(1 = 0)", []) }
+    let parts: Vec<str> = []
+    let binds: Vec<str> = []
+    for r in roots {
+        let clean = trim_trailing_slashes(r)
+        let esc = escape_like(clean)
+        if worktree_only {
+            parts.push("(cwd = ? OR cwd LIKE ? || '/%' ESCAPE '\\')")
+            binds.push(move clean)
+            binds.push(move esc)
+        } else {
+            parts.push("(cwd = ? OR cwd LIKE ? || '/%' ESCAPE '\\' OR repo = ? OR repo LIKE ? || '/%' ESCAPE '\\')")
+            binds.push(clean.clone())
+            binds.push(esc.clone())
+            binds.push(move clean)
+            binds.push(move esc)
+        }
+    }
+    ("(${std.text.join(parts, " OR ")})", move binds)
+}
+
+// ——— get_activity_digest & get_session_metrics ———
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ActivityDigestArgs {
+    pub start_date: str
+    pub end_date: str
+    pub tool: Option<str> = .None
+    pub project: Option<str> = .None
+    pub detail: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PeriodOut {
+    pub start: str
+    pub end: str
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct DigestSessionDetailOut {
+    pub session_id: str
+    pub tool: str
+    pub title: str
+    pub message_count: u64
+    pub file_path: str
+    pub user_messages: Vec<str>
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct DigestProjectGroupOut {
+    pub project: str
+    pub sessions: u64
+    pub total_messages: u64
+    pub tools: Vec<str>
+    pub topics: Vec<str>
+    pub file_paths: Vec<str>
+    @std.Json(omit_empty: true)
+    pub session_details: Option<Vec<DigestSessionDetailOut>> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DigestDayOut {
+    pub date: str
+    pub sessions: u64
+    pub projects: Vec<DigestProjectGroupOut>
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ActivityDigestPayload {
+    pub period: PeriodOut
+    pub total_sessions: u64
+    pub total_messages: u64
+    pub tools: Map<str, u64>
+    pub projects: Vec<str>
+    pub days: Vec<DigestDayOut>
+}
+
+priv struct DateRangeRow {
+    file_path: str
+    cwd: str
+    tool: str
+    session_id: str
+    date: str
+    created_at: str
+    started_at: str
+    first_prompt: str
+    custom_title: str
+    message_count: u64
+}
+
+priv fn query_date_range(
+    db: Db,
+    start_date: str,
+    end_date: str,
+    tool_filter: str,
+    project: str,
+) -> Vec<DateRangeRow> needs { Sqlite } fails { SqlError } {
+    let clauses: Vec<str> = ["created_at >= ?", "created_at <= ?"]
+    let binds: Vec<str> = [start_date.clone(), end_date.clone()]
+    if !tool_filter.is_empty() {
+        clauses.push("tool = ?")
+        binds.push(tool_filter.clone())
+    }
+    if !project.is_empty() {
+        let root = trim_trailing_slashes(project)
+        let esc = escape_like(root)
+        clauses.push("(cwd = ? OR cwd LIKE ? || '/%' ESCAPE '\\' OR repo = ? OR repo LIKE ? || '/%' ESCAPE '\\')")
+        binds.push(root.clone())
+        binds.push(esc.clone())
+        binds.push(move root)
+        binds.push(move esc)
+    }
+    let where_sql = std.text.join(clauses, " AND ")
+    let sql = "SELECT file_path, cwd, tool, session_id, date, created_at, started_at, first_prompt, custom_title, message_count FROM sessions WHERE $where_sql ORDER BY created_at ASC, date ASC"
+    let st = db.prepare(sql)?
+    defer st.finalize()
+    let bi: i32 = 1
+    for b in binds {
+        st.bind_text(bi, b)?
+        bi += 1
+    }
+    let rows: Vec<DateRangeRow> = []
+    while st.step()? {
+        let mc = st.col_i64(9)
+        rows.push(DateRangeRow {
+            file_path: st.col_str(0),
+            cwd: st.col_str(1),
+            tool: st.col_str(2),
+            session_id: st.col_str(3),
+            date: st.col_str(4),
+            created_at: st.col_str(5),
+            started_at: st.col_str(6),
+            first_prompt: st.col_str(7),
+            custom_title: st.col_str(8),
+            message_count: if mc > 0 { mc.to_u64() } else { 0 },
+        })
+    }
+    move rows
+}
+
+priv fn read_user_messages_preview(file_path: str, mode: str) -> Vec<str> needs { std.sys.Fs } {
+    let .Some(raw) = read_session_bytes(file_path) else { return [] }
+    let msgs = extract_messages(raw.view_of())
+    let users: Vec<str> = []
+    for m in msgs {
+        if m.role == "user" { users.push(m.text.clone()) }
+    }
+    if users.is_empty() { return [] }
+    if mode == "highlights" {
+        let out: Vec<str> = [clip(users[0], 300)]
+        if users.len() > 1 {
+            out.push(clip(users[users.len() - 1], 300))
+        }
+        return move out
+    }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < users.len() && i < MAX_USER_MESSAGES {
+        out.push(clip(users[i], 500))
+        i += 1
+    }
+    move out
+}
+
+pub fn run_activity_digest(db: Db, args: ActivityDigestArgs) -> ActivityDigestPayload needs { Sqlite, std.sys.Fs } fails { SqlError } {
+    let tool_f = (args.tool ?? "").clone()
+    let proj_f = args.project ?? ""
+    let detail = args.detail ?? "compact"
+    let rows = query_date_range(db, args.start_date, args.end_date, tool_f, proj_f)?
+
+    let tool_counts: Map<str, u64> = Map.new()
+    let proj_seen: Set<str> = Set.new()
+    let all_projects: Vec<str> = []
+    let day_order: Vec<str> = []
+    let day_seen: Set<str> = Set.new()
+    let total_messages: u64 = 0
+
+    for r in rows {
+        let prev = tool_counts.lookup(r.tool) ?? 0
+        tool_counts.insert(r.tool.clone(), prev + 1)
+        if proj_seen.insert(r.cwd.clone()) { all_projects.push(r.cwd.clone()) }
+        if day_seen.insert(r.created_at.clone()) { day_order.push(r.created_at.clone()) }
+        total_messages += r.message_count
+    }
+
+    let days: Vec<DigestDayOut> = []
+    for day in day_order {
+        let day_proj_order: Vec<str> = []
+        let day_proj_seen: Set<str> = Set.new()
+        let day_sessions: u64 = 0
+        for r in rows {
+            if r.created_at != day { continue }
+            day_sessions += 1
+            if day_proj_seen.insert(r.cwd.clone()) { day_proj_order.push(r.cwd.clone()) }
+        }
+        let proj_groups: Vec<DigestProjectGroupOut> = []
+        for proj in day_proj_order {
+            let sess_count: u64 = 0
+            let msg_sum: u64 = 0
+            let tools_seen: Set<str> = Set.new()
+            let tools_list: Vec<str> = []
+            let topics_seen: Set<str> = Set.new()
+            let topics_list: Vec<str> = []
+            let fps: Vec<str> = []
+            let group_rows: Vec<DateRangeRow> = []
+            for r in rows {
+                if r.created_at != day || r.cwd != proj { continue }
+                sess_count += 1
+                msg_sum += r.message_count
+                if tools_seen.insert(r.tool.clone()) { tools_list.push(r.tool.clone()) }
+                let topic = if !r.custom_title.is_empty() { r.custom_title.clone() } else { r.first_prompt.clone() }
+                if !topic.is_empty() && topics_list.len() < MAX_TOPICS && topics_seen.insert(topic.clone()) {
+                    topics_list.push(move topic)
+                }
+                fps.push(r.file_path.clone())
+                group_rows.push(DateRangeRow {
+                    file_path: r.file_path.clone(), cwd: r.cwd.clone(), tool: r.tool.clone(),
+                    session_id: r.session_id.clone(), date: r.date.clone(), created_at: r.created_at.clone(),
+                    started_at: r.started_at.clone(), first_prompt: r.first_prompt.clone(),
+                    custom_title: r.custom_title.clone(), message_count: r.message_count,
+                })
+            }
+            let tail_fps: Vec<str> = if fps.len() > MAX_FILEPATHS {
+                fps.slice(fps.len() - MAX_FILEPATHS, fps.len())
+            } else {
+                move fps
+            }
+            let details_opt: Option<Vec<DigestSessionDetailOut>> = if detail == "highlights" || detail == "full" {
+                group_rows.sort_by { a, b =>
+                    if a.message_count > b.message_count { .Less }
+                    else if a.message_count < b.message_count { .Greater }
+                    else { .Equal }
+                }
+                let min_msgs: u64 = if detail == "highlights" { 3 } else { 0 }
+                let dets: Vec<DigestSessionDetailOut> = []
+                for gr in group_rows {
+                    if gr.message_count <= min_msgs { continue }
+                    if dets.len() >= MAX_SESSIONS_DETAIL { break }
+                    let title = if !gr.custom_title.is_empty() { gr.custom_title.clone() } else { gr.first_prompt.clone() }
+                    dets.push(DigestSessionDetailOut {
+                        session_id: gr.session_id.clone(),
+                        tool: gr.tool.clone(),
+                        title: move title,
+                        message_count: gr.message_count,
+                        file_path: gr.file_path.clone(),
+                        user_messages: read_user_messages_preview(gr.file_path, detail),
+                    })
+                }
+                .Some(move dets)
+            } else {
+                .None
+            }
+            proj_groups.push(DigestProjectGroupOut {
+                project: proj.clone(),
+                sessions: sess_count,
+                total_messages: msg_sum,
+                tools: move tools_list,
+                topics: move topics_list,
+                file_paths: move tail_fps,
+                session_details: details_opt,
+            })
+        }
+        days.push(DigestDayOut {
+            date: day.clone(),
+            sessions: day_sessions,
+            projects: move proj_groups,
+        })
+    }
+
+    ActivityDigestPayload {
+        period: PeriodOut { start: args.start_date.clone(), end: args.end_date.clone() },
+        total_sessions: rows.len(),
+        total_messages,
+        tools: move tool_counts,
+        projects: move all_projects,
+        days: move days,
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SessionMetricsArgs {
+    pub start_date: str
+    pub end_date: str
+    pub tool: Option<str> = .None
+    pub project: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProjectMetricOut {
+    pub project: str
+    pub sessions: u64
+    pub messages: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DailyMetricOut {
+    pub date: str
+    pub sessions: u64
+    pub messages: u64
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct SessionMetricsPayload {
+    pub period: PeriodOut
+    pub total_sessions: u64
+    pub total_messages: u64
+    pub tool_breakdown: Map<str, u64>
+    pub project_breakdown: Vec<ProjectMetricOut>
+    pub daily_activity: Vec<DailyMetricOut>
+    pub active_hours: Map<str, u64>
+}
+
+pub fn run_session_metrics(db: Db, args: SessionMetricsArgs) -> SessionMetricsPayload needs { Sqlite } fails { SqlError } {
+    let tool_f = (args.tool ?? "").clone()
+    let proj_f = args.project ?? ""
+    let rows = query_date_range(db, args.start_date, args.end_date, tool_f, proj_f)?
+
+    let tool_breakdown: Map<str, u64> = Map.new()
+    let proj_sess: Map<str, u64> = Map.new()
+    let proj_msgs: Map<str, u64> = Map.new()
+    let day_sess: Map<str, u64> = Map.new()
+    let day_msgs: Map<str, u64> = Map.new()
+    let active_hours: Map<str, u64> = Map.new()
+    let total_messages: u64 = 0
+
+    for r in rows {
+        total_messages += r.message_count
+        tool_breakdown.insert(r.tool.clone(), (tool_breakdown.lookup(r.tool) ?? 0) + 1)
+        proj_sess.insert(r.cwd.clone(), (proj_sess.lookup(r.cwd) ?? 0) + 1)
+        proj_msgs.insert(r.cwd.clone(), (proj_msgs.lookup(r.cwd) ?? 0) + r.message_count)
+        day_sess.insert(r.created_at.clone(), (day_sess.lookup(r.created_at) ?? 0) + 1)
+        day_msgs.insert(r.created_at.clone(), (day_msgs.lookup(r.created_at) ?? 0) + r.message_count)
+        if local_hour_of_iso(r.started_at) is .Some(hh) {
+            active_hours.insert(hh.clone(), (active_hours.lookup(hh) ?? 0) + 1)
+        }
+    }
+
+    let proj_out: Vec<ProjectMetricOut> = []
+    for p in proj_sess.keys_view() {
+        proj_out.push(ProjectMetricOut {
+            project: p.clone(),
+            sessions: proj_sess.lookup(p) ?? 0,
+            messages: proj_msgs.lookup(p) ?? 0,
+        })
+    }
+    proj_out.sort_by { a, b =>
+        if a.sessions > b.sessions { .Less }
+        else if a.sessions < b.sessions { .Greater }
+        else { .Equal }
+    }
+
+    let daily_out: Vec<DailyMetricOut> = []
+    for d in day_sess.keys_view() {
+        daily_out.push(DailyMetricOut {
+            date: d.clone(),
+            sessions: day_sess.lookup(d) ?? 0,
+            messages: day_msgs.lookup(d) ?? 0,
+        })
+    }
+    daily_out.sort_by { a, b =>
+        if a.date < b.date { .Less }
+        else if a.date > b.date { .Greater }
+        else { .Equal }
+    }
+
+    SessionMetricsPayload {
+        period: PeriodOut { start: args.start_date.clone(), end: args.end_date.clone() },
+        total_sessions: rows.len(),
+        total_messages,
+        tool_breakdown: move tool_breakdown,
+        project_breakdown: move proj_out,
+        daily_activity: move daily_out,
+        active_hours: move active_hours,
+    }
+}
+
+// ——— get_context_primer ———
+
+@derive(std.Json)
+pub struct ContextPrimerArgs {
+    pub cwd: Option<str> = .None
+    pub limit: Option<u64> = .None
+    pub days: Option<u64> = .None
+    pub tool: Option<str> = .None
+    pub worktree: Option<bool> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ClosingPairOut {
+    pub user: str
+    pub assistant: str
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ContextSessionOut {
+    pub session_id: str
+    pub tool: str
+    pub branch: str
+    pub date: str
+    pub message_count: u64
+    pub intent: str
+    pub files: Vec<str>
+    pub file_count: u64
+    pub opening: str
+    pub closing: ClosingPairOut
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ContextHeadlineOut {
+    pub date: str
+    pub tool: str
+    pub branch: str
+    pub intent: str
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct PrimerMemoryOut {
+    pub text: str
+    pub kind: str
+    pub scope: str
+    pub always_on: bool
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ContextPrimerPayload {
+    pub repo_label: str
+    pub tool_filter: str
+    pub recent: Vec<ContextSessionOut>
+    pub headlines: Vec<ContextHeadlineOut>
+    pub memory: Vec<PrimerMemoryOut>
+    pub memory_total: u64
+    pub is_empty: bool
+}
+
+pub fn run_context_primer(db: Db, args: ContextPrimerArgs, default_cwd: str) -> (ContextPrimerPayload, Option<str>) needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } fails { SqlError } {
+    let cwd = match args.cwd {
+        .Some(c) if !c.is_empty() => c.clone()
+        _ => default_cwd.clone()
+    }
+    let tool_f = (args.tool ?? "").clone()
+    let .Some(repo) = resolve_repo(cwd) else {
+        let empty = ContextPrimerPayload {
+            repo_label: "",
+            tool_filter: tool_f,
+            recent: [],
+            headlines: [],
+            memory: [],
+            memory_total: 0,
+            is_empty: true,
+        }
+        return (move empty, .Some("Not inside a git repository."))
+    }
+
+    let raw_limit = args.limit ?? 10
+    let limit = if raw_limit < 1 { 1 } else if raw_limit > MAX_PRIMER_RECENT { MAX_PRIMER_RECENT } else { raw_limit }
+    let worktree_only = args.worktree ?? false
+    let (scope_clause, binds) = repo_scope_sql(repo, worktree_only)
+    let clauses: Vec<str> = [scope_clause]
+    if !tool_f.is_empty() {
+        clauses.push("tool = ?")
+        binds.push(tool_f.clone())
+    }
+    let where_sql = std.text.join(clauses, " AND ")
+    let sql = "SELECT cwd, tool, session_id, date, created_at, first_prompt, custom_title, message_count, files_touched, closing_user, closing_assistant, branch FROM sessions WHERE $where_sql ORDER BY created_at DESC, date DESC LIMIT 80"
+    let st = db.prepare(sql)?
+    defer st.finalize()
+    let bi: i32 = 1
+    for b in binds {
+        st.bind_text(bi, b)?
+        bi += 1
+    }
+
+    let recent: Vec<ContextSessionOut> = []
+    let headlines: Vec<ContextHeadlineOut> = []
+    while st.step()? {
+        let r_cwd = st.col_str(0)
+        let r_tool = st.col_str(1)
+        let r_sid = st.col_str(2)
+        let r_date = st.col_str(3)
+        let r_fp = st.col_str(5)
+        let r_ct = st.col_str(6)
+        let mc_raw = st.col_i64(7)
+        let mc: u64 = if mc_raw > 0 { mc_raw.to_u64() } else { 0 }
+        let ft_json = st.col_str(8)
+        let c_user = st.col_str(9)
+        let c_asst = st.col_str(10)
+        let r_br = st.col_str(11)
+        let branch = if !r_br.is_empty() {
+            move r_br
+        } else {
+            repo.branches.lookup(r_cwd) ?? basename_of(r_cwd)
+        }
+        let intent = if !r_ct.is_empty() { move r_ct } else { r_fp.clone() }
+        let files_all = parse_json_str_array(ft_json)
+        let is_substantive = mc >= 4 || files_all.len() > 0
+
+        if recent.len() < limit && (is_substantive || headlines.len() >= 10) {
+            let f_count = files_all.len()
+            let f_cap: Vec<str> = if f_count > MAX_SEARCH_FILES { files_all.slice(0, MAX_SEARCH_FILES) } else { move files_all }
+            recent.push(ContextSessionOut {
+                session_id: move r_sid,
+                tool: move r_tool,
+                branch: move branch,
+                date: move r_date,
+                message_count: mc,
+                intent: move intent,
+                files: move f_cap,
+                file_count: f_count,
+                opening: move r_fp,
+                closing: ClosingPairOut { user: move c_user, assistant: move c_asst },
+            })
+        } else if headlines.len() < 40 {
+            headlines.push(ContextHeadlineOut {
+                date: move r_date,
+                tool: move r_tool,
+                branch: move branch,
+                intent: move intent,
+            })
+        }
+    }
+
+    let (mem_payload, _) = run_get_memory_from_db(memory_db_path(), repo.container, .None)
+    let mem_total = mem_payload.count
+    let mem_out: Vec<PrimerMemoryOut> = []
+    let mi: u64 = 0
+    while mi < mem_payload.results.len() && mi < PRIMER_MEMORY_LIMIT {
+        let m = mem_payload.results[mi]
+        mem_out.push(PrimerMemoryOut {
+            text: m.text.clone(),
+            kind: m.kind.clone(),
+            scope: m.scope.clone(),
+            always_on: false,
+        })
+        mi += 1
+    }
+
+    let is_empty = recent.is_empty() && headlines.is_empty() && mem_out.is_empty()
+    let payload = ContextPrimerPayload {
+        repo_label: basename_of(repo.container),
+        tool_filter: move tool_f,
+        recent: move recent,
+        headlines: move headlines,
+        memory: move mem_out,
+        memory_total: mem_total,
+        is_empty,
+    }
+    let sentinel: Option<str> = if is_empty { .Some("No past sessions found for this repo.") } else { .None }
+    (move payload, move sentinel)
+}
+
+// ——— why_did_this_change ———
+
+@derive(std.Json)
+pub struct WhyArgs {
+    pub target: str
+    pub cwd: Option<str> = .None
+    pub limit: Option<u64> = .None
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct CommitInfoOut {
+    pub sha: str
+    pub subject: str
+    pub authored_at: str
+    pub committed_at: str
+    pub files: Vec<str>
+    pub trailers: Vec<str>
+    pub merge: bool
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WhyExcerptOut {
+    pub msg_index: u64
+    pub role: str
+    pub text: str
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WhySessionEvidenceOut {
+    pub file_path: str
+    pub tool: str
+    pub session_id: str
+    pub started_at: str
+    pub ended_at: Option<str>
+    pub headline: str
+    pub overlapping_files: Vec<str>
+    pub confidence: str
+    pub excerpts: Vec<WhyExcerptOut>
+    pub resume: str
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WhyPayload {
+    pub commit: Option<CommitInfoOut>
+    pub sessions: Vec<WhySessionEvidenceOut>
+    pub unlanded_attempts: Vec<WhySessionEvidenceOut>
+}
+
+priv fn git_show_commit(cwd: str, rev: str) -> Option<CommitInfoOut> needs { std.sys.Process } {
+    let meta = run_git(cwd, ["show", "-s", "--format=%H%n%aI%n%cI%n%P%n%s", rev.clone()])?
+    let lines = meta.lines()
+    if lines.len() < 5 { return .None }
+    let sha = lines[0].trim()
+    let authored = lines[1].trim()
+    let committed = lines[2].trim()
+    let parents = lines[3].trim()
+    let subject = lines[4].trim()
+    let is_merge = parents.contains(" ")
+
+    let files_raw = run_git(cwd, ["diff-tree", "--no-commit-id", "--name-only", "-r", sha.clone()]) ?? ""
+    let files: Vec<str> = []
+    for l in files_raw.lines() {
+        let t = l.trim()
+        if !t.is_empty() { files.push(move t) }
+    }
+    let trailers_raw = run_git(cwd, ["show", "-s", "--format=%(trailers:only,unfold)", sha.clone()]) ?? ""
+    let trailers: Vec<str> = []
+    for l in trailers_raw.lines() {
+        let t = l.trim()
+        if !t.is_empty() { trailers.push(move t) }
+    }
+    .Some(CommitInfoOut {
+        sha: move sha,
+        subject: move subject,
+        authored_at: move authored,
+        committed_at: move committed,
+        files: move files,
+        trailers: move trailers,
+        merge: is_merge,
+    })
+}
+
+priv fn split_path_line(raw: str) -> (str, Option<u64>) {
+    let bytes = std.bytes.of_str(raw)
+    let v = bytes.view_of()
+    let i = v.len()
+    while i > 0 {
+        i -= 1
+        if v[i] == ':' {
+            let tail = raw[(i + 1)..raw.len()]
+            let parsed_ln: Option<u64> = try std.num.parse_u64(tail)
+            if parsed_ln is .Some(ln) {
+                if i > 0 { return (raw[0..i].clone(), .Some(ln)) }
+            }
+            break
+        }
+    }
+    (raw.clone(), .None)
+}
+
+priv fn is_commit_ref(cwd: str, tok: str) -> bool needs { std.sys.Process } {
+    if run_git(cwd, ["cat-file", "-t", tok.clone()]) is .Some(out) {
+        return out == "commit"
+    }
+    false
+}
+
+priv fn fetch_session_excerpts(db: Db, file_path: str, fts_q: str) -> Vec<WhyExcerptOut> needs { Sqlite } {
+    if fts_q.is_empty() { return [] }
+    let st = db.prepare(
+        "SELECT msg_index, role, snippet(message_fts, 3, '', '', '…', 24) FROM message_fts WHERE file_path = ? AND message_fts MATCH ? ORDER BY bm25(message_fts) LIMIT 3",
+    ) catch { SqlError { .. } => return [] }
+    defer st.finalize()
+    try {
+        st.bind_text(1, file_path)?
+        st.bind_text(2, fts_q)?
+        let out: Vec<WhyExcerptOut> = []
+        while st.step()? {
+            let mi = st.col_i64(0)
+            if mi < 0 { continue }
+            out.push(WhyExcerptOut {
+                msg_index: mi.to_u64(),
+                role: st.col_str(1),
+                text: st.col_str(2),
+            })
+        }
+        out
+    } catch { SqlError { .. } => [] }
+}
+
+pub fn run_why(db: Db, args: WhyArgs, default_cwd: str) -> Result<(WhyPayload, Option<str>), str> needs { Sqlite, std.sys.Fs, std.sys.Process } {
+    let cwd = match args.cwd {
+        .Some(c) if !c.is_empty() => c.clone()
+        _ => default_cwd.clone()
+    }
+    let raw_limit = args.limit ?? MAX_WHY_SESSIONS
+    let limit = if raw_limit < 1 { 1 } else if raw_limit > MAX_WHY_SESSIONS { MAX_WHY_SESSIONS } else { raw_limit }
+    let .Some(repo) = resolve_repo(cwd) else {
+        return .Err("Not inside a git repository: $cwd")
+    }
+
+    let (path_part, line_opt) = split_path_line(args.target)
+    let commit_opt: Option<CommitInfoOut> = .None
+    if line_opt is .Some(ln) {
+        let range = "$ln,$ln"
+        if run_git(repo.current_worktree, ["blame", "--porcelain", "-L", range, "--", path_part.clone()]) is .Some(bl) {
+            let first = bl.lines()
+            if first.len() > 0 {
+                let parts = first[0].split(" ")
+                if parts.len() > 0 && parts[0].clone().len() >= 7 {
+                    commit_opt = git_show_commit(repo.current_worktree, parts[0].clone())
+                }
+            }
+        }
+    } else if !args.target.contains("/") && is_commit_ref(repo.current_worktree, args.target) {
+        commit_opt = git_show_commit(repo.current_worktree, args.target)
+    } else {
+        let abs = if path_part.starts_with("/") { path_part.clone() } else { std.path.join(cwd, path_part) }
+        if (std.sys.Fs.exists(abs) ?? false) || path_part.contains("/") {
+            if run_git(repo.current_worktree, ["log", "-n", "1", "--format=%H", "--", path_part.clone()]) is .Some(sha) && !sha.is_empty() {
+                commit_opt = git_show_commit(repo.current_worktree, sha)
+            }
+        } else {
+            // Free-text fallback: search_sessions scoped to repo.
+            let sr = search_sessions(db, SearchSessionsArgs {
+                query: .Some(args.target.clone()),
+                project: .Some(repo.container.clone()),
+                limit: .Some(limit),
+            }) catch { e => return .Err(e.message) }
+            let ev: Vec<WhySessionEvidenceOut> = []
+            for r in sr.results {
+                let exs: Vec<WhyExcerptOut> = []
+                for mh in r.message_hits {
+                    exs.push(WhyExcerptOut { msg_index: mh.index, role: mh.role.clone(), text: mh.snippet.clone() })
+                }
+                ev.push(WhySessionEvidenceOut {
+                    file_path: r.file_path.clone(),
+                    tool: r.tool.clone(),
+                    session_id: r.session_id.clone(),
+                    started_at: r.created_at.clone(),
+                    ended_at: .Some(r.date.clone()),
+                    headline: (r.title ?? r.snippet).clone(),
+                    overlapping_files: [],
+                    confidence: "time-only",
+                    excerpts: move exs,
+                    resume: r.resume_command.clone(),
+                })
+            }
+            let empty = ev.is_empty()
+            let payload = WhyPayload { commit: .None, sessions: move ev, unlanded_attempts: [] }
+            let sent: Option<str> = if empty { .Some("No sessions correlate to this target.") } else { .None }
+            return .Ok((move payload, move sent))
+        }
+    }
+
+    let .Some(commit) = commit_opt else {
+        return .Err("Could not resolve commit or path in repo: ${args.target}")
+    }
+
+    let commit_day = if commit.authored_at.len() >= 10 { commit.authored_at[0..10].clone() } else { "" }
+    let (scope_clause, binds) = repo_scope_sql(repo, false)
+    let sql = "SELECT file_path, tool, session_id, cwd, date, started_at, ended_at, first_prompt, custom_title, files_touched FROM sessions WHERE $scope_clause AND date >= date(?, '-1 day') AND created_at <= date(?, '+1 day') ORDER BY date DESC"
+    let st = db.prepare(sql) catch { e => return .Err(e.message) }
+    defer st.finalize()
+    let bi: i32 = 1
+    for b in binds {
+        st.bind_text(bi, b) catch { e => return .Err(e.message) }
+        bi += 1
+    }
+    st.bind_text(bi, commit_day) catch { e => return .Err(e.message) }
+    st.bind_text(bi + 1, commit_day) catch { e => return .Err(e.message) }
+
+    let fts_terms_src = commit.subject.clone()
+    for f in commit.files { fts_terms_src.push(" ${basename_of(f)}") }
+    let fts_q = build_fts_query(fts_terms_src)
+
+    let matched_files: Vec<WhySessionEvidenceOut> = []
+    let matched_time: Vec<WhySessionEvidenceOut> = []
+    while st.step() ?? false {
+        let fp = st.col_str(0)
+        let tool = st.col_str(1)
+        let sid = st.col_str(2)
+        let r_cwd = st.col_str(3)
+        let r_date = st.col_str(4)
+        let started = st.col_str(5)
+        let ended = st.col_str(6)
+        let first_p = st.col_str(7)
+        let cust_t = st.col_str(8)
+        let ft_json = st.col_str(9)
+        let touched = parse_json_str_array(ft_json)
+
+        let overlap: Vec<str> = []
+        for cf in commit.files {
+            for tf in touched {
+                if tf == cf || tf.ends_with("/$cf") {
+                    overlap.push(cf.clone())
+                    break
+                }
+            }
+        }
+
+        let headline = if !cust_t.is_empty() { move cust_t } else { move first_p }
+        let ended_opt: Option<str> = if ended.is_empty() { .None } else { .Some(move ended) }
+        let resume = build_resume_command(tool, r_cwd, sid, fp)
+        let excerpts = fetch_session_excerpts(db, fp, fts_q)
+        let has_overlap = !overlap.is_empty()
+        let item = WhySessionEvidenceOut {
+            file_path: move fp,
+            tool: move tool,
+            session_id: move sid,
+            started_at: if started.is_empty() { move r_date } else { move started },
+            ended_at: ended_opt,
+            headline: move headline,
+            overlapping_files: move overlap,
+            confidence: if has_overlap { "files+time" } else { "time-only" },
+            excerpts: move excerpts,
+            resume: move resume,
+        }
+        if has_overlap {
+            matched_files.push(move item)
+        } else {
+            matched_time.push(move item)
+        }
+    }
+
+    let sessions: Vec<WhySessionEvidenceOut> = []
+    for x in matched_files {
+        if sessions.len() >= limit { break }
+        sessions.push(WhySessionEvidenceOut {
+            file_path: x.file_path.clone(), tool: x.tool.clone(), session_id: x.session_id.clone(),
+            started_at: x.started_at.clone(), ended_at: x.ended_at.clone(), headline: x.headline.clone(),
+            overlapping_files: x.overlapping_files.clone(), confidence: x.confidence.clone(),
+            excerpts: x.excerpts.clone(), resume: x.resume.clone(),
+        })
+    }
+    for x in matched_time {
+        if sessions.len() >= limit { break }
+        sessions.push(WhySessionEvidenceOut {
+            file_path: x.file_path.clone(), tool: x.tool.clone(), session_id: x.session_id.clone(),
+            started_at: x.started_at.clone(), ended_at: x.ended_at.clone(), headline: x.headline.clone(),
+            overlapping_files: x.overlapping_files.clone(), confidence: x.confidence.clone(),
+            excerpts: x.excerpts.clone(), resume: x.resume.clone(),
+        })
+    }
+
+    let is_empty = sessions.is_empty()
+    let payload = WhyPayload {
+        commit: .Some(move commit),
+        sessions: move sessions,
+        unlanded_attempts: [],
+    }
+    let sent: Option<str> = if is_empty { .Some("No sessions correlate to this target.") } else { .None }
+    .Ok((move payload, move sent))
+}
+
+// ——— resources/list (bounded top-50 repo sessions) ———
+
+pub fn list_repo_resources(db: Db, cwd: str) -> Vec<mcp.Resource> needs { Sqlite, std.sys.Process } {
+    let .Some(repo) = resolve_repo(cwd) else { return [] }
+    let (scope_clause, binds) = repo_scope_sql(repo, false)
+    let total_count: u64 = 0
+    {
+        let cnt_st = db.prepare("SELECT count(*) FROM sessions WHERE $scope_clause") catch {
+            SqlError { .. } => return []
+        }
+        defer cnt_st.finalize()
+        let bi: i32 = 1
+        for b in binds {
+            let _ = try cnt_st.bind_text(bi, b)
+            bi += 1
+        }
+        if cnt_st.step() ?? false {
+            let n = cnt_st.col_i64(0)
+            if n > 0 { total_count = n.to_u64() }
+        }
+    }
+
+    let sql = "SELECT session_id, tool, date, custom_title, first_prompt FROM sessions WHERE $scope_clause ORDER BY date DESC, mtime DESC LIMIT ?"
+    let st = db.prepare(sql) catch { SqlError { .. } => return [] }
+    defer st.finalize()
+    let bi: i32 = 1
+    for b in binds {
+        let _ = try st.bind_text(bi, b)
+        bi += 1
+    }
+    let _ = try st.bind_i64(bi, MAX_LISTED_RESOURCES.to_i64())
+
+    let out: Vec<mcp.Resource> = []
+    let i: u64 = 0
+    while st.step() ?? false {
+        let sid = st.col_str(0)
+        let tool = st.col_str(1)
+        let date = st.col_str(2)
+        let ct = st.col_str(3)
+        let fp = st.col_str(4)
+        let raw_name = if !ct.is_empty() { move ct } else if !fp.is_empty() { move fp } else { sid.clone() }
+        let note = if i == 0 && total_count > MAX_LISTED_RESOURCES {
+            " · showing ${MAX_LISTED_RESOURCES} of $total_count in this repo"
+        } else {
+            ""
+        }
+        out.push(mcp.Resource {
+            uri: "sessions://$sid",
+            name: clip(raw_name, 60),
+            description: .Some("$tool · $date$note"),
+            mime_type: .Some("text/markdown"),
+        })
+        i += 1
+    }
+    move out
+}

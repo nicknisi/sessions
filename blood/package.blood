@@ -1,0 +1,18 @@
+Package {
+    name: "sessions_blood"
+    version: "0.1.0"
+    entry: "sessions_blood.main"
+    deps: [
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "jsonrpc", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["sessions_sql_*"]
+        common: Link {
+            c_sources: ["shim.c"]
+            libs: ["sqlite3"]
+        }
+    }
+}

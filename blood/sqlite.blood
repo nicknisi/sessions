@@ -1,0 +1,226 @@
+namespace sessions_blood
+
+pub const SQLITE_OK: i32 = 0
+pub const SQLITE_ROW: i32 = 100
+pub const SQLITE_DONE: i32 = 101
+pub const SQLITE_NULL: i32 = 5
+
+@derive(Show)
+pub struct SqlError {
+    pub code: i32
+    pub message: str
+}
+
+pub extern service Sqlite {
+    fn open_ro(path: std.ffi.CStr, mut out_db: u64) -> i32 = "sessions_sql_open_ro"
+    fn open_rw(path: std.ffi.CStr, mut out_db: u64) -> i32 = "sessions_sql_open_rw"
+    fn close(db: u64) -> () = "sessions_sql_close"
+    fn exec(db: u64, sql: std.ffi.CStr) -> i32 = "sessions_sql_exec"
+    fn prepare(db: u64, @ptr sql: [u8], sql_len: i32, mut out_st: u64) -> i32 = "sessions_sql_prepare"
+    fn bind_text(st: u64, idx: i32, @ptr s: [u8], len: i32) -> i32 = "sessions_sql_bind_text"
+    fn bind_i64(st: u64, idx: i32, val: i64) -> i32 = "sessions_sql_bind_i64"
+    fn bind_f64(st: u64, idx: i32, val: f64) -> i32 = "sessions_sql_bind_f64"
+    fn step(st: u64) -> i32 = "sessions_sql_step"
+    fn reset(st: u64) -> () = "sessions_sql_reset"
+    fn finalize(st: u64) -> () = "sessions_sql_finalize"
+    fn col_type(st: u64, col: i32) -> i32 = "sessions_sql_col_type"
+    fn col_i64(st: u64, col: i32) -> i64 = "sessions_sql_col_i64"
+    fn col_f64(st: u64, col: i32) -> f64 = "sessions_sql_col_f64"
+    fn col_len(st: u64, col: i32) -> i32 = "sessions_sql_col_len"
+    fn col_copy(st: u64, col: i32, @ptr mut dst: [u8], cap: i32) -> i32 = "sessions_sql_col_copy"
+    fn errmsg(db: u64, @ptr mut dst: [u8], cap: i32) -> i32 = "sessions_sql_errmsg"
+    fn getcwd(@ptr mut dst: [u8], cap: i32) -> i32 = "sessions_sql_getcwd"
+    fn now_ms() -> i64 = "sessions_sql_now_ms"
+    fn parse_iso_ms(@ptr s: [u8], len: i32) -> i64 = "sessions_sql_parse_iso_ms"
+    fn local_hour(epoch_ms: i64) -> i32 = "sessions_sql_local_hour"
+    fn epoch_ms_to_iso(epoch_ms: i64, @ptr mut dst: [u8], cap: i32) -> i32 = "sessions_sql_epoch_ms_to_iso"
+}
+
+@derive(Copy)
+pub struct Db {
+    pub handle: u64
+}
+
+@derive(Copy)
+pub struct Stmt {
+    pub handle: u64
+}
+
+priv fn db_errmsg(db_h: u64) -> str needs { Sqlite } {
+    let buf: Vec<u8> = Vec.filled(256, 0u8)
+    let n = Sqlite.errmsg(db_h, mut buf.items.slice_mut(0, 256), 256)
+    if n <= 0 { return "sqlite error" }
+    std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? "sqlite error"
+}
+
+pub fn Db.open_ro(path: str) -> Db needs { Sqlite } fails { SqlError } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch {
+            _ => fail SqlError { code: -1, message: "invalid NUL byte in path" }
+        }
+        let h: u64 = 0
+        let rc = Sqlite.open_ro(cpath, mut h)
+        if rc != SQLITE_OK {
+            fail SqlError { code: rc, message: "failed to open $path (rc=$rc)" }
+        }
+        Db { handle: h }
+    }
+}
+
+
+pub fn Db.open_rw(path: str) -> Db needs { Sqlite } fails { SqlError } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch {
+            _ => fail SqlError { code: -1, message: "invalid NUL byte in path" }
+        }
+        let h: u64 = 0
+        let rc = Sqlite.open_rw(cpath, mut h)
+        if rc != SQLITE_OK {
+            fail SqlError { code: rc, message: "failed to open $path (rc=$rc)" }
+        }
+        Db { handle: h }
+    }
+}
+
+pub fn Db.exec(db: Db, sql: str) needs { Sqlite } fails { SqlError } {
+    provide { std.mem.Arena } {
+        let csql = std.ffi.CStr.from_str(sql) catch {
+            _ => fail SqlError { code: -1, message: "invalid NUL byte in sql" }
+        }
+        let rc = Sqlite.exec(db.handle, csql)
+        if rc != SQLITE_OK {
+            fail SqlError { code: rc, message: db_errmsg(db.handle) }
+        }
+    }
+}
+
+pub fn Db.close(db: Db) needs { Sqlite } {
+    Sqlite.close(db.handle)
+}
+
+pub fn Db.prepare(db: Db, sql: str) -> Stmt needs { Sqlite } fails { SqlError } {
+    let bytes = std.bytes.of_str(sql)
+    let h: u64 = 0
+    let rc = Sqlite.prepare(db.handle, bytes.view_of(), bytes.len().to_i32(), mut h)
+    if rc != SQLITE_OK {
+        fail SqlError { code: rc, message: db_errmsg(db.handle) }
+    }
+    Stmt { handle: h }
+}
+
+pub fn Stmt.bind_text(st: Stmt, idx: i32, val: str) needs { Sqlite } fails { SqlError } {
+    let bytes = std.bytes.of_str(val)
+    let rc = Sqlite.bind_text(st.handle, idx, bytes.view_of(), bytes.len().to_i32())
+    if rc != SQLITE_OK {
+        fail SqlError { code: rc, message: "bind_text($idx) failed (rc=$rc)" }
+    }
+}
+
+pub fn Stmt.bind_i64(st: Stmt, idx: i32, val: i64) needs { Sqlite } fails { SqlError } {
+    let rc = Sqlite.bind_i64(st.handle, idx, val)
+    if rc != SQLITE_OK {
+        fail SqlError { code: rc, message: "bind_i64($idx) failed (rc=$rc)" }
+    }
+}
+
+
+pub fn Stmt.bind_f64(st: Stmt, idx: i32, val: f64) needs { Sqlite } fails { SqlError } {
+    let rc = Sqlite.bind_f64(st.handle, idx, val)
+    if rc != SQLITE_OK {
+        fail SqlError { code: rc, message: "bind_f64($idx) failed (rc=$rc)" }
+    }
+}
+
+pub fn Stmt.step(st: Stmt) -> bool needs { Sqlite } fails { SqlError } {
+    let rc = Sqlite.step(st.handle)
+    if rc == SQLITE_ROW { return true }
+    if rc == SQLITE_DONE { return false }
+    fail SqlError { code: rc, message: "step failed (rc=$rc)" }
+}
+
+pub fn Stmt.reset(st: Stmt) needs { Sqlite } {
+    Sqlite.reset(st.handle)
+}
+
+pub fn Stmt.finalize(st: Stmt) needs { Sqlite } {
+    Sqlite.finalize(st.handle)
+}
+
+pub fn Stmt.is_null(st: Stmt, col: i32) -> bool needs { Sqlite } {
+    Sqlite.col_type(st.handle, col) == SQLITE_NULL
+}
+
+pub fn Stmt.col_i64(st: Stmt, col: i32) -> i64 needs { Sqlite } {
+    Sqlite.col_i64(st.handle, col)
+}
+
+pub fn Stmt.col_f64(st: Stmt, col: i32) -> f64 needs { Sqlite } {
+    Sqlite.col_f64(st.handle, col)
+}
+
+/// Copies a TEXT column into `scratch`, growing `scratch` only when needed.
+/// Returns the byte length written into `scratch[0..len]`.
+pub fn Stmt.col_bytes_into(st: Stmt, col: i32, mut scratch: Vec<u8>) -> u64 needs { Sqlite } {
+    let n = Sqlite.col_len(st.handle, col)
+    if n <= 0 { return 0 }
+    let nu = n.to_u64()
+    if nu > scratch.len() {
+        let next_cap = if nu < 65536 { 65536 } else { nu }
+        scratch = Vec.filled(next_cap, 0u8)
+    }
+    let copied = Sqlite.col_copy(st.handle, col, mut scratch.items.slice_mut(0, nu), n)
+    if copied <= 0 { 0 } else { copied.to_u64() }
+}
+
+pub fn Stmt.col_str(st: Stmt, col: i32) -> str needs { Sqlite } {
+    let n = Sqlite.col_len(st.handle, col)
+    if n <= 0 { return "" }
+    let nu = n.to_u64()
+    let buf: Vec<u8> = Vec.filled(nu, 0u8)
+    let copied = Sqlite.col_copy(st.handle, col, mut buf.items.slice_mut(0, nu), n)
+    if copied <= 0 { return "" }
+    std.text.from_utf8_slice(buf.view_of()[0..copied.to_u64()]) ?? ""
+}
+
+pub fn Stmt.col_opt_str(st: Stmt, col: i32) -> Option<str> needs { Sqlite } {
+    if st.is_null(col) { return .None }
+    .Some(st.col_str(col))
+}
+
+pub fn process_cwd() -> str needs { Sqlite } {
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = Sqlite.getcwd(mut buf.items.slice_mut(0, 4096), 4096)
+    if n <= 0 { return "." }
+    std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? "."
+}
+
+pub fn now_epoch_ms() -> i64 needs { Sqlite } {
+    Sqlite.now_ms()
+}
+
+pub fn parse_iso_ms(iso: str) -> Option<i64> needs { Sqlite } {
+    if iso.is_empty() { return .None }
+    let b = std.bytes.of_str(iso)
+    let ms = Sqlite.parse_iso_ms(b.view_of(), b.len().to_i32())
+    if ms < 0 { .None } else { .Some(ms) }
+}
+
+pub fn local_hour_of_iso(iso: str) -> Option<str> needs { Sqlite } {
+    let .Some(ms) = parse_iso_ms(iso) else { return .None }
+    let h = Sqlite.local_hour(ms)
+    if h < 0 || h > 23 { return .None }
+    if h < 10 { .Some("0$h") } else { .Some("$h") }
+}
+
+pub fn epoch_ms_to_iso(epoch_ms: i64) -> str needs { Sqlite } {
+    if epoch_ms < 0 { return "" }
+    let buf: Vec<u8> = Vec.filled(32, 0u8)
+    let n = Sqlite.epoch_ms_to_iso(epoch_ms, mut buf.items.slice_mut(0, 32), 32)
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? ""
+}
+
+pub fn today_iso_date() -> str needs { Sqlite } {
+    let iso = epoch_ms_to_iso(now_epoch_ms())
+    if iso.len() >= 10 { iso[0..10].clone() } else { "1970-01-01" }
+}

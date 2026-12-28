@@ -1,0 +1,335 @@
+namespace sessions_blood
+
+pub struct OpencodeDiscovered {
+    pub path: str
+    pub mtime_ms: f64
+    pub size: i64
+}
+
+pub fn opencode_db_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("SESSIONS_OPENCODE_DB") {
+        .Some(p) if !p.is_empty() => move p
+        _ => std.path.join(home_dir(), ".local/share/opencode/opencode.db")
+    }
+}
+
+pub fn is_opencode_path(file_path: str) -> bool needs { std.sys.Env } {
+    let parent = std.path.parent(file_path) ?? ""
+    parent == opencode_db_path()
+}
+
+priv fn oc_table_exists(db: Db, name: str) -> bool needs { Sqlite } {
+    let st = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?") catch {
+        SqlError { .. } => return false
+    }
+    defer st.finalize()
+    try {
+        st.bind_text(1, name)?
+        st.step()?
+    } catch { SqlError { .. } => false }
+}
+
+priv fn oc_stat_id(db: Db, id: str, has_v2: bool, has_part: bool) -> Option<(f64, i64)> needs { Sqlite } {
+    if has_v2 {
+        let part_sql = if has_part {
+            " + (SELECT COUNT(*) FROM session_part WHERE session_id = ?1)"
+        } else {
+            ""
+        }
+        if (try db.prepare(
+            "SELECT time_updated, (SELECT COUNT(*) FROM session_message WHERE session_id = ?1)$part_sql FROM session_v2 WHERE id = ?1",
+        )) is .Ok(st) {
+            defer st.finalize()
+            if (try st.bind_text(1, id)) is .Ok(_) && (st.step() ?? false) {
+                return .Some((st.col_f64(0), st.col_i64(1)))
+            }
+        }
+    }
+    if (try db.prepare(
+        "SELECT time_updated, (SELECT COUNT(*) FROM message WHERE session_id = ?) FROM session WHERE id = ?",
+    )) is .Ok(st2) {
+        defer st2.finalize()
+        if (try st2.bind_text(1, id)) is .Ok(_) && (try st2.bind_text(2, id)) is .Ok(_) && (st2.step() ?? false) {
+            return .Some((st2.col_f64(0), st2.col_i64(1)))
+        }
+    }
+    .None
+}
+
+pub fn discover_opencode_sessions() -> Vec<OpencodeDiscovered> needs { Sqlite, std.sys.Env, std.sys.Fs } {
+    let db_path = opencode_db_path()
+    if !(std.sys.Fs.exists(db_path) ?? false) { return [] }
+    let db = Db.open_ro(db_path) catch { SqlError { .. } => return [] }
+    defer db.close()
+
+    let has_v2 = oc_table_exists(db, "session_v2")
+    let has_legacy = oc_table_exists(db, "session")
+    let has_part = oc_table_exists(db, "session_part")
+
+    let ids: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    if has_v2 {
+        if (try db.prepare("SELECT id FROM session_v2 WHERE parent_id IS NULL")) is .Ok(st) {
+            defer st.finalize()
+            while st.step() ?? false {
+                let id = st.col_str(0)
+                if !id.is_empty() && seen.insert(id.clone()) { ids.push(move id) }
+            }
+        }
+    }
+    if has_legacy {
+        if (try db.prepare("SELECT id FROM session WHERE parent_id IS NULL")) is .Ok(st) {
+            defer st.finalize()
+            while st.step() ?? false {
+                let id = st.col_str(0)
+                if !id.is_empty() && seen.insert(id.clone()) { ids.push(move id) }
+            }
+        }
+    }
+
+    let out: Vec<OpencodeDiscovered> = []
+    for id in ids {
+        if oc_stat_id(db, id, has_v2, has_part) is .Some((mt, sz)) {
+            out.push(OpencodeDiscovered {
+                path: std.path.join(db_path, id),
+                mtime_ms: mt,
+                size: sz,
+            })
+        }
+    }
+    move out
+}
+
+@derive(std.Json)
+priv struct OcSessionHeader {
+    @std.Json(rename: "type")
+    pub kind: str
+    pub cwd: str
+    pub timestamp: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct OcTitleLine {
+    @std.Json(rename: "type")
+    pub kind: str
+    pub custom_title: str
+}
+
+priv fn push_raw_part_block(part_json: str, force_type: str, mut blocks: Vec<str>) {
+    let b = std.bytes.of_str(part_json)
+    let c = std.json.Cursor.new(b.view_of())
+    let ptype = if !force_type.is_empty() {
+        force_type.clone()
+    } else {
+        (c.opt_str("type") ?? .None) ?? ""
+    }
+    if ptype == "text" {
+        if (c.opt_str("text") ?? .None) is .Some(t) && !t.trim().is_empty() {
+            let blk = NormTextBlock { kind: "text", text: move t }
+            blocks.push(std.json.encode(blk))
+        }
+    } else if ptype == "reasoning" {
+        if (c.opt_str("text") ?? .None) is .Some(t) && !t.trim().is_empty() {
+            let blk = NormAssistantBlock { kind: "thinking", thinking: .Some(move t) }
+            blocks.push(std.json.encode(blk))
+        }
+    } else if ptype == "tool" || ptype == "patch" {
+        // Keep the raw JSON object verbatim (replacing/keeping type if already present)
+        if !force_type.is_empty() && !part_json.contains("\"type\"") {
+            if part_json.starts_with("{") && part_json.len() >= 2 {
+                blocks.push("{\"type\":\"$ptype\",${part_json[1..part_json.len()]}")
+            }
+        } else {
+            blocks.push(part_json.clone())
+        }
+    }
+}
+
+priv fn emit_oc_message_line(role: str, ts: str, blocks: [str], mut out: std.bytes.Bytes) {
+    if blocks.len() == 0 { return }
+    out.push_str("{\"type\":\"message\",\"timestamp\":")
+    out.push_str(std.json.encode(ts))
+    out.push_str(",\"message\":{\"role\":")
+    out.push_str(std.json.encode(role))
+    out.push_str(",\"content\":[")
+    let i: u64 = 0
+    while i < blocks.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(blocks[i])
+        i += 1
+    }
+    out.push_str("]}}\n")
+}
+
+/// Synthesize JSONL bytes for an OpenCode session path (`<opencode.db>/<session_id>`).
+pub fn read_opencode_session_bytes(file_path: str) -> Option<Vec<u8>> needs { Sqlite, std.sys.Env, std.sys.Fs } {
+    let db_path = opencode_db_path()
+    if !(std.sys.Fs.exists(db_path) ?? false) { return .None }
+    let db = Db.open_ro(db_path) catch { SqlError { .. } => return .None }
+    defer db.close()
+
+    let id = basename_of(file_path)
+    let has_v2 = oc_table_exists(db, "session_v2")
+    let has_legacy = oc_table_exists(db, "session")
+
+    let found = false
+    let from_v2 = false
+    let directory = ""
+    let title = ""
+    let time_created: i64 = 0
+
+    if has_v2 {
+        if (try db.prepare("SELECT directory, title, time_created FROM session_v2 WHERE id = ?")) is .Ok(st) {
+            defer st.finalize()
+            if (try st.bind_text(1, id)) is .Ok(_) && (st.step() ?? false) {
+                directory = st.col_str(0)
+                title = st.col_str(1)
+                time_created = st.col_i64(2)
+                found = true
+                from_v2 = true
+            }
+        }
+    }
+    if !found && has_legacy {
+        if (try db.prepare("SELECT directory, title, time_created FROM session WHERE id = ?")) is .Ok(st) {
+            defer st.finalize()
+            if (try st.bind_text(1, id)) is .Ok(_) && (st.step() ?? false) {
+                directory = st.col_str(0)
+                title = st.col_str(1)
+                time_created = st.col_i64(2)
+                found = true
+            }
+        }
+    }
+    if !found { return .None }
+
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let hdr = OcSessionHeader { kind: "session", cwd: move directory, timestamp: epoch_ms_to_iso(time_created) }
+    out.push_str(std.json.encode(hdr))
+    out.push_byte('\n')
+    if !title.is_empty() && !title.starts_with("New session") {
+        let tl = OcTitleLine { kind: "custom-title", custom_title: move title }
+        out.push_str(std.json.encode(tl))
+        out.push_byte('\n')
+    }
+
+    if from_v2 {
+        let parts_by_msg: Map<str, Vec<str>> = Map.new()
+        if oc_table_exists(db, "session_part") {
+            if (try db.prepare("SELECT message_id, type, data FROM session_part WHERE session_id = ? ORDER BY message_id ASC, ordinal ASC")) is .Ok(ps) {
+                defer ps.finalize()
+                if (try ps.bind_text(1, id)) is .Ok(_) {
+                    while ps.step() ?? false {
+                        let mid = ps.col_str(0)
+                        let ptype = ps.col_str(1)
+                        let pdata = ps.col_str(2)
+                        let list = parts_by_msg.remove(mid) ?? []
+                        push_raw_part_block(pdata, ptype, mut list)
+                        parts_by_msg.insert(move mid, move list)
+                    }
+                }
+            }
+        }
+        if (try db.prepare("SELECT id, type, time_created, data FROM session_message WHERE session_id = ? ORDER BY time_created ASC, seq ASC")) is .Ok(ms) {
+            defer ms.finalize()
+            if (try ms.bind_text(1, id)) is .Ok(_) {
+                while ms.step() ?? false {
+                    let mid = ms.col_str(0)
+                    let role = ms.col_str(1)
+                    if role != "user" && role != "assistant" { continue }
+                    let tc = ms.col_i64(2)
+                    let data = ms.col_str(3)
+                    let ts = epoch_ms_to_iso(if tc > 0 { tc } else { time_created })
+                    let db_bytes = std.bytes.of_str(data)
+                    let cur = std.json.Cursor.new(db_bytes.view_of())
+                    if role == "user" {
+                        if (cur.opt_str("text") ?? .None) is .Some(t) && !t.trim().is_empty() {
+                            let blk = std.json.encode(NormTextBlock { kind: "text", text: move t })
+                            emit_oc_message_line("user", ts, [move blk], mut out)
+                        }
+                    } else {
+                        let blocks: Vec<str> = match parts_by_msg.remove(mid) {
+                            .Some(list) => move list
+                            .None => {
+                                let inline: Vec<str> = []
+                                if (cur.opt_field("content") ?? .None) is .Some(cf) && ((cf.kind() ?? .Null) is .Array) {
+                                    let ic = cf
+                                    while (ic.next_elem() ?? .None) is .Some(el) {
+                                        if (try el.raw()) is .Ok(rb) {
+                                            if (try std.text.from_utf8_slice(rb)) is .Ok(rs) {
+                                                push_raw_part_block(rs, "", mut inline)
+                                            }
+                                        }
+                                    }
+                                }
+                                move inline
+                            }
+                        }
+                        emit_oc_message_line("assistant", ts, blocks.view_of(), mut out)
+                    }
+                }
+            }
+        }
+    } else {
+        let parts_by_msg: Map<str, Vec<str>> = Map.new()
+        if (try db.prepare("SELECT message_id, data FROM part WHERE session_id = ? ORDER BY time_created ASC, id ASC")) is .Ok(ps) {
+            defer ps.finalize()
+            if (try ps.bind_text(1, id)) is .Ok(_) {
+                while ps.step() ?? false {
+                    let mid = ps.col_str(0)
+                    let pdata = ps.col_str(1)
+                    let list = parts_by_msg.remove(mid) ?? []
+                    push_raw_part_block(pdata, "", mut list)
+                    parts_by_msg.insert(move mid, move list)
+                }
+            }
+        }
+        if (try db.prepare("SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC")) is .Ok(ms) {
+            defer ms.finalize()
+            if (try ms.bind_text(1, id)) is .Ok(_) {
+                while ms.step() ?? false {
+                    let mid = ms.col_str(0)
+                    let data = ms.col_str(1)
+                    let db_bytes = std.bytes.of_str(data)
+                    let cur = std.json.Cursor.new(db_bytes.view_of())
+                    let role = if ((cur.opt_str("role") ?? .None) ?? "") == "assistant" { "assistant" } else { "user" }
+                    let ts_ms = match cur.opt_field("time") ?? .None {
+                        .Some(tf) => (tf.opt_i64("created") ?? .None) ?? time_created
+                        .None => time_created
+                    }
+                    let blocks = parts_by_msg.remove(mid) ?? []
+                    emit_oc_message_line(role, epoch_ms_to_iso(ts_ms), blocks.view_of(), mut out)
+                }
+            }
+        }
+    }
+
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn collect_opencode_subagent_text(file_path: str) -> str needs { Sqlite, std.sys.Env, std.sys.Fs } {
+    let db_path = opencode_db_path()
+    if !(std.sys.Fs.exists(db_path) ?? false) { return "" }
+    let db = Db.open_ro(db_path) catch { SqlError { .. } => return "" }
+    defer db.close()
+    let id = basename_of(file_path)
+    let out = std.bytes.Bytes.new()
+    if oc_table_exists(db, "session_v2") {
+        if (try db.prepare(
+            "SELECT json_extract(data, '$.text') FROM session_message WHERE session_id IN (SELECT id FROM session_v2 WHERE parent_id = ?) AND type = 'user'",
+        )) is .Ok(st) {
+            defer st.finalize()
+            if (try st.bind_text(1, id)) is .Ok(_) {
+                while st.step() ?? false {
+                    let t = st.col_str(0)
+                    if !t.is_empty() {
+                        if out.len() > 0 { out.push_byte('\n') }
+                        out.push_str(t)
+                    }
+                }
+            }
+        }
+    }
+    out.to_str() ?? ""
+}

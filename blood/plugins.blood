@@ -1,0 +1,710 @@
+namespace sessions_blood
+
+pub const PLUGIN_RPC_TIMEOUT_NS: u64 = 15_000_000_000
+
+@derive(Show)
+pub struct PluginError {
+    pub message: str
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct PluginToolSpec {
+    pub id: str
+    pub label: str = ""
+    pub color: str = "gray"
+    pub path_prefixes: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PluginCommandSpec {
+    pub name: str
+    pub description: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct PluginManifest {
+    pub name: str
+    pub version: str = ""
+    pub description: str = ""
+    pub command: Vec<str> = []
+    pub entry: str = ""
+    pub tools: Vec<PluginToolSpec> = []
+    pub commands: Vec<PluginCommandSpec> = []
+}
+
+pub struct InstalledPlugin {
+    pub install_name: str
+    pub dir_path: str
+    pub manifest: PluginManifest
+}
+
+// ——— JSON-RPC payloads (O1 stdio protocol) ———
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RpcInitParams {
+    pub home_dir: str
+    pub data_dir: str
+    pub plugins_dir: str
+    pub is_mcp: bool
+}
+
+@derive(Copy, std.Json)
+priv struct RpcOkResult {
+    pub ok: bool = false
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RpcToolIdParams {
+    pub tool_id: str
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct PluginDiscoveredSession {
+    pub path: str
+    pub mtime_ms: f64 = 0.0
+    pub size: u64 = 0
+}
+
+@derive(std.Json)
+priv struct RpcDiscoverResult {
+    pub sessions: Vec<PluginDiscoveredSession> = []
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RpcFileParams {
+    pub tool_id: str
+    pub file_path: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NormalizedToolCall {
+    pub name: str
+    pub kind: Option<str> = .None
+    pub paths: Option<Vec<str>> = .None
+    pub command: Option<str> = .None
+    pub error: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NormalizedMessage {
+    pub role: str
+    pub timestamp: Option<str> = .None
+    pub text: str = ""
+    pub genuine: Option<bool> = .None
+    pub thinking: Option<str> = .None
+    pub tools: Option<Vec<NormalizedToolCall>> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NormalizedSession {
+    pub cwd: str
+    pub timestamp: Option<str> = .None
+    pub title: Option<str> = .None
+    pub branch: Option<str> = .None
+    pub resume_command: Option<str> = .None
+    pub messages: Vec<NormalizedMessage> = []
+}
+
+@derive(std.Json)
+priv struct RpcReadResult {
+    pub found: bool = false
+    pub session: Option<NormalizedSession> = .None
+}
+
+@derive(std.Json)
+priv struct RpcSubagentResult {
+    pub text: str = ""
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PluginResumeTarget {
+    pub tool: str
+    pub cwd: str
+    pub session_id: str
+    pub file_path: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RpcResumeParams {
+    pub tool_id: str
+    pub target: PluginResumeTarget
+    pub fork: bool = false
+}
+
+@derive(std.Json)
+priv struct RpcResumeResult {
+    pub command: str = ""
+}
+
+// ——— Path helpers ———
+
+pub fn plugins_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("SESSIONS_PLUGINS_DIR") {
+        .Some(d) if !d.is_empty() => move d
+        _ => std.path.join(data_dir(), "plugins")
+    }
+}
+
+pub fn plugin_bridge_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("SESSIONS_PLUGIN_BRIDGE") {
+        .Some(p) if !p.is_empty() => move p
+        _ => std.path.join(data_dir(), "plugin-bridge.ts")
+    }
+}
+
+priv fn is_js_entry(name: str) -> bool {
+    (name.ends_with(".ts") || name.ends_with(".js") || name.ends_with(".mjs")) &&
+    !name.ends_with(".d.ts") &&
+    !name.ends_with(".test.ts") &&
+    !name.ends_with(".test.js") &&
+    !name.ends_with(".test.mjs")
+}
+
+priv fn find_dir_js_entry(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let candidates: Vec<str> = ["index.ts", "index.js", "index.mjs"]
+    for c in candidates {
+        let p = std.path.join(dir, c)
+        if std.sys.Fs.exists(p) ?? false { return .Some(move p) }
+    }
+    .None
+}
+
+priv fn probe_js_manifest(entry_path: str) -> Option<PluginManifest> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let bridge = plugin_bridge_path()
+    if !(std.sys.Fs.exists(bridge) ?? false) { return .None }
+    let cmd = std.sys.command("bun")
+    std.sys.arg(mut cmd, "run")
+    std.sys.arg(mut cmd, bridge)
+    std.sys.arg(mut cmd, "--manifest")
+    std.sys.arg(mut cmd, entry_path)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return .None
+        std.sys.Nonzero { .. } => return .None
+    }
+    let manifest = std.json.decode<PluginManifest>(out.stdout) catch {
+        std.json.Bad { .. } => return .None
+    }
+    .Some(move manifest)
+}
+
+/// Discover installed O1 plugins under `plugins_dir()`.
+/// Reads static `plugin.json` manifests with zero process spawns; falls back to
+/// probing legacy TS/JS plugins via `plugin-bridge.ts` only when `plugin.json` is absent.
+pub fn load_installed_plugins(allow_js_probe: bool) -> Vec<InstalledPlugin> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let dir = plugins_dir()
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return []
+    }
+    let out: Vec<InstalledPlugin> = []
+    for entry in entries {
+        if entry.name.starts_with(".") { continue }
+        let full = std.path.join(dir, entry.name)
+        let manifest_path = std.path.join(full, "plugin.json")
+        if std.sys.Fs.exists(manifest_path) ?? false {
+            let raw = std.sys.Fs.read_text(manifest_path) catch {
+                std.sys.IoError { .. } => continue
+                std.Malformed { .. } => continue
+            }
+            if (try std.json.decode<PluginManifest>(raw)) is .Ok(m) {
+                if !m.name.is_empty() && !m.command.is_empty() {
+                    out.push(InstalledPlugin {
+                        install_name: entry.name.clone(),
+                        dir_path: move full,
+                        manifest: move m,
+                    })
+                }
+            }
+            continue
+        }
+        if !allow_js_probe { continue }
+        let js_entry: Option<str> = if is_js_entry(entry.name) {
+            .Some(full.clone())
+        } else {
+            find_dir_js_entry(full)
+        }
+        if js_entry is .Some(ep) {
+            if probe_js_manifest(ep) is .Some(m) {
+                out.push(InstalledPlugin {
+                    install_name: entry.name.clone(),
+                    dir_path: move full,
+                    manifest: move m,
+                })
+            }
+        }
+    }
+    move out
+}
+
+pub fn find_plugin_for_tool(plugins: [InstalledPlugin], tool_id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < plugins.len() {
+        for t in plugins[i].manifest.tools {
+            if t.id == tool_id { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn find_plugin_for_path(plugins: [InstalledPlugin], file_path: str) -> Option<(u64, str)> {
+    let i: u64 = 0
+    while i < plugins.len() {
+        for t in plugins[i].manifest.tools {
+            for pref in t.path_prefixes {
+                if !pref.is_empty() && file_path.starts_with(pref) {
+                    return .Some((i, t.id.clone()))
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+// ——— Active JSON-RPC 2.0 stdio connection to one plugin process ———
+
+pub linear struct PluginClient {
+    priv child: std.sys.IoChild
+    priv rpc: jsonrpc.Client
+    priv read_buf: std.bytes.Bytes
+}
+
+priv fn read_line_from_child(
+    mut child: std.sys.IoChild,
+    mut buf: std.bytes.Bytes,
+) -> str fails { PluginError } {
+    loop {
+        let view = buf.view_of()
+        let nl: Option<u64> = .None
+        let i: u64 = 0
+        while i < view.len() {
+            if view[i] == '\n' {
+                nl = .Some(i)
+                break
+            }
+            i += 1
+        }
+        if nl is .Some(pos) {
+            let line = std.text.from_utf8_slice(view[0..pos]) catch {
+                std.Malformed { .. } => fail PluginError { message: "plugin emitted non-UTF-8 response" }
+            }
+            let tail_start = pos + 1
+            let rem = std.bytes.Bytes.with_capacity(view.len() - tail_start)
+            if tail_start < view.len() {
+                rem.push_bytes(view[tail_start..view.len()])
+            }
+            buf = move rem
+            return move line
+        }
+        let n = child.read_stdout_within(mut buf, PLUGIN_RPC_TIMEOUT_NS) catch {
+            std.sys.IoError { .. } => fail PluginError { message: "failed reading plugin stdout" }
+        }
+        if n == 0 {
+            fail PluginError { message: "plugin closed stdout before responding (or timed out)" }
+        }
+    }
+}
+
+pub fn PluginClient.spawn(command: [str], is_mcp: bool) -> PluginClient needs { std.sys.Env, std.sys.Process } fails { PluginError } {
+    if command.len() == 0 {
+        fail PluginError { message: "plugin manifest has empty command" }
+    }
+    let cmd = std.sys.command(command[0])
+    let i: u64 = 1
+    while i < command.len() {
+        std.sys.arg(mut cmd, command[i])
+        i += 1
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { .. } => fail PluginError { message: "failed to spawn plugin: ${command[0]}" }
+    }
+    let client = PluginClient {
+        child: move child,
+        rpc: jsonrpc.Client.new(),
+        read_buf: std.bytes.Bytes.with_capacity(8192),
+    }
+    errdefer PluginClient.close(move client)
+    let _: RpcOkResult = client.call<RpcInitParams, RpcOkResult>(
+        "initialize",
+        RpcInitParams {
+            home_dir: home_dir(),
+            data_dir: data_dir(),
+            plugins_dir: plugins_dir(),
+            is_mcp,
+        },
+    )?
+    move client
+}
+
+pub fn PluginClient.call<P: std.Json, R: std.Json>(
+    mut c: PluginClient,
+    method: str,
+    params: P,
+) -> R fails { PluginError } {
+    let (id, payload) = c.rpc.call<P>(method, params) catch {
+        jsonrpc.Error { .. } => fail PluginError { message: "failed to encode RPC request: $method" }
+    }
+    let frame = std.bytes.Bytes.with_capacity(payload.len() + 1)
+    frame.push_str(payload)
+    frame.push_byte('\n')
+    c.child.write_all(frame.view_of()) catch {
+        std.sys.IoError { .. } => fail PluginError { message: "failed writing RPC request: $method" }
+    }
+    let line = read_line_from_child(mut c.child, mut c.read_buf)?
+    let resp_bytes = std.bytes.of_str(line)
+    let res = c.rpc.receive_one_typed<R>(resp_bytes.view_of(), id) catch {
+        jsonrpc.Error { .. } => fail PluginError { message: "plugin RPC error on $method: $line" }
+    }
+    move res
+}
+
+pub fn PluginClient.discover(mut c: PluginClient, tool_id: str) -> Vec<PluginDiscoveredSession> fails { PluginError } {
+    let res = c.call<RpcToolIdParams, RpcDiscoverResult>("tool/discover", RpcToolIdParams { tool_id: tool_id.clone() })?
+    move res.sessions
+}
+
+pub fn PluginClient.read_session(mut c: PluginClient, tool_id: str, file_path: str) -> Option<NormalizedSession> fails { PluginError } {
+    let res = c.call<RpcFileParams, RpcReadResult>(
+        "tool/read",
+        RpcFileParams { tool_id: tool_id.clone(), file_path: file_path.clone() },
+    )?
+    if !res.found { return .None }
+    move res.session
+}
+
+pub fn PluginClient.subagent_text(mut c: PluginClient, tool_id: str, file_path: str) -> str fails { PluginError } {
+    let res = c.call<RpcFileParams, RpcSubagentResult>(
+        "tool/subagentText",
+        RpcFileParams { tool_id: tool_id.clone(), file_path: file_path.clone() },
+    )?
+    move res.text
+}
+
+pub fn PluginClient.build_resume_command(
+    mut c: PluginClient,
+    tool_id: str,
+    move target: PluginResumeTarget,
+    fork: bool,
+) -> str fails { PluginError } {
+    let res = c.call<RpcResumeParams, RpcResumeResult>(
+        "tool/buildResumeCommand",
+        RpcResumeParams { tool_id: tool_id.clone(), target: move target, fork },
+    )?
+    move res.command
+}
+
+pub fn PluginClient.close(move c: PluginClient) needs { std.sys.Process } {
+    let PluginClient { child: ch, .. } = move c
+    ch.close_stdin()
+    let _ = ch.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+}
+
+// ——— Lower NormalizedSession into standard JSONL bytes ———
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct NormHeaderLine {
+    @std.Json(rename: "type")
+    pub kind: str
+    pub cwd: str
+    @std.Json(omit_empty: true)
+    pub timestamp: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub branch: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub resume_command: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct NormTitleLine {
+    @std.Json(rename: "type")
+    pub kind: str
+    pub custom_title: str
+}
+
+@derive(std.Json)
+priv struct NormTextBlock {
+    @std.Json(rename: "type")
+    pub kind: str
+    pub text: str
+}
+
+@derive(std.Json)
+priv struct NormUserMessageBody {
+    pub role: str
+    pub content: Vec<NormTextBlock>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct NormUserLine {
+    @std.Json(rename: "type")
+    pub kind: str
+    pub prompt_source: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub timestamp: Option<str> = .None
+    pub message: NormUserMessageBody
+}
+
+@derive(std.Json)
+priv struct NormSessionsMeta {
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub paths: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true)
+    pub command: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub error: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct NormAssistantBlock {
+    @std.Json(rename: "type")
+    pub kind: str
+    @std.Json(omit_empty: true)
+    pub text: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub thinking: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub name: Option<str> = .None
+    @std.Json(rename: "_sessions", omit_empty: true)
+    pub sessions_meta: Option<NormSessionsMeta> = .None
+}
+
+@derive(std.Json)
+priv struct NormAssistantMessageBody {
+    pub role: str
+    pub content: Vec<NormAssistantBlock>
+}
+
+@derive(std.Json)
+priv struct NormAssistantLine {
+    @std.Json(rename: "type")
+    pub kind: str
+    @std.Json(omit_empty: true)
+    pub timestamp: Option<str> = .None
+    pub message: NormAssistantMessageBody
+}
+
+/// Lower a `NormalizedSession` returned by an O1 plugin into the exact JSONL
+/// format `parser.blood` and `extract.blood` already parse.
+pub fn serialize_normalized_session(s: NormalizedSession) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let hdr = NormHeaderLine {
+        kind: "session",
+        cwd: s.cwd.clone(),
+        timestamp: s.timestamp.clone(),
+        branch: s.branch.clone(),
+        resume_command: s.resume_command.clone(),
+    }
+    out.push_str(std.json.encode(hdr))
+    out.push_byte('\n')
+
+    if s.title is .Some(t) {
+        let trimmed = t.trim()
+        if !trimmed.is_empty() {
+            let tl = NormTitleLine { kind: "custom-title", custom_title: move trimmed }
+            out.push_str(std.json.encode(tl))
+            out.push_byte('\n')
+        }
+    }
+
+    for m in s.messages {
+        if m.role == "user" {
+            if m.text.trim().is_empty() { continue }
+            let ps: Option<str> = match m.genuine {
+                .Some(false) => .None
+                _ => .Some("typed")
+            }
+            let ul = NormUserLine {
+                kind: "message",
+                prompt_source: ps,
+                timestamp: m.timestamp.clone(),
+                message: NormUserMessageBody {
+                    role: "user",
+                    content: [NormTextBlock { kind: "text", text: m.text.clone() }],
+                },
+            }
+            out.push_str(std.json.encode(ul))
+            out.push_byte('\n')
+        } else {
+            let blocks: Vec<NormAssistantBlock> = []
+            if m.thinking is .Some(th) && !th.trim().is_empty() {
+                blocks.push(NormAssistantBlock { kind: "thinking", thinking: .Some(th.clone()) })
+            }
+            if !m.text.trim().is_empty() {
+                blocks.push(NormAssistantBlock { kind: "text", text: .Some(m.text.clone()) })
+            }
+            if m.tools is .Some(ts) {
+                for tc in ts {
+                    let has_meta = tc.kind.is_some() || tc.paths.is_some() || tc.command.is_some() || tc.error.is_some()
+                    let meta: Option<NormSessionsMeta> = if has_meta {
+                        .Some(NormSessionsMeta {
+                            kind: tc.kind.clone(),
+                            paths: tc.paths.clone(),
+                            command: tc.command.clone(),
+                            error: tc.error.clone(),
+                        })
+                    } else {
+                        .None
+                    }
+                    blocks.push(NormAssistantBlock {
+                        kind: "tool_use",
+                        name: .Some(tc.name.clone()),
+                        sessions_meta: meta,
+                    })
+                }
+            }
+            if blocks.is_empty() { continue }
+            let al = NormAssistantLine {
+                kind: "message",
+                timestamp: m.timestamp.clone(),
+                message: NormAssistantMessageBody {
+                    role: "assistant",
+                    content: move blocks,
+                },
+            }
+            out.push_str(std.json.encode(al))
+            out.push_byte('\n')
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Execute a plugin CLI subcommand directly with inherited TTY stdin/stdout/stderr.
+pub fn run_plugin_command_tty(
+    plugin: InstalledPlugin,
+    cmd_name: str,
+    extra_args: [str],
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let argv: Vec<std.bytes.Bytes> = []
+    if !plugin.manifest.entry.is_empty() {
+        let bridge = plugin_bridge_path()
+        if !(std.sys.Fs.exists(bridge) ?? false) {
+            std.sys.Stdio.eprintln("sessions-blood: missing plugin bridge at $bridge")
+            return 1
+        }
+        for tok in ["bun", "run", bridge, "--command", plugin.manifest.entry.clone(), cmd_name.clone(), "--"] {
+            let b = std.bytes.Bytes.new()
+            b.push_str(tok)
+            argv.push(move b)
+        }
+    } else if !plugin.manifest.command.is_empty() {
+        for tok in plugin.manifest.command {
+            let b = std.bytes.Bytes.new()
+            b.push_str(tok)
+            argv.push(move b)
+        }
+        for tok in ["--command", cmd_name.clone(), "--"] {
+            let b = std.bytes.Bytes.new()
+            b.push_str(tok)
+            argv.push(move b)
+        }
+    } else {
+        std.sys.Stdio.eprintln("sessions-blood: plugin ${plugin.manifest.name} has no command")
+        return 1
+    }
+    for a in extra_args {
+        let b = std.bytes.Bytes.new()
+        b.push_str(a)
+        argv.push(move b)
+    }
+    let raw = std.sys.RawCommand.new(move argv)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let exit = std.sys.run_raw_inherit(raw, opts) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("sessions-blood: failed to exec plugin command $cmd_name")
+            return 1
+        }
+    }
+    match exit {
+        .Code { code } => code
+        _ => 1
+    }
+}
+
+pub fn format_plugin_list(plugins: [InstalledPlugin], dir: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("plugins: ")
+    out.push_str(dir)
+    out.push_byte('\n')
+    if plugins.len() == 0 {
+        out.push_str("  (none installed)\n")
+        return out.to_str() ?? ""
+    }
+    for p in plugins {
+        out.push_str("  * ")
+        out.push_str(p.manifest.name)
+        if !p.manifest.version.is_empty() {
+            out.push_str(" v")
+            out.push_str(p.manifest.version)
+        }
+        out.push_str(" (")
+        out.push_str(p.dir_path)
+        out.push_str(")\n    tools: ")
+        if p.manifest.tools.is_empty() {
+            out.push_str("none")
+        } else {
+            let ids: Vec<str> = []
+            for t in p.manifest.tools { ids.push(t.id.clone()) }
+            out.push_str(std.text.join(ids, ", "))
+        }
+        out.push_str(" | commands: ")
+        if p.manifest.commands.is_empty() {
+            out.push_str("none")
+        } else {
+            let cnames: Vec<str> = []
+            for c in p.manifest.commands { cnames.push(c.name.clone()) }
+            out.push_str(std.text.join(cnames, ", "))
+        }
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+/// Resolve a custom resume command for a plugin-owned session result (lazy spawn, fail-open).
+pub fn resolve_plugin_resume_command(
+    plugins: [InstalledPlugin],
+    tool_id: str,
+    cwd: str,
+    session_id: str,
+    file_path: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let .Some(idx) = find_plugin_for_tool(plugins, tool_id) else { return .None }
+    let client = PluginClient.spawn(plugins[idx].manifest.command.view_of(), true) catch {
+        PluginError { .. } => return .None
+    }
+    defer PluginClient.close(move client)
+    let cmd = client.build_resume_command(
+        tool_id,
+        PluginResumeTarget {
+            tool: tool_id.clone(),
+            cwd: cwd.clone(),
+            session_id: session_id.clone(),
+            file_path: file_path.clone(),
+        },
+        false,
+    ) catch {
+        PluginError { .. } => return .None
+    }
+    if cmd.is_empty() { .None } else { .Some(move cmd) }
+}

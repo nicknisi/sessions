@@ -1,0 +1,838 @@
+namespace sessions_blood
+
+pub const MAX_SEARCH_RESULTS: u64 = 50
+pub const MAX_GREP_HITS: u64 = 200
+pub const MAX_SEARCH_FILES: u64 = 10
+pub const MAX_SEARCH_COMMANDS: u64 = 5
+pub const USER_HIT_BOOST: f64 = 1.5
+
+pub struct SessionKey {
+    pub tool: str
+    pub session_id: str
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("SESSIONS_HOME") {
+        .Some(h) if !h.is_empty() => move h
+        _ => std.sys.Env.var("HOME") ?? ""
+    }
+}
+
+pub fn index_db_path() -> str needs { std.sys.Env } {
+    let cache = match std.sys.Env.var("SESSIONS_CACHE_DIR") {
+        .Some(d) if !d.is_empty() => move d
+        _ => std.path.join(home_dir(), ".cache/sessions")
+    }
+    std.path.join(cache, "index.db")
+}
+
+pub fn data_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("SESSIONS_DATA_DIR") {
+        .Some(d) if !d.is_empty() => move d
+        _ => std.path.join(home_dir(), ".local/share/sessions")
+    }
+}
+
+pub fn memory_db_path() -> str needs { std.sys.Env } {
+    std.path.join(data_dir(), "memory.db")
+}
+
+pub fn basename_of(path: str) -> str {
+    if path.is_empty() { return "" }
+    let bytes = std.bytes.of_str(path)
+    let v = bytes.view_of()
+    let end = v.len()
+    while end > 0 && v[end - 1] == '/' {
+        end -= 1
+    }
+    if end == 0 { return "/" }
+    let i = end
+    while i > 0 && v[i - 1] != '/' {
+        i -= 1
+    }
+    path[i..end].clone()
+}
+
+priv fn shell_quote(s: str) -> str {
+    let escaped = s.replace("'", "'\\''")
+    "'$escaped'"
+}
+
+priv fn is_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn trailing_uuid(s: str) -> Option<str> {
+    if s.len() < 36 { return .None }
+    let start = s.len() - 36
+    let bytes = std.bytes.of_str(s)
+    let v = bytes.view_of()
+    let i: u64 = 0
+    while i < 36 {
+        let b = v[start + i]
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' { return .None }
+        } else {
+            if !is_hex(b) { return .None }
+        }
+        i += 1
+    }
+    .Some(s[start..s.len()].clone())
+}
+
+pub fn build_resume_command(tool: str, cwd: str, session_id: str, file_path: str) -> str {
+    let cd = "cd ${shell_quote(cwd)}"
+    if tool == "claude" {
+        return "$cd && claude --resume $session_id"
+    }
+    if tool == "opencode" {
+        return "$cd && opencode --session $session_id"
+    }
+    if tool == "pi" {
+        return "$cd && pi --session ${shell_quote(file_path)}"
+    }
+    if tool == "codex" {
+        if trailing_uuid(session_id) is .Some(uid) {
+            return "$cd && codex resume $uid"
+        }
+        return move cd
+    }
+    move cd
+}
+
+pub fn build_fts_query(query: str) -> str {
+    let cleaned = query.replace("'", "").replace("\"", "")
+    let bytes = std.bytes.of_str(cleaned)
+    let v = bytes.view_of()
+    let n = v.len()
+    let terms: Vec<str> = []
+    let i: u64 = 0
+    while i < n {
+        while i < n && (v[i] == ' ' || v[i] == '\t' || v[i] == '\n' || v[i] == '\r') {
+            i += 1
+        }
+        let start = i
+        while i < n && v[i] != ' ' && v[i] != '\t' && v[i] != '\n' && v[i] != '\r' {
+            i += 1
+        }
+        if i > start {
+            let term = cleaned[start..i]
+            terms.push("\"$term\"")
+        }
+    }
+    std.text.join(terms, " OR ")
+}
+
+priv fn escape_like(s: str) -> str {
+    s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let v = bytes.view_of()
+    let end = v.len()
+    while end > 1 && v[end - 1] == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn parse_json_str_array(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.len() < 2 { return move out }
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    if !((cur.kind() ?? .Null) is .Array) { return move out }
+    while (cur.next_elem() ?? .None) is .Some(elem) {
+        let s = elem.as_str() ?? ""
+        if !s.is_empty() {
+            out.push(move s)
+        }
+    }
+    move out
+}
+
+priv fn union_files(touched_json: str, read_json: str) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for f in parse_json_str_array(touched_json) {
+        if seen.insert(f.clone()) { out.push(f.clone()) }
+    }
+    for f in parse_json_str_array(read_json) {
+        if seen.insert(f.clone()) { out.push(f.clone()) }
+    }
+    move out
+}
+
+// ——— Search types ———
+
+@derive(std.Json)
+pub struct SearchSessionsArgs {
+    pub query: Option<str> = .None
+    pub tool: Option<str> = .None
+    pub project: Option<str> = .None
+    pub errored: Option<bool> = .None
+    pub files: Option<Vec<str>> = .None
+    pub limit: Option<u64> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MessageHitOut {
+    pub index: u64
+    pub role: str
+    pub snippet: str
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct FormattedSessionResult {
+    pub session_id: str
+    pub tool: str
+    pub date: str
+    pub created_at: str
+    pub project: str
+    pub title: Option<str>
+    pub snippet: str
+    pub message_count: u64
+    pub files: Vec<str>
+    pub file_count: u64
+    pub commands: Vec<str>
+    pub command_count: u64
+    pub errored: bool
+    pub exists: bool
+    pub file_path: str
+    pub resume_command: str
+    pub branches: u64
+    pub forked_from: str
+    pub message_hits: Vec<MessageHitOut>
+    @std.Json(omit_empty: true)
+    pub repo: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SearchSessionsPayload {
+    pub results: Vec<FormattedSessionResult>
+    pub count: u64
+}
+
+priv struct SessionRow {
+    file_path: str
+    cwd: str
+    tool: str
+    session_id: str
+    date: str
+    created_at: str
+    first_prompt: str
+    custom_title: str
+    message_count: u64
+    files_touched: str
+    files_read: str
+    commands: str
+    errored: bool
+    branches: u64
+    forked_from: str
+    repo: str
+}
+
+priv struct RawMsgHit {
+    rowid: i64
+    msg_index: i64
+    role: str
+    rank: f64
+}
+
+priv struct MsgAgg {
+    best: f64
+    hits: Vec<RawMsgHit>
+}
+
+@derive(Copy)
+priv struct SessionFtsHit {
+    rowid: i64
+    rank: f64
+}
+
+priv struct RankedSession {
+    meta: SessionRow
+    final_rank: f64
+    session_fts_rowid: Option<i64>
+    top_msg_hits: Vec<RawMsgHit>
+}
+
+priv fn insert_top3_hit(mut hits: Vec<RawMsgHit>, move cand: RawMsgHit) {
+    // Keep up to 3 lowest (most negative) ranks in ascending rank order.
+    let i: u64 = 0
+    while i < hits.len() && hits[i].rank <= cand.rank {
+        i += 1
+    }
+    if i >= 3 { return }
+    hits.push(move cand)
+    let j = hits.len() - 1
+    while j > i {
+        let prev = j - 1
+        let a = RawMsgHit {
+            rowid: hits[prev].rowid,
+            msg_index: hits[prev].msg_index,
+            role: hits[prev].role.clone(),
+            rank: hits[prev].rank,
+        }
+        hits[prev] = RawMsgHit {
+            rowid: hits[j].rowid,
+            msg_index: hits[j].msg_index,
+            role: hits[j].role.clone(),
+            rank: hits[j].rank,
+        }
+        hits[j] = move a
+        j -= 1
+    }
+    if hits.len() > 3 { hits = hits.slice(0, 3) }
+}
+
+priv fn read_session_row(st: Stmt) -> SessionRow needs { Sqlite } {
+    let mc = st.col_i64(8)
+    let br = st.col_i64(13)
+    SessionRow {
+        file_path: st.col_str(0),
+        cwd: st.col_str(1),
+        tool: st.col_str(2),
+        session_id: st.col_str(3),
+        date: st.col_str(4),
+        created_at: st.col_str(5),
+        first_prompt: st.col_str(6),
+        custom_title: st.col_str(7),
+        message_count: if mc > 0 { mc.to_u64() } else { 0 },
+        files_touched: st.col_str(9),
+        files_read: st.col_str(10),
+        commands: st.col_str(11),
+        errored: st.col_i64(12) == 1,
+        branches: if br > 0 { br.to_u64() } else { 0 },
+        forked_from: st.col_str(14),
+        repo: st.col_str(15),
+    }
+}
+
+priv fn append_filter_clauses(
+    tool_filter: str,
+    project: str,
+    errored: bool,
+    files: [str],
+    mut clauses: Vec<str>,
+    mut binds: Vec<str>,
+) {
+    if !tool_filter.is_empty() {
+        clauses.push("tool = ?")
+        binds.push(tool_filter.clone())
+    }
+    if !project.is_empty() {
+        let root = trim_trailing_slashes(project)
+        let esc = escape_like(root)
+        clauses.push("(cwd = ? OR cwd LIKE ? || '/%' ESCAPE '\\' OR repo = ? OR repo LIKE ? || '/%' ESCAPE '\\')")
+        binds.push(root.clone())
+        binds.push(esc.clone())
+        binds.push(root)
+        binds.push(esc)
+    }
+    if errored {
+        clauses.push("errored = 1")
+    }
+    for f in files {
+        if f.is_empty() { continue }
+        let esc = escape_like(f)
+        clauses.push("(files_touched LIKE '%' || ? || '%' ESCAPE '\\' OR files_read LIKE '%' || ? || '%' ESCAPE '\\')")
+        binds.push(esc.clone())
+        binds.push(esc)
+    }
+}
+
+priv fn fetch_msg_snippet(db: Db, rowid: i64, fts_query: str) -> str needs { Sqlite } fails { SqlError } {
+    let st = db.prepare(
+        "SELECT snippet(message_fts, 3, '', '', '…', 32) FROM message_fts WHERE rowid = ? AND message_fts MATCH ?",
+    )?
+    defer st.finalize()
+    st.bind_i64(1, rowid)?
+    st.bind_text(2, fts_query)?
+    if st.step()? { return st.col_str(0) }
+    ""
+}
+
+priv fn fetch_session_snippet(db: Db, rowid: i64, fts_query: str) -> str needs { Sqlite } fails { SqlError } {
+    let st = db.prepare(
+        "SELECT snippet(session_fts, -1, '', '', '…', 32) FROM session_fts WHERE rowid = ? AND session_fts MATCH ?",
+    )?
+    defer st.finalize()
+    st.bind_i64(1, rowid)?
+    st.bind_text(2, fts_query)?
+    if st.step()? { return st.col_str(0) }
+    ""
+}
+
+priv fn format_session_row(
+    row: SessionRow,
+    move snippet_opt: Option<str>,
+    move hits: Vec<MessageHitOut>,
+) -> FormattedSessionResult needs { std.sys.Fs } {
+    let all_files = union_files(row.files_touched, row.files_read)
+    let file_count = all_files.len()
+    let files_capped: Vec<str> = []
+    let fi: u64 = 0
+    while fi < all_files.len() && fi < MAX_SEARCH_FILES {
+        files_capped.push(all_files[fi].clone())
+        fi += 1
+    }
+
+    let all_cmds = parse_json_str_array(row.commands)
+    let cmd_count = all_cmds.len()
+    let cmds_capped: Vec<str> = []
+    let ci: u64 = 0
+    while ci < all_cmds.len() && ci < MAX_SEARCH_COMMANDS {
+        cmds_capped.push(all_cmds[ci].clone())
+        ci += 1
+    }
+
+    let fallback_snip = if !row.custom_title.is_empty() { row.custom_title.clone() } else { row.first_prompt.clone() }
+    let snippet = match snippet_opt {
+        .Some(s) if !s.is_empty() => move s
+        _ => move fallback_snip
+    }
+    let title: Option<str> = if row.custom_title.is_empty() { .None } else { .Some(row.custom_title.clone()) }
+    let forked = if row.forked_from.is_empty() { "" } else { basename_of(row.forked_from) }
+    let repo_opt: Option<str> = if row.repo.is_empty() { .None } else { .Some(row.repo.clone()) }
+    let resume = build_resume_command(row.tool, row.cwd, row.session_id, row.file_path)
+    let exists = std.sys.Fs.exists(row.cwd) ?? false
+
+    FormattedSessionResult {
+        session_id: row.session_id.clone(),
+        tool: row.tool.clone(),
+        date: row.date.clone(),
+        created_at: row.created_at.clone(),
+        project: row.cwd.clone(),
+        title,
+        snippet,
+        message_count: row.message_count,
+        files: move files_capped,
+        file_count,
+        commands: move cmds_capped,
+        command_count: cmd_count,
+        errored: row.errored,
+        exists,
+        file_path: row.file_path.clone(),
+        resume_command: move resume,
+        branches: row.branches,
+        forked_from: move forked,
+        message_hits: move hits,
+        repo: repo_opt,
+    }
+}
+
+pub fn search_sessions_with_exclude(db: Db, args: SearchSessionsArgs, exclude: Option<SessionKey>) -> SearchSessionsPayload needs { Sqlite, std.sys.Fs } fails { SqlError } {
+    let raw_limit = args.limit ?? 20
+    let limit = if raw_limit < 1 { 1 } else if raw_limit > MAX_SEARCH_RESULTS { MAX_SEARCH_RESULTS } else { raw_limit }
+    let query = args.query ?? ""
+    let tool_filter = args.tool ?? ""
+    let project = args.project ?? ""
+    let errored = args.errored ?? false
+    let files_vec: Vec<str> = match args.files {
+        .Some(fs) => fs.clone()
+        .None => []
+    }
+
+    let clauses: Vec<str> = []
+    let binds: Vec<str> = []
+    append_filter_clauses(tool_filter, project, errored, files_vec.view_of(), mut clauses, mut binds)
+    if exclude is .Some(ex) {
+        clauses.push("NOT (tool = ? AND session_id = ?)")
+        binds.push(ex.tool.clone())
+        binds.push(ex.session_id.clone())
+    }
+
+    let fts_query = build_fts_query(query)
+    if fts_query.is_empty() {
+        let where_sql = if clauses.is_empty() { "" } else { "WHERE ${std.text.join(clauses, " AND ")}" }
+        let has_files = for f in files_vec {
+            if !f.is_empty() { break true }
+        } else { false }
+        let order_by = if has_files { "created_at DESC" } else { "date DESC" }
+        let sql = "SELECT file_path, cwd, tool, session_id, date, created_at, first_prompt, custom_title, message_count, files_touched, files_read, commands, errored, branches, forked_from, repo FROM sessions $where_sql ORDER BY $order_by LIMIT ?"
+        let st = db.prepare(sql)?
+        defer st.finalize()
+        let bi: i32 = 1
+        for b in binds {
+            st.bind_text(bi, b)?
+            bi += 1
+        }
+        st.bind_i64(bi, limit.to_i64())?
+        let out: Vec<FormattedSessionResult> = []
+        while st.step()? {
+            let row = read_session_row(st)
+            out.push(format_session_row(row, move Option<str>.None, move []))
+        }
+        let count = out.len()
+        return SearchSessionsPayload { results: move out, count }
+    }
+
+    // Phase 1: BM25-only queries (skip snippet() on non-winning rows: ~27x faster!).
+    let session_hits: Map<str, SessionFtsHit> = Map.new()
+    let candidate_paths: Vec<str> = []
+    let seen_paths: Set<str> = Set.new()
+    {
+        let st = db.prepare(
+            "SELECT rowid, file_path, bm25(session_fts, 0.0, 10.0, 6.0, 5.0, 2.0, 0.5) FROM session_fts WHERE session_fts MATCH ?",
+        )?
+        defer st.finalize()
+        st.bind_text(1, fts_query)?
+        while st.step()? {
+            let rid = st.col_i64(0)
+            let fp = st.col_str(1)
+            let rank = st.col_f64(2)
+            let keep = match session_hits.get_view(fp) {
+                .Some(prev) => rank < prev.rank
+                .None => true
+            }
+            if keep {
+                session_hits.insert(fp.clone(), SessionFtsHit { rowid: rid, rank })
+            }
+            if seen_paths.insert(fp.clone()) {
+                candidate_paths.push(move fp)
+            }
+        }
+    }
+
+    let msg_aggs: Map<str, MsgAgg> = Map.new()
+    {
+        let st = db.prepare(
+            "SELECT rowid, file_path, msg_index, role, bm25(message_fts, 0.0, 0.0, 0.0, 1.0) FROM message_fts WHERE message_fts MATCH ?",
+        )?
+        defer st.finalize()
+        st.bind_text(1, fts_query)?
+        while st.step()? {
+            let rid = st.col_i64(0)
+            let fp = st.col_str(1)
+            let msg_idx = st.col_i64(2)
+            let role = st.col_str(3)
+            let raw_rank = st.col_f64(4)
+            let weighted = if role == "user" { raw_rank * USER_HIT_BOOST } else { raw_rank }
+            if seen_paths.insert(fp.clone()) {
+                candidate_paths.push(fp.clone())
+            }
+            let agg = match msg_aggs.remove(fp) {
+                .Some(existing) => move existing
+                .None => MsgAgg { best: 0.0, hits: [] }
+            }
+            if weighted < agg.best { agg.best = weighted }
+            if msg_idx >= 0 {
+                insert_top3_hit(mut agg.hits, RawMsgHit { rowid: rid, msg_index: msg_idx, role: move role, rank: weighted })
+            }
+            msg_aggs.insert(move fp, move agg)
+        }
+    }
+
+    if candidate_paths.is_empty() {
+        return SearchSessionsPayload { results: [], count: 0 }
+    }
+
+    // Fetch filtered metadata for candidate paths in chunks of 400.
+    let ranked: Vec<RankedSession> = []
+    let extra = if clauses.is_empty() { "" } else { "AND ${std.text.join(clauses, " AND ")}" }
+    let chunk_start: u64 = 0
+    while chunk_start < candidate_paths.len() {
+        let chunk_end = chunk_start + 400
+        if chunk_end > candidate_paths.len() { chunk_end = candidate_paths.len() }
+        let chunk_len = chunk_end - chunk_start
+        let qmarks: Vec<str> = Vec.with_capacity(chunk_len)
+        let qi: u64 = 0
+        while qi < chunk_len {
+            qmarks.push("?")
+            qi += 1
+        }
+        let ph = std.text.join(qmarks, ", ")
+        let sql = "SELECT file_path, cwd, tool, session_id, date, created_at, first_prompt, custom_title, message_count, files_touched, files_read, commands, errored, branches, forked_from, repo FROM sessions WHERE file_path IN ($ph) $extra"
+        let st = db.prepare(sql)?
+        defer st.finalize()
+        let bi: i32 = 1
+        let pi = chunk_start
+        while pi < chunk_end {
+            st.bind_text(bi, candidate_paths[pi])?
+            bi += 1
+            pi += 1
+        }
+        for b in binds {
+            st.bind_text(bi, b)?
+            bi += 1
+        }
+        while st.step()? {
+            let meta = read_session_row(st)
+            let srank: f64 = 0.0
+            let s_rid: Option<i64> = .None
+            if session_hits.get_view(meta.file_path) is .Some(sh) {
+                srank = sh.rank
+                s_rid = .Some(sh.rowid)
+            }
+            let mrank: f64 = 0.0
+            let top_hits: Vec<RawMsgHit> = []
+            if msg_aggs.remove(meta.file_path) is .Some(ma) {
+                mrank = ma.best
+                top_hits = move ma.hits
+            }
+            ranked.push(RankedSession {
+                meta: move meta,
+                final_rank: srank + mrank,
+                session_fts_rowid: s_rid,
+                top_msg_hits: move top_hits,
+            })
+        }
+        chunk_start = chunk_end
+    }
+
+    // Sort by final_rank ASC (more negative = better), tiebreak date DESC.
+    ranked.sort_by { a, b =>
+        if a.final_rank < b.final_rank { .Less }
+        else if a.final_rank > b.final_rank { .Greater }
+        else if a.meta.date > b.meta.date { .Less }
+        else if a.meta.date < b.meta.date { .Greater }
+        else { .Equal }
+    }
+
+    // Phase 2: fetch snippets ONLY for the winning top-K sessions.
+    let out: Vec<FormattedSessionResult> = []
+    let idx: u64 = 0
+    while idx < ranked.len() && idx < limit {
+        let entry = ranked[idx]
+        let formatted_hits: Vec<MessageHitOut> = []
+        for mh in entry.top_msg_hits {
+            let snip = fetch_msg_snippet(db, mh.rowid, fts_query) ?? ""
+            formatted_hits.push(MessageHitOut {
+                index: mh.msg_index.to_u64(),
+                role: mh.role.clone(),
+                snippet: move snip,
+            })
+        }
+        let best_snip: Option<str> = if formatted_hits.len() > 0 && !formatted_hits[0].snippet.is_empty() {
+            .Some(formatted_hits[0].snippet.clone())
+        } else if entry.session_fts_rowid is .Some(srid) {
+            let ss = fetch_session_snippet(db, srid, fts_query) ?? ""
+            if ss.is_empty() { .None } else { .Some(move ss) }
+        } else {
+            .None
+        }
+        out.push(format_session_row(entry.meta, move best_snip, move formatted_hits))
+        idx += 1
+    }
+    let count = out.len()
+    SearchSessionsPayload { results: move out, count }
+}
+
+pub fn search_sessions(db: Db, args: SearchSessionsArgs) -> SearchSessionsPayload needs { Sqlite, std.sys.Fs } fails { SqlError } {
+    search_sessions_with_exclude(db, args, .None)?
+}
+
+// ——— Grep types & streaming regex scan ———
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GrepSessionsArgs {
+    pub pattern: str
+    pub regex: Option<bool> = .None
+    pub ignore_case: Option<bool> = .None
+    pub role: Option<str> = .None
+    pub tool: Option<str> = .None
+    pub project: Option<str> = .None
+    pub after: Option<str> = .None
+    pub before: Option<str> = .None
+    pub limit: Option<u64> = .None
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct GrepHitOut {
+    pub tool: str
+    pub project: str
+    pub session_id: str
+    pub file_path: str
+    pub date: str
+    pub role: str
+    pub msg_index: u64
+    pub snippet: str
+    pub resume_command: str
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct GrepSessionsPayload {
+    pub total_hits: u64
+    pub total_sessions: u64
+    pub returned_hits: u64
+    pub truncated: bool
+    pub hits: Vec<GrepHitOut>
+}
+
+priv fn escape_regex_literal(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let v = bytes.view_of()
+    let out = std.bytes.Bytes.with_capacity(v.len() + 8)
+    let i: u64 = 0
+    while i < v.len() {
+        let b = v[i]
+        if b == '.' || b == '*' || b == '+' || b == '?' || b == '^' || b == '$' ||
+           b == '{' || b == '}' || b == '(' || b == ')' || b == '|' || b == '[' ||
+           b == ']' || b == '\\' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn is_ascii_only(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    for b in bytes.view_of() {
+        if b > 0x7fu8 { return false }
+    }
+    true
+}
+
+priv fn extract_match_snippet(text_bytes: [u8], match_lo: u64, match_hi: u64, radius: u64) -> str {
+    let s = std.text.from_utf8_slice(text_bytes) ?? ""
+    if s.is_empty() { return "" }
+    let n = s.len()
+    let raw_start = if match_lo > radius { match_lo - radius } else { 0 }
+    let raw_end = if match_hi + radius < n { match_hi + radius } else { n }
+    let start = s.floor_char_boundary(raw_start)
+    let end = s.floor_char_boundary(raw_end)
+    if end < start { end = start }
+    let core = collapse_ws(s[start..end])
+    let out = std.bytes.Bytes.with_capacity(core.len() + 6)
+    if start > 0 { out.push_str("…") }
+    out.push_str(core)
+    if end < n { out.push_str("…") }
+    out.to_str() ?? core
+}
+
+@derive(Show)
+pub struct GrepError {
+    pub message: str
+}
+
+pub fn grep_sessions(db: Db, args: GrepSessionsArgs, exclude: Option<SessionKey> = .None) -> GrepSessionsPayload needs { Sqlite } fails { GrepError } {
+    if args.pattern.is_empty() {
+        fail GrepError { message: "Empty pattern: pass a non-empty string to search for." }
+    }
+    let is_regex = args.regex ?? false
+    let ignore_case = args.ignore_case ?? true
+    let raw_limit = args.limit ?? 50
+    let limit = if raw_limit > MAX_GREP_HITS { MAX_GREP_HITS } else { raw_limit }
+
+    let body = if is_regex { args.pattern.clone() } else { escape_regex_literal(args.pattern) }
+    let compiled_pattern = if ignore_case { "(?i)$body" } else { move body }
+    let matcher = regex.Matcher.compile(compiled_pattern, regex.CompileOptions {}) catch {
+        _ => fail GrepError { message: "Invalid regex pattern: ${args.pattern}" }
+    }
+    let re_scratch = matcher.scratch()
+
+    let clauses: Vec<str> = ["m.msg_index >= 0"]
+    let binds: Vec<str> = []
+    if args.role is .Some(r) && !r.is_empty() {
+        clauses.push("m.role = ?")
+        binds.push(r.clone())
+    }
+    if args.tool is .Some(t) && !t.is_empty() {
+        clauses.push("s.tool = ?")
+        binds.push(t.clone())
+    }
+    if args.project is .Some(p) && !p.is_empty() {
+        let root = trim_trailing_slashes(p)
+        let esc = escape_like(root)
+        clauses.push("(s.cwd = ? OR s.cwd LIKE ? || '/%' ESCAPE '\\' OR s.repo = ? OR s.repo LIKE ? || '/%' ESCAPE '\\')")
+        binds.push(root.clone())
+        binds.push(esc.clone())
+        binds.push(root)
+        binds.push(esc)
+    }
+    if args.after is .Some(a) && !a.is_empty() {
+        clauses.push("s.date >= ?")
+        binds.push(a.clone())
+    }
+    if args.before is .Some(b) && !b.is_empty() {
+        clauses.push("s.date <= ?")
+        binds.push(b.clone())
+    }
+    if exclude is .Some(ex) {
+        clauses.push("NOT (s.tool = ? AND s.session_id = ?)")
+        binds.push(ex.tool.clone())
+        binds.push(ex.session_id.clone())
+    }
+    if !is_regex && (!ignore_case || is_ascii_only(args.pattern)) {
+        clauses.push("m.text LIKE '%' || ? || '%' ESCAPE '\\'")
+        binds.push(escape_like(args.pattern))
+    }
+
+    let where_sql = std.text.join(clauses, " AND ")
+    let sql = "SELECT m.file_path, m.msg_index, m.role, m.text, s.tool, s.cwd, s.date, s.session_id FROM message_fts m JOIN sessions s ON s.file_path = m.file_path WHERE $where_sql"
+    let st = db.prepare(sql) catch { e => fail GrepError { message: e.message } }
+    defer st.finalize()
+    let bi: i32 = 1
+    for b in binds {
+        st.bind_text(bi, b) catch { e => fail GrepError { message: e.message } }
+        bi += 1
+    }
+
+    let text_buf: Vec<u8> = Vec.filled(65536, 0u8)
+    let total_hits: u64 = 0
+    let sessions_seen: Set<str> = Set.new()
+    let hits: Vec<GrepHitOut> = []
+
+    while (st.step() catch { e => fail GrepError { message: e.message } }) {
+        let n = st.col_bytes_into(3, mut text_buf)
+        if n == 0 { continue }
+        let slice = text_buf.view_of()[0..n]
+        let .Some(span) = matcher.find_bytes_at_scratch(slice, 0, mut re_scratch) else { continue }
+        total_hits += 1
+        let fp = st.col_str(0)
+        let _ = sessions_seen.insert(fp.clone())
+        if hits.len() < limit {
+            let msg_idx = st.col_i64(1)
+            let role = st.col_str(2)
+            let tool = st.col_str(4)
+            let cwd = st.col_str(5)
+            let date = st.col_str(6)
+            let sid = st.col_str(7)
+            let snippet = extract_match_snippet(slice, span.lo, span.hi, 60)
+            let resume = build_resume_command(tool, cwd, sid, fp)
+            hits.push(GrepHitOut {
+                tool: move tool,
+                project: move cwd,
+                session_id: move sid,
+                file_path: move fp,
+                date: move date,
+                role: move role,
+                msg_index: if msg_idx > 0 { msg_idx.to_u64() } else { 0 },
+                snippet: move snippet,
+                resume_command: move resume,
+            })
+        }
+    }
+
+    let returned = hits.len()
+    GrepSessionsPayload {
+        total_hits,
+        total_sessions: sessions_seen.len(),
+        returned_hits: returned,
+        truncated: total_hits > returned,
+        hits: move hits,
+    }
+}
+
+pub fn resolve_session_file(db: Db, session_id: str) -> Option<str> needs { Sqlite } fails { SqlError } {
+    let st = db.prepare("SELECT file_path FROM sessions WHERE session_id = ? ORDER BY mtime DESC LIMIT 1")?
+    defer st.finalize()
+    st.bind_text(1, session_id)?
+    if st.step()? { return .Some(st.col_str(0)) }
+    if trailing_uuid(session_id) is .Some(_) {
+        let st2 = db.prepare("SELECT file_path FROM sessions WHERE session_id LIKE '%' || ? ORDER BY mtime DESC LIMIT 1")?
+        defer st2.finalize()
+        st2.bind_text(1, session_id)?
+        if st2.step()? { return .Some(st2.col_str(0)) }
+    }
+    .None
+}
+
