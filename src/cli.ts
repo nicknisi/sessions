@@ -1,14 +1,14 @@
 import { C, disableColors } from './colors';
-import { type Tool, type CliArgs } from './types';
+import { SESSION_TOOLS, type Tool, type CliArgs } from './types';
 import type { SearchOptions } from './cache';
 import { resolveRepo } from './repo';
 
-const VALID_TOOLS = new Set<string>(['claude', 'codex', 'pi', 'opencode']);
+const VALID_TOOLS = new Set<string>(SESSION_TOOLS);
 
 function usage(): never {
   process.stderr.write(`${C.bold}sessions${C.reset} — find and resume AI coding sessions
 
-Browse sessions from Claude Code, Codex, Pi, and OpenCode with fuzzy search.
+Browse sessions from Claude Code, Codex, Pi, OpenCode, and opt-in Rovo CLI.
 Scoped to the current git repo.
 
 ${C.bold}Usage:${C.reset}
@@ -18,13 +18,13 @@ ${C.bold}Usage:${C.reset}
 
 ${C.bold}Options:${C.reset}
   --here           Scope to current git repo (default: all projects)
-  --tool <name>    Filter: claude, codex, pi, opencode
+  --tool <name>    Filter: claude, codex, pi, opencode, rovo
   --errored        Only sessions that hit an error
   --file <path>    Only sessions that touched or read this path (substring
                    match; repeatable — every path must match). Newest first
                    when no query is given
   --fork           Copy a command that forks the picked session (new session,
-                   same history) instead of resuming it
+                   same history) instead of resuming it (except Rovo CLI)
   --mcp            Start as an MCP server (stdio transport)
   --clear-cache    Remove the search index (rebuilds on next use)
   -v, --version    Print the CLI version
@@ -108,7 +108,7 @@ export function parseArgs(argv: string[]): CliArgs {
       case '--tool':
         i++;
         if (!argv[i] || !VALID_TOOLS.has(argv[i]!)) {
-          die(`--tool requires one of: claude, codex, pi, opencode`);
+          die(`--tool requires one of: claude, codex, pi, opencode, rovo`);
         }
         // SAFETY: VALID_TOOLS.has() above proves argv[i] is a Tool.
         args.toolFilter = argv[i] as Tool;

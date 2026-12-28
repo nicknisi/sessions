@@ -1,9 +1,11 @@
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
+import { stripVTControlCharacters } from 'node:util';
 import { C, toolColor } from './colors';
 import { type Tool } from './types';
 import { getSessionMessages } from './parser';
 import { readSessionLines } from './session-io';
+import { isRovoPath } from './rovo';
 import { isOpencodePath } from './opencode';
 import { getPiSessionsDir, getPiExtraDirs } from './paths';
 
@@ -13,6 +15,7 @@ import { getPiSessionsDir, getPiExtraDirs } from './paths';
  * which session root the path lives under — same roots the scanner indexes.
  */
 function toolFromPath(filePath: string): Tool | null {
+  if (isRovoPath(filePath)) return 'rovo';
   if (isOpencodePath(filePath)) return 'opencode';
   const home = homedir();
   const claudeDir = process.env.SESSIONS_CLAUDE_DIR || join(home, '.claude/projects');
@@ -78,7 +81,12 @@ export function renderPreview(filePath: string): string {
     const isUser = m.role === 'user';
     const label = isUser ? `${C.bold}you ${C.reset}` : `${C.cyan}ai  ${C.reset}`;
     const prefix = m.branch === 'abandoned' ? `${C.dim}⑂${C.reset} ` : ' ';
-    const trimmed = m.text.length > 600 ? m.text.slice(0, 599) + '…' : m.text;
+    // Clean transcript text before wrapping it, leaving the renderer's own colors alone.
+    const text =
+      tool === 'rovo'
+        ? stripVTControlCharacters(m.text).replace(/\p{Cc}/gu, (c) => (c === '\n' || c === '\t' ? c : ''))
+        : m.text;
+    const trimmed = text.length > 600 ? text.slice(0, 599) + '…' : text;
     const rows = wrap(trimmed, bodyWidth);
     for (let i = 0; i < Math.min(rows.length, 12); i++) {
       out.push(`${prefix}${label}${rows[i]}`);

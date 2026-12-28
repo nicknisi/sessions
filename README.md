@@ -16,7 +16,7 @@ Every AI coding session leaves a transcript behind. Claude Code buries them in `
 
 `sessions` builds a full-text search index over all of it and makes that history useful in three ways:
 
-- **Search & resume (CLI)** — fuzzy-find any past session across all four tools, ranked by relevance, and jump back in.
+- **Search & resume (CLI)** — fuzzy-find past sessions across your tools, including [opt-in Rovo CLI](#rovo-cli-opt-in), ranked by relevance, and jump back in.
 - **Agent memory (MCP)** — agents search your history, pull a repo-scoped context primer when you return to a codebase, and answer "what did I do last week?" via bundled skills.
 - **Usage reports** — a token/cost dashboard across tools, models, and projects.
 
@@ -167,7 +167,7 @@ sessions vault inspect <target>  # One archived session by original path or sess
 | `uninstall`                     | Remove plugin, MCP config, and the SessionStart hook from all tools. Durable data in `~/.local/share/sessions` (the memory store and the transcript archive) is preserved                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `cleanup`                       | Full reset: uninstall plugin + clear search index. The transcript archive is untouched — a cleared index rebuilds from the vault                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `--here`                        | Scope to the current git repo (default: all projects)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `--tool <name>`                 | Filter by tool: `claude`, `codex`, `pi`, or `opencode`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `--tool <name>`                 | Filter by tool: `claude`, `codex`, `pi`, `opencode`, or `rovo`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `--errored`                     | Only show sessions that hit an error                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `--fork`                        | Copy a command that forks the picked session (new session, same history) instead of resuming it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `--file <path>`                 | Only sessions that touched or read this path (substring match; repeatable — every path must match). Newest first when no query is given                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
@@ -214,7 +214,7 @@ When you pick a session, `sessions` displays the resume command and copies it to
   (copied to clipboard)
 ```
 
-Each tool resumes directly: `claude --resume <id>`, `codex resume <uuid>`, `pi --session <file>`, `opencode --session <id>`. Pass `--fork` to copy a command that forks the session instead (a new session with the same history, leaving the original untouched): `claude --resume <id> --fork-session`, `codex fork <uuid>`, `pi --fork <file>`, `opencode --session <id> --fork`. To carry a session into a _different_ agent, use [`sessions continue`](#continue-pick-up-where-a-session-left-off).
+Resume a session with `claude --resume <id>`, `codex resume <uuid>`, `pi --session <file>`, `opencode --session <id>`, or `rovo run --restore <id>`. Pass `--fork` to copy a command that forks the session instead (a new session with the same history, leaving the original untouched): `claude --resume <id> --fork-session`, `codex fork <uuid>`, `pi --fork <file>`, `opencode --session <id> --fork`. To carry a session into a _different_ agent, use [`sessions continue`](#continue-pick-up-where-a-session-left-off).
 
 ## Continue: pick up where a session left off
 
@@ -504,6 +504,19 @@ Each session file is parsed to extract:
 - **Timestamps** — first and last timestamps for session duration and date-range queries
 - **Subagent content** — for Claude Code, user messages from subagent sidecar files are folded into the search index
 
+### Rovo CLI (opt-in)
+
+To include [standalone Rovo CLI](https://community.atlassian.com/forums/discussion/3315222/introducing-rovo-cli-beta) sessions in search, set the absolute path to the sessions directory in the environment running `sessions`:
+
+```sh
+export SESSIONS_ROVO_DIR="$HOME/.rovo/sessions"
+sessions --tool rovo
+```
+
+For each UUID directory, Sessions reads `metadata.json` (up to 256 KiB) and `session_context.json` (up to 64 MiB). It indexes the workspace, title, timestamps, user prompts that match the recorded prompt list, and assistant text. It skips system messages, unmatched context, thinking and tool records. As with other indexed sources, the history is available to MCP clients. The [vault](#transcript-vault) saves this filtered conversation by default, never the original snapshot. Set `SESSIONS_ARCHIVE=0` before indexing to skip archival. Unsetting `SESSIONS_ROVO_DIR` removes Rovo results on the next index refresh but leaves existing vault copies on disk.
+
+Search falls back to the vault when the session directory disappears. An invalid or linked replacement is skipped. Restoring needs the original Rovo session. Rovo does not have a `--fork` or interactive `continue --in rovo` integration here. Use `sessions continue <id> --print` or choose another agent with `--in`. Usage reports do not include Rovo.
+
 ### Extra session folders
 
 Tools that run Pi with their own session directory can be indexed too. Set `SESSIONS_PI_EXTRA_DIRS` to a `:`-separated list of folders (like `PATH`); a leading `~` is your home directory and `*` (or `?`) matches within a path segment. For example, to include Riker's coding workers:
@@ -532,7 +545,7 @@ The search index is a disposable cache: it prunes rows when source transcripts v
 
 The **vault** is the durable copy. On every index refresh, each parseable transcript is archived to `~/.local/share/sessions/archive/` (raw bytes, one file per session, latest snapshot per file). This directory is the same durable-data convention that `sessions uninstall` already leaves alone, and it is **on by default** — the point is that archiving happens before anyone remembers to enable it. Set `SESSIONS_ARCHIVE_DIR` to relocate it, or `SESSIONS_ARCHIVE=0` to skip it for a run (the curl one-liner does this, so a one-off wrapped leaves no copy behind).
 
-The vault is also a **discovery source**: a session whose source file is gone is re-indexed from its vault copy under its original path, so search, resume commands, and message reads keep working. OpenCode is the one exception to raw-bytes archiving — its sessions are SQLite rows with no files, so a normalized JSONL export (the same shape the parser reads) is archived instead.
+The vault is also a **discovery source**: a session whose source file is gone is re-indexed from its vault copy under its original path, so search, resume commands, and message reads keep working. OpenCode and opt-in Rovo CLI sessions use normalized JSONL exports. OpenCode stores SQLite rows, and Rovo archives include only the filtered conversation described above.
 
 Inspect the archive:
 
