@@ -396,8 +396,12 @@ pub fn ensure_index_db(mut handle: IndexHandle) -> Result<Db, SqlError> needs { 
 
     let now = now_epoch_ms()
     if handle.last_refresh_ms == 0 || (now - handle.last_refresh_ms) >= INDEX_REFRESH_TTL_MS {
-        let _ = try refresh_index_db(db, true)
-        handle.last_refresh_ms = now_epoch_ms()
+        match try refresh_index_db(db, true) {
+            .Ok(_) => { handle.last_refresh_ms = now_epoch_ms() }
+            .Err(e) => {
+                if handle.last_refresh_ms == 0 { return .Err(e) }
+            }
+        }
     }
     .Ok(db)
 }
@@ -532,6 +536,7 @@ priv fn handle_tool_call(
                             payload.results[i].project,
                             payload.results[i].session_id,
                             payload.results[i].file_path,
+                            false,
                         ) is .Some(rcmd) {
                             payload.results[i].resume_command = move rcmd
                         }
@@ -652,7 +657,7 @@ priv fn handle_tool_call(
             .Ok(d) => d
             .Err(e) => return mcp.Tool.Result.error("index unavailable: ${e.message}")
         }
-        match try run_activity_digest(db, args) {
+        match try run_activity_digest(db, args, plugins, mut index_db) {
             .Ok(payload) => {
                 if payload.total_sessions == 0 {
                     return sentinel_result("No sessions found in that date range.", payload)

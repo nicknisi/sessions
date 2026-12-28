@@ -270,10 +270,13 @@ priv fn path_glob_match_rec(p: [u8], pi: u64, t: [u8], ti: u64) -> bool {
         if pc == '*' {
             if i + 1 < p.len() && p[i + 1] == '*' {
                 let next_i = i + 2
-                if next_i < p.len() && p[next_i] == '/' { next_i += 1 }
+                let had_slash = next_i < p.len() && p[next_i] == '/'
+                if had_slash { next_i += 1 }
                 let k = j
                 while k <= t.len() {
-                    if path_glob_match_rec(p, next_i, t, k) { return true }
+                    // For `**/rest`, `rest` must begin at `j` (zero segments) or immediately after a `/` boundary.
+                    let at_boundary = !had_slash || k == j || (k > 0 && t[k - 1] == '/')
+                    if at_boundary && path_glob_match_rec(p, next_i, t, k) { return true }
                     k += 1
                 }
                 return false

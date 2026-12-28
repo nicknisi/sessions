@@ -682,6 +682,7 @@ pub fn build_usage_report(
     let total_saved: f64 = 0.0
 
     for e in events {
+        if parse_iso_ms(e.timestamp).is_none() { continue }
         let cw1h = e.tokens.cache_write1h ?? 0u64
         let cost = match e.cost_usd {
             .Some(c) => c
@@ -1364,7 +1365,7 @@ pub fn render_report_text(r: UsageReportOut) -> str {
 
     if r.burn is .Some(b) {
         out.push(text_section("Pace"))
-        out.push(text_row("Per active day", fmt_usd_cents(b.daily_mean_usd), 2))
+        out.push(text_row("Per day (elapsed)", fmt_usd_cents(b.daily_mean_usd), 2))
         if b.in_progress {
             out.push(text_row("Projected (day ${b.elapsed_days} of ${b.period_days})", fmt_usd_cents(b.projected_usd), 2))
         }
@@ -1604,6 +1605,7 @@ Usage:
     let prior_vec: Vec<UsageEvent> = []
     let track_prior = prior_from.is_some() && eff_from.is_some()
     for e in gathered.events {
+        if parse_iso_ms(e.timestamp).is_none() { continue }
         if here_proj is .Some(hp) && resolve_report_project(e.project_path) != hp { continue }
         let d = local_ymd_for_iso(e.timestamp, tz)
         let after_from = match eff_from { .Some(f) => d >= f, .None => true }
@@ -1664,17 +1666,21 @@ Usage:
         write_stdout("$json\n")
     } else if want_json {
         let jp = if format == "both" || out_opt.is_none() { std.path.join(out_dir, "usage-report.json") } else { out_dir.clone() }
-        if (try std.sys.write_text(jp, json)) is .Ok(_) {
-            std.sys.Stdio.eprintln("wrote $jp")
+        match try std.sys.write_text(jp, json) {
+            .Ok(_) => std.sys.Stdio.eprintln("wrote $jp")
+            .Err(_) => { std.sys.Stdio.eprintln("error: failed to write $jp"); return 1 }
         }
     }
 
     if want_html {
         let hp = if format == "both" || out_opt.is_none() { std.path.join(out_dir, "report.html") } else { out_dir.clone() }
         let html = render_report_html(report)
-        if (try std.sys.write_text(hp, html)) is .Ok(_) {
-            if !to_stdout { std.sys.Stdio.eprintln("wrote $hp") }
-            if out_opt.is_none() && !to_stdout { open_in_browser(hp) }
+        match try std.sys.write_text(hp, html) {
+            .Ok(_) => {
+                if !to_stdout { std.sys.Stdio.eprintln("wrote $hp") }
+                if out_opt.is_none() && !to_stdout { open_in_browser(hp) }
+            }
+            .Err(_) => { std.sys.Stdio.eprintln("error: failed to write $hp"); return 1 }
         }
     }
 

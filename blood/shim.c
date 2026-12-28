@@ -303,3 +303,17 @@ int32_t sessions_sql_local_parts(int64_t epoch_ms, const char *tz, int32_t *out6
     out6[5] = tm_buf.tm_min;
     return 1;
 }
+
+static int64_t s_embed_fail_until_ms = 0;
+
+int32_t sessions_sql_embed_cooldown_active(int64_t now_ms) {
+    return (s_embed_fail_until_ms > now_ms) ? 1 : 0;
+}
+
+void sessions_sql_embed_mark_failed(int64_t now_ms, int64_t cooldown_ms) {
+    s_embed_fail_until_ms = now_ms + cooldown_ms;
+}
+
+void sessions_sql_embed_clear_cooldown(void) {
+    s_embed_fail_until_ms = 0;
+}

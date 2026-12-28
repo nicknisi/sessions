@@ -44,6 +44,9 @@ pub extern service Sqlite {
     fn f64_to_f32_le(v: f64, @ptr mut dst: [u8]) -> () = "sessions_sql_f64_to_f32_le"
     fn f32_le_to_f64(@ptr src: [u8]) -> f64 = "sessions_sql_f32_le_to_f64"
     fn local_parts(epoch_ms: i64, tz: std.ffi.CStr, @ptr mut out5: [i32]) -> i32 = "sessions_sql_local_parts"
+    fn embed_cooldown_active(now_ms: i64) -> i32 = "sessions_sql_embed_cooldown_active"
+    fn embed_mark_failed(now_ms: i64, cooldown_ms: i64) -> () = "sessions_sql_embed_mark_failed"
+    fn embed_clear_cooldown() -> () = "sessions_sql_embed_clear_cooldown"
 }
 
 @derive(Copy)

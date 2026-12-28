@@ -407,6 +407,7 @@ Options:
             let rw = argv[i]
             if rw != "claude" && rw != "codex" && rw != "pi" { std.sys.Stdio.eprintln("error: --roast-with must be claude|codex|pi"); return 1 }
             roast_with = .Some(rw.clone())
+            roast_mode = .Some(true)
         } else if a == "--stdout" { to_stdout = true }
         else if a == "--offline" { offline = true }
         else if a == "--refresh-pricing" { refresh_pricing = true }
@@ -438,6 +439,7 @@ Options:
     let gathered = gather_all_usage(tool_opt, .Some(from.clone()), false)
     let in_range: Vec<UsageEvent> = []
     for e in gathered.events {
+        if parse_iso_ms(e.timestamp).is_none() { continue }
         let d = local_ymd_for_iso(e.timestamp, tz)
         if d >= from && d <= to { in_range.push(clone_usage_event(e)) }
     }
@@ -470,7 +472,7 @@ Options:
     let content_opt: Option<WrappedContentOut> = .None
     let soy_opt: Option<WrappedSessionOfYearOut> = .None
     if !no_content && !in_range.is_empty() {
-        if compute_wrapped_content(from, to, tool_opt) is .Some((c, soy)) {
+        if compute_wrapped_content(from, to, tool_opt, tz) is .Some((c, soy)) {
             content_opt = .Some(move c)
             soy_opt = move soy
         }

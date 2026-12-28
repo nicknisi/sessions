@@ -283,8 +283,8 @@ priv fn query_date_range(
     move rows
 }
 
-priv fn read_user_messages_preview(file_path: str, mode: str) -> Vec<str> needs { std.sys.Fs } {
-    let .Some(raw) = read_session_bytes(file_path) else { return [] }
+priv fn read_user_messages_preview(file_path: str, mode: str, plugins: [InstalledPlugin], mut index_db: IndexHandle) -> Vec<str> needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(raw) = read_session_any(file_path, plugins, mut index_db) else { return [] }
     let msgs = extract_messages(raw.view_of())
     let users: Vec<str> = []
     for m in msgs {
@@ -307,7 +307,7 @@ priv fn read_user_messages_preview(file_path: str, mode: str) -> Vec<str> needs 
     move out
 }
 
-pub fn run_activity_digest(db: Db, args: ActivityDigestArgs) -> ActivityDigestPayload needs { Sqlite, std.sys.Fs } fails { SqlError } {
+pub fn run_activity_digest(db: Db, args: ActivityDigestArgs, plugins: [InstalledPlugin], mut index_db: IndexHandle) -> ActivityDigestPayload needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } fails { SqlError } {
     let tool_f = (args.tool ?? "").clone()
     let proj_f = args.project ?? ""
     let detail = args.detail ?? "compact"
@@ -388,7 +388,7 @@ pub fn run_activity_digest(db: Db, args: ActivityDigestArgs) -> ActivityDigestPa
                         title: move title,
                         message_count: gr.message_count,
                         file_path: gr.file_path.clone(),
-                        user_messages: read_user_messages_preview(gr.file_path, detail),
+                        user_messages: read_user_messages_preview(gr.file_path, detail, plugins, mut index_db),
                     })
                 }
                 .Some(move dets)

@@ -260,9 +260,14 @@ priv fn is_our_toml_child(h: TomlHeader) -> bool {
 
 priv fn line_is_toml_key(line: str, key: str) -> bool {
     let t = line.trim()
-    if !t.starts_with(key) { return false }
-    let rest = t[key.len()..t.len()].trim()
-    rest.starts_with("=")
+    let variants = [key.clone(), "\"$key\"", "'$key'"]
+    for v in variants {
+        if t.starts_with(v) {
+            let rest = t[v.len()..t.len()].trim()
+            if rest.starts_with("=") { return true }
+        }
+    }
+    false
 }
 
 pub fn merge_codex_config(source: str, command: str) -> Result<(str, bool), str> {
@@ -508,6 +513,32 @@ priv fn claude_settings_path() -> str needs { std.sys.Env } {
     std.path.join(dir, "settings.json")
 }
 
+pub fn is_our_hook_command(cmd: str) -> bool {
+    let t = cmd.trim()
+    if t == HOOK_CMD { return true }
+    if !t.ends_with(" context --hook") { return false }
+    let exe_part = t[0..(t.len() - 15)].trim()
+    let unq = if (exe_part.starts_with("'") && exe_part.ends_with("'") && exe_part.len() >= 2)
+        || (exe_part.starts_with("\"") && exe_part.ends_with("\"") && exe_part.len() >= 2) {
+        exe_part[1..(exe_part.len() - 1)].clone()
+    } else {
+        exe_part.clone()
+    }
+    let bn = basename_of(unq)
+    bn == "sessions" || bn == "sessions-blood"
+}
+
+priv fn resolve_hook_command() -> str needs { Sqlite, std.sys.Env, std.sys.Fs } {
+    if std.sys.which("sessions", std.sys.WhichMode.AllowScripts) is .Some(p) && !p.is_empty() {
+        return HOOK_CMD
+    }
+    let exe = self_executable_path()
+    if exe.is_empty() { return HOOK_CMD }
+    let bn = basename_of(exe)
+    if bn == "sessions" { return HOOK_CMD }
+    "${shell_quote(exe)} context --hook"
+}
+
 priv fn is_our_hook_group(v: std.json.Value) -> bool {
     let .Some(hs) = v.get_view("hooks") else { return false }
     if !hs.is_array() { return false }
@@ -516,24 +547,87 @@ priv fn is_our_hook_group(v: std.json.Value) -> bool {
         if hs.at_view(i) is .Some(h) {
             let t = match h.get_view("type") { .Some(tv) => tv.as_str() ?? "", .None => "" }
             let cmd = match h.get_view("command") { .Some(cv) => cv.as_str() ?? "", .None => "" }
-            if t == "command" && cmd == HOOK_CMD { return true }
+            if t == "command" && is_our_hook_command(cmd) { return true }
         }
         i += 1
     }
     false
 }
 
-pub fn enable_claude_session_hook() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+/// Remove only our matching command entries from a SessionStart hook group,
+/// returning `(removed_any, surviving_group_opt)` so sibling user hooks are preserved.
+pub fn filter_our_hook_group(entry: std.json.Value) -> (bool, Option<std.json.Value>) {
+    if !entry.is_object() {
+        let kept: Option<std.json.Value> = match try std.json.Value.parse(entry.encode()) {
+            .Ok(v) => .Some(move v)
+            .Err(_) => .None
+        }
+        return (false, move kept)
+    }
+    let Ok(gmap) = json_value_map_parse(entry.encode()) else {
+        return (false, .None)
+    }
+    let .Some(hooks_v) = gmap.get_view("hooks") else {
+        let kept: Option<std.json.Value> = match try std.json.Value.parse(entry.encode()) {
+            .Ok(v) => .Some(move v)
+            .Err(_) => .None
+        }
+        return (false, move kept)
+    }
+    if !hooks_v.is_array() {
+        let kept: Option<std.json.Value> = match try std.json.Value.parse(entry.encode()) {
+            .Ok(v) => .Some(move v)
+            .Err(_) => .None
+        }
+        return (false, move kept)
+    }
+    let rem_hooks: Vec<std.json.Value> = []
+    let removed = false
+    let hi: u64 = 0
+    while hi < hooks_v.len() {
+        if hooks_v.at_view(hi) is .Some(h) {
+            let t = match h.get_view("type") { .Some(tv) => tv.as_str() ?? "", .None => "" }
+            let cmd = match h.get_view("command") { .Some(cv) => cv.as_str() ?? "", .None => "" }
+            if t == "command" && is_our_hook_command(cmd) {
+                removed = true
+            } else if (try std.json.Value.parse(h.encode())) is .Ok(hv) {
+                rem_hooks.push(move hv)
+            }
+        }
+        hi += 1
+    }
+    if !removed {
+        let kept: Option<std.json.Value> = match try std.json.Value.parse(entry.encode()) {
+            .Ok(v) => .Some(move v)
+            .Err(_) => .None
+        }
+        return (false, move kept)
+    }
+    if rem_hooks.is_empty() {
+        return (true, .None)
+    }
+    if (try std.json.Value.parse(std.json.encode(rem_hooks))) is .Ok(arr_v) {
+        gmap.insert("hooks", move arr_v)
+    }
+    let updated: Option<std.json.Value> = match try std.json.Value.parse(std.json.encode(gmap)) {
+        .Ok(v) => .Some(move v)
+        .Err(_) => .None
+    }
+    (true, move updated)
+}
+
+/// Returns `"added" | "unchanged" | "failed"`.
+pub fn enable_claude_session_hook() -> str needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let path = claude_settings_path()
     let root: Map<str, std.json.Value> = Map.new()
     if std.sys.Fs.exists(path) ?? false {
         let raw = std.sys.Fs.read_text(path) catch {
-            std.sys.IoError { .. } => return false
-            std.Malformed { .. } => { std.sys.Stdio.eprintln("settings file unparseable, leaving it untouched: $path"); return false }
+            std.sys.IoError { .. } => return "failed"
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("settings file unparseable, leaving it untouched: $path"); return "failed" }
         }
         match json_value_map_parse(raw) {
             .Ok(m) => { root = move m }
-            .Err(_) => { std.sys.Stdio.eprintln("settings file unparseable, leaving it untouched: $path"); return false }
+            .Err(_) => { std.sys.Stdio.eprintln("settings file unparseable, leaving it untouched: $path"); return "failed" }
         }
     }
     let hooks_map: Map<str, std.json.Value> = match root.get_view("hooks") {
@@ -548,13 +642,14 @@ pub fn enable_claude_session_hook() -> bool needs { std.sys.Env, std.sys.Fs, std
         let i: u64 = 0
         while i < ss.len() {
             if ss.at_view(i) is .Some(elem) {
-                if is_our_hook_group(elem) { return false }
+                if is_our_hook_group(elem) { return "unchanged" }
                 if (try std.json.Value.parse(elem.encode())) is .Ok(ev) { existing.push(move ev) }
             }
             i += 1
         }
     }
-    let entry_json = "{\"hooks\":[{\"type\":\"command\",\"command\":\"$HOOK_CMD\",\"timeout\":$HOOK_TIMEOUT_MS}]}"
+    let cmd_str = resolve_hook_command()
+    let entry_json = "{\"hooks\":[{\"type\":\"command\",\"command\":${std.json.encode(cmd_str)},\"timeout\":$HOOK_TIMEOUT_MS}]}"
     if (try std.json.Value.parse(entry_json)) is .Ok(ev) { existing.push(move ev) }
     if (try std.json.Value.parse(std.json.encode(existing))) is .Ok(arr_v) {
         hooks_map.insert("SessionStart", move arr_v)
@@ -563,41 +658,40 @@ pub fn enable_claude_session_hook() -> bool needs { std.sys.Env, std.sys.Fs, std
         root.insert("hooks", move hm_v)
     }
     if (try std.path.parent(path)) is .Ok(par) && !par.is_empty() {
-        let _ = try std.sys.Fs.make_dir_all(par)
+        if (try std.sys.Fs.make_dir_all(par)) is .Err(_) { return "failed" }
     }
     let pretty = std.json.format_pretty(std.json.encode(root)) ?? std.json.encode(root)
-    let _ = try std.sys.write_text(path, "$pretty\n")
-    true
+    match try std.sys.write_text(path, "$pretty\n") {
+        .Ok(_) => "added"
+        .Err(_) => "failed"
+    }
 }
 
-pub fn disable_claude_session_hook() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+/// Returns `"removed" | "unchanged" | "failed"`.
+pub fn disable_claude_session_hook() -> str needs { std.sys.Env, std.sys.Fs } {
     let path = claude_settings_path()
-    if !(std.sys.Fs.exists(path) ?? false) { return false }
-    let raw = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { .. } => return false
-        std.Malformed { .. } => return false
-    }
-    let Ok(root) = json_value_map_parse(raw) else { return false }
-    let .Some(hv) = root.get_view("hooks") else { return false }
-    if !hv.is_object() { return false }
-    let Ok(hooks_map) = json_value_map_parse(hv.encode()) else { return false }
-    let .Some(ss) = hooks_map.get_view("SessionStart") else { return false }
-    if !ss.is_array() { return false }
+    if !(std.sys.Fs.exists(path) ?? false) { return "unchanged" }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = raw_opt else { return "failed" }
+    let Ok(root) = json_value_map_parse(raw) else { return "failed" }
+    let .Some(hv) = root.get_view("hooks") else { return "unchanged" }
+    if !hv.is_object() { return "unchanged" }
+    let Ok(hooks_map) = json_value_map_parse(hv.encode()) else { return "unchanged" }
+    let .Some(ss) = hooks_map.get_view("SessionStart") else { return "unchanged" }
+    if !ss.is_array() { return "unchanged" }
 
     let kept: Vec<std.json.Value> = []
     let removed_any = false
     let i: u64 = 0
     while i < ss.len() {
         if ss.at_view(i) is .Some(elem) {
-            if is_our_hook_group(elem) {
-                removed_any = true
-            } else if (try std.json.Value.parse(elem.encode())) is .Ok(ev) {
-                kept.push(move ev)
-            }
+            let (rem, surv) = filter_our_hook_group(elem)
+            if rem { removed_any = true }
+            if surv is .Some(sv) { kept.push(move sv) }
         }
         i += 1
     }
-    if !removed_any { return false }
+    if !removed_any { return "unchanged" }
     if kept.is_empty() {
         let _ = hooks_map.remove("SessionStart")
     } else if (try std.json.Value.parse(std.json.encode(kept))) is .Ok(arr_v) {
@@ -607,8 +701,10 @@ pub fn disable_claude_session_hook() -> bool needs { std.sys.Env, std.sys.Fs, st
         root.insert("hooks", move hm_v)
     }
     let pretty = std.json.format_pretty(std.json.encode(root)) ?? std.json.encode(root)
-    let _ = try std.sys.write_text(path, "$pretty\n")
-    true
+    match try std.sys.write_text(path, "$pretty\n") {
+        .Ok(_) => "removed"
+        .Err(_) => "failed"
+    }
 }
 
 // ——— Plugin install, Pi skills, setup / uninstall / cleanup (src/setup.ts) ———
@@ -676,8 +772,12 @@ priv fn link_pi_skills_all() -> (u64, u64, Vec<str>) needs { std.sys.Env, std.sy
             std.sys.arg(mut ln, "-s")
             std.sys.arg(mut ln, src)
             std.sys.arg(mut ln, dst)
-            let _: Option<std.sys.Output> = try std.sys.Process.run(ln)
-            linked += 1
+            let ln_out: Option<std.sys.Output> = try std.sys.Process.run(ln)
+            if ln_out is .Some(o) && o.status is .Code(0) {
+                linked += 1
+            } else {
+                refused.push(e.name.clone())
+            }
         }
     }
     (linked, unchanged, move refused)
@@ -806,10 +906,14 @@ pub fn run_setup_cli(argv: [str]) -> u8 needs { Sqlite, std.sys.Env, std.sys.Fs,
     }
 
     if claude_found && hooks_flag {
-        if enable_claude_session_hook() {
+        let hres = enable_claude_session_hook()
+        if hres == "added" {
             std.sys.Stdio.eprintln("  ${c.green}✓${c.reset} SessionStart auto-injection enabled for ${c.dim}Claude Code${c.reset}")
-        } else {
+        } else if hres == "unchanged" {
             std.sys.Stdio.eprintln("  ${c.dim}ℹ${c.reset} SessionStart auto-injection already enabled for ${c.dim}Claude Code${c.reset}")
+        } else {
+            std.sys.Stdio.eprintln("  ${c.red}✗${c.reset} Failed to write SessionStart hook to Claude Code settings.json")
+            return 1
         }
     }
     0
@@ -839,8 +943,12 @@ pub fn run_uninstall_cli() -> u8 needs { Sqlite, std.sys.Env, std.sys.Fs, std.sy
             let _ = run_claude_plugins(["uninstall", "sessions@sessions"])
             let _ = run_claude_plugins(["marketplace", "remove", "sessions"])
             std.sys.Stdio.eprintln("  ${c.green}✓${c.reset} Removed plugin from ${c.dim}Claude Code${c.reset}")
-            if disable_claude_session_hook() {
+            let dres = disable_claude_session_hook()
+            if dres == "removed" {
                 std.sys.Stdio.eprintln("  ${c.green}✓${c.reset} Removed SessionStart auto-injection from ${c.dim}Claude Code${c.reset}")
+            } else if dres == "failed" {
+                std.sys.Stdio.eprintln("  ${c.red}✗${c.reset} Failed to update Claude Code settings.json while removing hook")
+                return 1
             }
         }
         if tool.id == "pi" {

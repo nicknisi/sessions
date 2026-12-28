@@ -88,43 +88,15 @@ pub fn fuse_rrf(lexical: [str], semantic: [str], k: u64) -> Map<str, f64> {
 
 // ——— HTTP via system curl (avoids Blood pre-alpha TLS, honors system trust store) ———
 
-priv fn curl_get(url: str, api_key: str, max_secs: str) -> Option<str> needs { std.sys.Process } {
-    let cmd = std.sys.command("curl")
-    std.sys.arg(mut cmd, "-sSf")
-    std.sys.arg(mut cmd, "--max-time")
-    std.sys.arg(mut cmd, max_secs)
-    if !api_key.is_empty() {
-        std.sys.arg(mut cmd, "-H")
-        std.sys.arg(mut cmd, "Authorization: Bearer $api_key")
-    }
-    std.sys.arg(mut cmd, url)
-    let out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-    match out {
-        .Some(o) => .Some(move o.stdout)
-        .None => .None
-    }
+priv fn curl_escape_cfg_val(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"")
 }
 
-priv fn curl_post_json(url: str, body: str, api_key: str, max_secs: str) -> Option<str> needs { std.sys.Process } {
-    let cmd = std.sys.command("curl")
-    std.sys.arg(mut cmd, "-sSf")
-    std.sys.arg(mut cmd, "--max-time")
-    std.sys.arg(mut cmd, max_secs)
-    std.sys.arg(mut cmd, "-X")
-    std.sys.arg(mut cmd, "POST")
-    std.sys.arg(mut cmd, "-H")
-    std.sys.arg(mut cmd, "Content-Type: application/json")
-    if !api_key.is_empty() {
-        std.sys.arg(mut cmd, "-H")
-        std.sys.arg(mut cmd, "Authorization: Bearer $api_key")
-    }
-    std.sys.arg(mut cmd, "--data-binary")
-    std.sys.arg(mut cmd, "@-")
-    std.sys.arg(mut cmd, url)
+priv fn run_curl_with_stdin(cmd: std.sys.Command, stdin_text: str) -> Option<str> needs { std.sys.Process } {
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
         std.sys.IoError { .. } => return .None
     }
-    if (try child.write_all(std.bytes.of_str(body).view_of())) is .Err(_) {
+    if (try child.write_all(std.bytes.of_str(stdin_text).view_of())) is .Err(_) {
         child.abort()
         return .None
     }
@@ -139,6 +111,52 @@ priv fn curl_post_json(url: str, body: str, api_key: str, max_secs: str) -> Opti
         .Code { code } if code == 0 => .Some(out_buf.to_str() ?? "")
         _ => .None
     }
+}
+
+priv fn curl_get(url: str, api_key: str, max_secs: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-sSf")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, max_secs)
+    if !api_key.is_empty() {
+        std.sys.arg(mut cmd, "-K")
+        std.sys.arg(mut cmd, "-")
+        std.sys.arg(mut cmd, url)
+        return run_curl_with_stdin(cmd, "header = \"Authorization: Bearer ${curl_escape_cfg_val(api_key)}\"\n")
+    }
+    std.sys.arg(mut cmd, url)
+    let out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match out {
+        .Some(o) => .Some(move o.stdout)
+        .None => .None
+    }
+}
+
+priv fn curl_post_json(url: str, body: str, api_key: str, max_secs: str) -> Option<str> needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-sSf")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, max_secs)
+    std.sys.arg(mut cmd, "-X")
+    std.sys.arg(mut cmd, "POST")
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "Content-Type: application/json")
+    if !api_key.is_empty() {
+        let tmp_root = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let body_path = std.path.join(tmp_root, "sessions-embed-body-${now_epoch_ms()}.json")
+        if (try std.sys.write_text(body_path, body)) is .Err(_) { return .None }
+        defer { let _ = try std.sys.Fs.remove(body_path) }
+        std.sys.arg(mut cmd, "-K")
+        std.sys.arg(mut cmd, "-")
+        std.sys.arg(mut cmd, "--data-binary")
+        std.sys.arg(mut cmd, "@$body_path")
+        std.sys.arg(mut cmd, url)
+        return run_curl_with_stdin(cmd, "header = \"Authorization: Bearer ${curl_escape_cfg_val(api_key)}\"\n")
+    }
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, "@-")
+    std.sys.arg(mut cmd, url)
+    run_curl_with_stdin(cmd, body)
 }
 
 priv fn model_name_matches(listed: str, want: str) -> bool {
@@ -256,7 +274,7 @@ priv fn parse_vec_array(arr: std.json.Value) -> Option<Vec<f64>> {
     .Some(move out)
 }
 
-pub fn embed_texts(cfg: EmbedderConfig, texts: [str], timeout_secs: str) -> Option<Vec<Vec<f64>>> needs { std.sys.Process } {
+pub fn embed_texts(cfg: EmbedderConfig, texts: [str], timeout_secs: str) -> Option<Vec<Vec<f64>>> needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let inputs: Vec<str> = []
     for t in texts { inputs.push(t.clone()) }
     if inputs.is_empty() { return .Some([]) }
@@ -356,7 +374,7 @@ priv struct EmbedCand {
 
 /// Embed any sessions missing/stale in `session_vectors` when an embedder is available.
 /// Fail-open: silently no-ops when no embedder is configured/running.
-pub fn embed_missing_vectors(db: Db) needs { Sqlite, std.sys.Env, std.sys.Process } {
+pub fn embed_missing_vectors(db: Db) needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let .Some(cfg) = detect_embedder() else { return }
     let stale: Vec<EmbedCand> = []
     if (try db.prepare("""

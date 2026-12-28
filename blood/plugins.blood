@@ -697,6 +697,7 @@ pub fn resolve_plugin_resume_command(
     cwd: str,
     session_id: str,
     file_path: str,
+    fork: bool,
 ) -> Option<str> needs { std.sys.Env, std.sys.Process } {
     let .Some(idx) = find_plugin_for_tool(plugins, tool_id) else { return .None }
     let client = PluginClient.spawn(plugins[idx].manifest.command.view_of(), true) catch {
@@ -711,7 +712,7 @@ pub fn resolve_plugin_resume_command(
             session_id: session_id.clone(),
             file_path: file_path.clone(),
         },
-        false,
+        fork,
     ) catch {
         PluginError { .. } => return .None
     }

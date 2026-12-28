@@ -107,14 +107,11 @@ pub fn archive_file_to_vault(
     let tool_dir = std.path.join(dir, tool)
     let _ = try std.sys.Fs.make_dir_all(tool_dir)
     let vp = std.path.join(tool_dir, encode_vault_filename(orig_path))
-    if tool == "opencode" {
-        let copy_vec: Vec<u8> = Vec.with_capacity(raw_bytes.len())
-        for b in raw_bytes { copy_vec.push(b) }
-        if (try std.sys.Fs.write(vp, copy_vec)) is .Err(_) { return false }
-    } else {
-        let src_bytes = std.sys.Fs.read(orig_path) catch { std.sys.IoError { .. } => return false }
-        if (try std.sys.Fs.write(vp, src_bytes)) is .Err(_) { return false }
-    }
+    // Always archive the validated `raw_bytes` supplied by the caller so a corrupt
+    // live file recovered from the vault never overwrites its own good archive copy.
+    let copy_vec: Vec<u8> = Vec.with_capacity(raw_bytes.len())
+    for b in raw_bytes { copy_vec.push(b) }
+    if (try std.sys.Fs.write(vp, copy_vec)) is .Err(_) { return false }
     if tool == "claude" {
         copy_subagent_dir(subagents_dir_for(orig_path), subagents_dir_for(vp))
     }
@@ -219,8 +216,10 @@ pub fn vault_inspect_report(dir: str, target: str) -> (str, bool) needs { Sqlite
         "live + archived"
     } else if archived {
         "archived (source gone)"
-    } else {
+    } else if live {
         "source only (vault copy missing)"
+    } else {
+        "missing (source and vault copy both gone)"
     }
     let text = std.text.join([
         "path:       $matched_path",
@@ -271,4 +270,14 @@ Usage:
     }
     std.sys.Stdio.eprintln("error: unknown vault subcommand: $sub (expected status or inspect)")
     1
+}
+
+pub fn vault_archiving_enabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("SESSIONS_ARCHIVE") {
+        .Some(v) => {
+            let lo = ascii_lower(v.trim())
+            lo != "0" && lo != "false" && lo != "no" && lo != "off"
+        }
+        .None => true
+    }
 }

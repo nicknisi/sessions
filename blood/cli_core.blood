@@ -320,7 +320,7 @@ pub fn format_lineage_text(r: FormattedSessionResult) -> str {
 priv fn select_with_fzf(lines: [str]) -> Option<str> needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let .Some(fzf_bin) = std.sys.which("fzf", std.sys.WhichMode.AllowScripts) else { return .None }
     let exe = self_executable_path()
-    let preview_cmd = "$exe --preview {1}"
+    let preview_cmd = "${shell_quote(exe)} --preview {1}"
     let cmd = std.sys.command(fzf_bin)
     for a in [
         "--exact",
@@ -587,7 +587,7 @@ pub fn run_interactive_picker(
     std.sys.Stdio.eprintln("")
 
     let resume_cmd = if !is_valid_builtin_tool(tool) {
-        resolve_plugin_resume_command(plugins, tool, full_path, sid, fp)
+        resolve_plugin_resume_command(plugins, tool, full_path, sid, fp, fork)
             ?? build_resume_command_fork(tool, full_path, sid, fp, fork)
     } else {
         build_resume_command_fork(tool, full_path, sid, fp, fork)
@@ -1026,7 +1026,10 @@ Options:
     let approx_tokens = (brief.markdown.len() + 2) / 4
     std.sys.Stdio.eprintln("${c.dim}continuing ${brief.tool} session in $target_tool · ${brief.launch_dir} · $summary · ~$approx_tokens tokens${c.reset}")
 
-    let _ = process_chdir(brief.launch_dir)
+    if !process_chdir(brief.launch_dir) {
+        std.sys.Stdio.eprintln("error: could not change directory to ${brief.launch_dir}")
+        return 1
+    }
     let raw_argv: Vec<std.bytes.Bytes> = []
     for tok in launch_args {
         let b = std.bytes.Bytes.new()

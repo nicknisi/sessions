@@ -475,7 +475,31 @@ pub fn refresh_index_db(db: Db, include_plugins: bool) -> IndexResult needs { Sq
         pi += 1
     }
 
-    // 4. Filter to changed / new entries and track live paths for pruning.
+    // 4. Merge vault-only sessions into discovery before filtering `changed`, so
+    // rebuilding from scratch (e.g. after `--clear-cache`) restores archived sessions.
+    let adir = archive_dir()
+    let vault_enabled = vault_archiving_enabled()
+    let disc_manifest = load_vault_manifest(adir)
+    let vault_paths: Set<str> = Set.new()
+    let live_seen: Set<str> = Set.new()
+    for d in discovered { let _ = live_seen.insert(d.path.clone()) }
+    for vp_key in disc_manifest.keys_view() {
+        if disc_manifest.get_view(vp_key) is .Some(ve) && (std.sys.Fs.exists(ve.vault_path) ?? false) {
+            let _ = vault_paths.insert(vp_key.clone())
+            if !live_seen.contains(vp_key) {
+                discovered.push(DiscoveredFile {
+                    path: vp_key.clone(),
+                    tool: ve.tool.clone(),
+                    mtime_ms: ve.mtime,
+                    size: ve.size,
+                    is_plugin: false,
+                    plugin_idx: 0,
+                })
+            }
+        }
+    }
+
+    // Filter to changed / new entries and track live+vault paths for pruning.
     let live_paths: Set<str> = Set.new()
     let changed: Vec<DiscoveredFile> = []
     for d in discovered {
@@ -496,16 +520,6 @@ pub fn refresh_index_db(db: Db, include_plugins: bool) -> IndexResult needs { Sq
         })
     }
 
-    // Determine pruned paths (preserving OpenCode, vault-archived, and failed plugin sessions).
-    let adir = archive_dir()
-    let vault_manifest = load_vault_manifest(adir)
-    let vault_dirty = false
-    let vault_paths: Set<str> = Set.new()
-    for vp_key in vault_manifest.keys_view() {
-        if vault_manifest.get_view(vp_key) is .Some(ve) && (std.sys.Fs.exists(ve.vault_path) ?? false) {
-            let _ = vault_paths.insert(vp_key.clone())
-        }
-    }
     let to_prune: Vec<str> = []
     for fp in existing.keys_view() {
         if live_paths.contains(fp) || vault_paths.contains(fp) { continue }
@@ -518,6 +532,8 @@ pub fn refresh_index_db(db: Db, include_plugins: bool) -> IndexResult needs { Sq
 
     let total = discovered.len()
     if changed.is_empty() && to_prune.is_empty() {
+        // Still catch up missing vectors if the embedder recovered since the last run.
+        embed_missing_vectors(db)
         return IndexResult { total, updated: 0, pruned: 0 }
     }
 
@@ -611,6 +627,8 @@ pub fn refresh_index_db(db: Db, include_plugins: bool) -> IndexResult needs { Sq
     let updated: u64 = 0
     db.exec("BEGIN IMMEDIATE")?
     errdefer { let _ = try db.exec("ROLLBACK") }
+    let vault_manifest = if vault_enabled { load_vault_manifest(adir) } else { Map.new() }
+    let vault_dirty = false
 
     if !to_prune.is_empty() {
         batch_prune_sessions(db, to_prune.view_of())?
@@ -632,7 +650,7 @@ pub fn refresh_index_db(db: Db, include_plugins: bool) -> IndexResult needs { Sq
         // If live transcript is empty/unusable, try the vault archive before discarding.
         let use_raw: Option<Vec<u8>> = match raw_opt {
             .Some(b) if !b.is_empty() => .Some(move b)
-            _ => if !ch.is_plugin && ch.tool != "opencode" { read_session_from_vault(ch.path) } else { .None }
+            _ => if !ch.is_plugin { read_session_from_vault(ch.path) } else { .None }
         }
         let usable = false
         if use_raw is .Some(raw_live) && !raw_live.is_empty() {
@@ -787,7 +805,7 @@ pub fn refresh_index_db(db: Db, include_plugins: bool) -> IndexResult needs { Sq
                         let _ = st_ins_mcjk.step()?
                     }
                 }
-                if !ch.is_plugin {
+                if !ch.is_plugin && vault_enabled {
                     if archive_file_to_vault(ch.path, ch.tool, ex.cwd, sid, ch.mtime_ms, ch.size, raw_final.view_of(), mut vault_manifest, adir) {
                         vault_dirty = true
                     }
@@ -807,10 +825,10 @@ pub fn refresh_index_db(db: Db, include_plugins: bool) -> IndexResult needs { Sq
         }
     }
 
-    db.exec("COMMIT")?
-    if vault_dirty {
+    if vault_dirty && vault_enabled {
         save_vault_manifest(adir, vault_manifest)
     }
+    db.exec("COMMIT")?
     embed_missing_vectors(db)
     IndexResult { total, updated, pruned: to_prune.len() }
 }

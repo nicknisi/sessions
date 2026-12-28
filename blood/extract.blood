@@ -588,3 +588,23 @@ pub fn main_checkout_of(cwd: str) -> str needs { std.sys.Fs } {
         dir = move parent
     }
 }
+
+/// Return the repository container root for `cwd`: for a linked worktree returns
+/// the main checkout (or bare container), and for an ordinary checkout returns the
+/// directory containing `.git`. Returns "" if not inside a git repo.
+pub fn git_repo_root_of(cwd: str) -> str needs { std.sys.Fs } {
+    let linked = main_checkout_of(cwd)
+    if !linked.is_empty() { return move linked }
+    if !(std.sys.Fs.exists(cwd) ?? false) { return "" }
+    let dir = trim_trailing_slashes(cwd)
+    loop {
+        let dot_git = std.path.join(dir, ".git")
+        if (try std.sys.Fs.lstat(dot_git)) is .Ok(st) {
+            if st.kind is .Dir { return move dir }
+            return ""
+        }
+        let parent = std.path.parent(dir) ?? ""
+        if parent.is_empty() || parent == dir { return "" }
+        dir = move parent
+    }
+}

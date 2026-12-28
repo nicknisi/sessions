@@ -9,7 +9,9 @@ pub fn json_for_script_tag(json_str: str) -> str {
 }
 
 /// Self-contained interactive HTML usage report dashboard (zero external requests,
-/// dark/light toggle, 6 OKLCH accents, SVG charts, breakdowns, and 1200x630 PNG share card).
+/// dark/light toggle, 6 OKLCH accents, 52-week heatmap, daily spend, stacked weekly
+/// model-mix chart, hour/weekday charts, tool/provider/model/project/subagent/session
+/// tables, and 1200x630 PNG share card).
 pub fn render_report_html(report: UsageReportOut) -> str {
     let data_json = json_for_script_tag(std.json.encode(report))
     let title = "AI Usage Report - ${html_escape(report.period.from)} to ${html_escape(report.period.to)}"
@@ -34,14 +36,14 @@ button:hover{border-color:var(--accent)}button.primary{background:var(--accent);
 .kpi .val{font-size:34px;font-weight:800;letter-spacing:-.02em;margin-top:4px;font-variant-numeric:tabular-nums}
 .kpi .val.hi{color:var(--accent)}.kpi .sub{font-size:12px;color:var(--muted);margin-top:4px;font-family:var(--mono)}
 .card{background:var(--panel);border:1px solid var(--rule);border-radius:14px;padding:20px 22px;margin-bottom:18px}
-.card h2{margin:0 0 14px;font-size:14px;font-family:var(--mono);text-transform:uppercase;letter-spacing:.08em;color:var(--muted);display:flex;justify-content:space-between;align-items:center}
+.card h2{margin:0 0 14px;font-size:14px;font-family:var(--mono);text-transform:uppercase;letter-spacing:.08em;color:var(--muted);display:flex;justify-content:space-between;align-items:center;gap:8px}
 .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:18px}
 table{width:100%;border-collapse:collapse;font-size:13px}
 th,td{padding:8px 6px;border-bottom:1px solid var(--rule);text-align:left}
 th{font-family:var(--mono);font-size:11px;text-transform:uppercase;color:var(--muted);font-weight:600}
 td.num,th.num{text-align:right;font-family:var(--mono);font-variant-numeric:tabular-nums}
-.barwrap{height:7px;background:var(--rule);border-radius:4px;overflow:hidden;margin-top:4px}
-.bar{height:100%;background:var(--accent);border-radius:4px}
+.legend{display:flex;flex-wrap:wrap;gap:12px;margin-top:10px;font-family:var(--mono);font-size:11px;color:var(--muted)}
+.leg-item{display:flex;align-items:center;gap:6px}.swatch{width:10px;height:10px;border-radius:2px;display:inline-block}
 .warn{background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.4);color:var(--ink);padding:12px 16px;border-radius:10px;margin-bottom:18px;font-size:13px}
 svg{width:100%;height:auto;display:block}
 canvas{width:100%;max-width:760px;height:auto;border-radius:12px;border:1px solid var(--rule);display:block;margin-bottom:12px}
@@ -58,18 +60,24 @@ footer{margin-top:36px;padding-top:16px;border-top:1px solid var(--rule);display
 <div id="warn-host"></div>
 <div class="hero" id="hero"></div>
 <div id="burn-host"></div>
+<div class="card"><h2><span>Activity Calendar Heatmap</span><span id="heat-sub"></span></h2><div id="heat-chart"></div></div>
 <div class="card"><h2><span>Daily Spend &amp; Volume</span><span id="daily-sub"></span></h2><div id="daily-chart"></div></div>
+<div class="card" id="mix-card" style="display:none"><h2><span>Weekly Model Mix</span><span id="mix-sub"></span></h2><div id="mix-chart"></div><div class="legend" id="mix-legend"></div></div>
 <div class="grid2">
   <div class="card"><h2><span>Activity by Local Hour</span><span id="hour-sub"></span></h2><div id="hour-chart"></div></div>
   <div class="card"><h2><span>Activity by Weekday</span><span id="wd-sub"></span></h2><div id="wd-chart"></div></div>
 </div>
 <div class="grid2">
   <div class="card"><h2><span>By Tool</span></h2><div id="tool-tbl"></div></div>
-  <div class="card"><h2><span>By Model</span></h2><div id="model-tbl"></div></div>
+  <div class="card"><h2><span>By Provider</span></h2><div id="prov-tbl"></div></div>
 </div>
 <div class="grid2">
+  <div class="card"><h2><span>By Model</span></h2><div id="model-tbl"></div></div>
   <div class="card"><h2><span>By Project</span></h2><div id="proj-tbl"></div></div>
-  <div class="card"><h2><span>Prompt Cache &amp; Subagents</span></h2><div id="cache-box"></div></div>
+</div>
+<div class="grid2">
+  <div class="card"><h2><span>Prompt Cache &amp; Session Distribution</span></h2><div id="cache-box"></div></div>
+  <div class="card" id="sub-card"><h2><span>Subagents</span><span id="sub-sub"></span></h2><div id="sub-tbl"></div></div>
 </div>
 <div class="card"><h2><span>Most Expensive Sessions</span><span id="sess-sub"></span></h2><div id="sess-tbl"></div></div>
 <div class="card" id="share"><h2><span>Shareable Card (1200x630)</span></h2>
@@ -90,7 +98,9 @@ footer{margin-top:36px;padding-top:16px;border-top:1px solid var(--rule);display
     ['cyan','oklch(80% 0.14 200)'],['cobalt','oklch(70% 0.17 262)'],
     ['tangerine','oklch(76% 0.18 50)'],['red','oklch(68% 0.21 25)']
   ];
+  const SERIES_COLORS = ['#e879f9','#38bdf8','#34d399','#fbbf24','#fb7185','#a78bfa','#94a3b8'];
   let ai = 0;
+  const ns = 'http://www.w3.org/2000/svg';
   const fmtUSD = n => '$' + Number(n||0).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
   const fmtTok = n => n>=1e9?(n/1e9).toFixed(2)+'B':n>=1e6?(n/1e6).toFixed(1)+'M':n>=1e3?(n/1e3).toFixed(1)+'K':String(n||0);
   const fmtInt = n => Number(n||0).toLocaleString('en-US');
@@ -107,13 +117,12 @@ footer{margin-top:36px;padding-top:16px;border-top:1px solid var(--rule);display
   }
 
   const hero = document.getElementById('hero');
-  const kpis = [
+  [
     ['Total Spend', fmtUSD(R.summary.totalCostUSD), true, R.summary.activeDays + ' active days · streak ' + R.summary.currentStreakDays + 'd (max ' + R.summary.longestStreakDays + 'd)'],
     ['Tokens Processed', fmtTok(R.summary.totalTokens), false, fmtInt(R.summary.sessions) + ' sessions · ' + fmtInt(R.summary.messages) + ' messages'],
     ['Cache Hit Rate', fmtPct(R.cache.hitRate), false, 'saved ' + fmtUSD(R.cache.savedUSD) + ' (' + fmtTok(R.cache.cacheReadTokens) + ' read)'],
     ['Top Model', R.summary.favoriteModel.label, false, 'peak hour ' + hrLbl(R.summary.peakHourLocal) + ' · subagents ' + fmtPct(R.subagents.shareOfCost)]
-  ];
-  kpis.forEach(([l,v,hi,sub]) => {
+  ].forEach(([l,v,hi,sub]) => {
     const k = el('div','kpi');
     k.appendChild(el('div','lbl',l));
     k.appendChild(el('div','val'+(hi?' hi':''),v));
@@ -127,7 +136,7 @@ footer{margin-top:36px;padding-top:16px;border-top:1px solid var(--rule);display
     const h2 = el('h2'); h2.appendChild(el('span','','Pace & Comparison')); card.appendChild(h2);
     const p = el('div','sub');
     p.style.fontFamily='var(--mono)'; p.style.fontSize='13px';
-    let s = 'Daily mean: ' + fmtUSD(b.dailyMeanUSD);
+    let s = 'Daily mean (elapsed): ' + fmtUSD(b.dailyMeanUSD);
     if (b.inProgress) s += ' · Projected (' + b.elapsedDays + '/' + b.periodDays + 'd): ' + fmtUSD(b.projectedUSD);
     if (b.priorPeriodUSD !== null && b.priorPeriodUSD !== undefined) {
       const ch = b.changePct !== null && b.changePct !== undefined ? ' (' + (b.changePct>=0?'+':'') + Math.round(b.changePct*100) + '%)' : '';
@@ -138,8 +147,54 @@ footer{margin-top:36px;padding-top:16px;border-top:1px solid var(--rule);display
     document.getElementById('burn-host').appendChild(card);
   }
 
+  // 52-week GitHub-style calendar heatmap
+  (function renderHeatmap() {
+    const byDate = new Map();
+    let maxCost = 0;
+    (R.daily || []).forEach(d => { byDate.set(d.date, d); if (d.costUSD > maxCost) maxCost = d.costUSD; });
+    const endDate = new Date((R.period.to || new Date().toISOString().slice(0,10)) + 'T12:00:00Z');
+    const weeks = 53, cell = 13, gap = 3, step = cell + gap;
+    const endSun = new Date(endDate.getTime() + (6 - endDate.getUTCDay()) * 86400000);
+    const startSun = new Date(endSun.getTime() - (weeks * 7 - 1) * 86400000);
+    const W = weeks * step + 28, H = 7 * step + 18;
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+    ['Mon','Wed','Fri'].forEach((lbl, idx) => {
+      const tx = document.createElementNS(ns, 'text');
+      tx.setAttribute('x', '0'); tx.setAttribute('y', String((idx*2+1)*step + 11));
+      tx.setAttribute('fill', 'var(--muted)'); tx.setAttribute('font-size', '9'); tx.setAttribute('font-family', 'var(--mono)');
+      tx.textContent = lbl; svg.appendChild(tx);
+    });
+    for (let w = 0; w < weeks; w++) {
+      for (let d = 0; d < 7; d++) {
+        const dt = new Date(startSun.getTime() + (w * 7 + d) * 86400000);
+        const ymd = dt.toISOString().slice(0, 10);
+        const entry = byDate.get(ymd);
+        const rect = document.createElementNS(ns, 'rect');
+        rect.setAttribute('x', String(26 + w * step));
+        rect.setAttribute('y', String(d * step + 2));
+        rect.setAttribute('width', String(cell));
+        rect.setAttribute('height', String(cell));
+        rect.setAttribute('rx', '2');
+        if (entry && entry.costUSD > 0 && maxCost > 0) {
+          const op = Math.max(0.22, Math.min(1, Math.sqrt(entry.costUSD / maxCost)));
+          rect.setAttribute('fill', 'var(--accent)');
+          rect.setAttribute('fill-opacity', op.toFixed(2));
+        } else {
+          rect.setAttribute('fill', 'var(--rule)');
+          rect.setAttribute('fill-opacity', '0.55');
+        }
+        const tt = document.createElementNS(ns, 'title');
+        tt.textContent = entry ? (ymd + ': ' + fmtUSD(entry.costUSD) + ' · ' + fmtTok(entry.tokens)) : (ymd + ': no activity');
+        rect.appendChild(tt);
+        svg.appendChild(rect);
+      }
+    }
+    document.getElementById('heat-sub').textContent = R.summary.activeDays + ' active days';
+    document.getElementById('heat-chart').appendChild(svg);
+  })();
+
   function barSvg(items, valFn, lblFn, height) {
-    const ns = 'http://www.w3.org/2000/svg';
     const W = 800, H = height || 150, padB = 22, maxV = Math.max(1e-9, ...items.map(valFn));
     const svg = document.createElementNS(ns,'svg');
     svg.setAttribute('viewBox', '0 0 '+W+' '+H);
@@ -166,6 +221,49 @@ footer{margin-top:36px;padding-top:16px;border-top:1px solid var(--rule);display
   if (R.daily.length) {
     document.getElementById('daily-chart').appendChild(barSvg(R.daily, d => d.costUSD, d => d.date + ': ' + fmtUSD(d.costUSD) + ' (' + fmtTok(d.tokens) + ')', 160));
   }
+
+  // Stacked weekly model-mix chart
+  if (R.modelWeekly && R.modelWeekly.length && R.modelOrder && R.modelOrder.length) {
+    document.getElementById('mix-card').style.display = 'block';
+    document.getElementById('mix-sub').textContent = R.modelWeekly.length + ' weeks';
+    const topModels = R.modelOrder.slice(0, 6);
+    const W = 800, H = 160, padB = 20;
+    const maxW = Math.max(1e-9, ...R.modelWeekly.map(w => w.totalUSD || 0));
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+    const step = W / Math.max(1, R.modelWeekly.length);
+    R.modelWeekly.forEach((wk, wi) => {
+      let yCur = H - padB;
+      const bm = wk.byModel || {};
+      let other = 0;
+      Object.keys(bm).forEach(m => { if (!topModels.includes(m)) other += bm[m] || 0; });
+      const segs = topModels.map((m, ci) => [m, bm[m] || 0, SERIES_COLORS[ci % SERIES_COLORS.length]]);
+      if (other > 0) segs.push(['other', other, SERIES_COLORS[6]]);
+      segs.forEach(([m, v, col]) => {
+        if (v <= 0) return;
+        const bh = (v / maxW) * (H - padB - 10);
+        yCur -= bh;
+        const rect = document.createElementNS(ns, 'rect');
+        rect.setAttribute('x', (wi * step + 1).toFixed(1));
+        rect.setAttribute('y', yCur.toFixed(1));
+        rect.setAttribute('width', Math.max(2, step - 2).toFixed(1));
+        rect.setAttribute('height', Math.max(1, bh).toFixed(1));
+        rect.setAttribute('fill', col);
+        const tt = document.createElementNS(ns, 'title');
+        tt.textContent = 'Week ending ' + wk.weekEnding + ' · ' + m + ': ' + fmtUSD(v);
+        rect.appendChild(tt);
+        svg.appendChild(rect);
+      });
+    });
+    document.getElementById('mix-chart').appendChild(svg);
+    const leg = document.getElementById('mix-legend');
+    topModels.forEach((m, ci) => {
+      const it = el('span','leg-item');
+      const sw = el('span','swatch'); sw.style.background = SERIES_COLORS[ci % SERIES_COLORS.length];
+      it.appendChild(sw); it.appendChild(document.createTextNode(m)); leg.appendChild(it);
+    });
+  }
+
   const hrs = (R.insights.hourCounts||[]).map((c,i)=>({i,c}));
   document.getElementById('hour-sub').textContent = 'peak ' + hrLbl(R.summary.peakHourLocal);
   document.getElementById('hour-chart').appendChild(barSvg(hrs, x => x.c, x => hrLbl(x.i) + ': ' + fmtInt(x.c) + ' msgs', 120));
@@ -189,18 +287,27 @@ footer{margin-top:36px;padding-top:16px;border-top:1px solid var(--rule);display
 
   renderTable('tool-tbl', [['Tool',false],['Spend',true],['Tokens',true],['Sessions',true]],
     R.byTool.map(t => [t.label, fmtUSD(t.costUSD), fmtTok(t.tokens), fmtInt(t.sessions)]));
+  renderTable('prov-tbl', [['Provider',false],['Spend',true],['Tokens',true]],
+    R.byProvider.map(p => [p.label, fmtUSD(p.costUSD), fmtTok(p.tokens)]));
   renderTable('model-tbl', [['Model',false],['Spend',true],['Tokens',true],['Msgs',true]],
     R.byModel.slice(0,10).map(m => [m.label, fmtUSD(m.costUSD), fmtTok(m.tokens), fmtInt(m.messages)]));
   renderTable('proj-tbl', [['Project',false],['Spend',true],['Tokens',true],['Sessions',true]],
     R.byProject.slice(0,10).map(p => [p.label, fmtUSD(p.costUSD), fmtTok(p.tokens), fmtInt(p.sessions)]));
 
-  const cb = document.getElementById('cache-box');
   renderTable('cache-box', [['Metric',false],['Value',true]], [
     ['Cache read / write', fmtTok(R.cache.cacheReadTokens) + ' / ' + fmtTok(R.cache.cacheWriteTokens)],
     ['Input / output', fmtTok(R.cache.inputTokens) + ' / ' + fmtTok(R.cache.outputTokens)],
-    ['Subagent spend', fmtUSD(R.subagents.costUSD) + ' (' + fmtPct(R.subagents.shareOfCost) + ', ' + R.subagents.dispatches + ' dispatches)'],
+    ['Saved via prompt cache', fmtUSD(R.cache.savedUSD) + ' (' + fmtPct(R.cache.hitRate) + ')'],
     ['Session median / p90 / max', fmtUSD(R.sessionDistribution.medianUSD) + ' / ' + fmtUSD(R.sessionDistribution.p90USD) + ' / ' + fmtUSD(R.sessionDistribution.maxUSD)]
   ]);
+
+  document.getElementById('sub-sub').textContent = fmtUSD(R.subagents.costUSD) + ' (' + fmtPct(R.subagents.shareOfCost) + ') · ' + fmtInt(R.subagents.dispatches) + ' dispatches';
+  if (R.subagents.byType && R.subagents.byType.length) {
+    renderTable('sub-tbl', [['Agent Type',false],['Dispatches',true],['Spend',true],['Avg',true]],
+      R.subagents.byType.slice(0,10).map(t => [t.agentType, fmtInt(t.dispatches), fmtUSD(t.costUSD), fmtUSD(t.costPerDispatchUSD)]));
+  } else {
+    document.getElementById('sub-tbl').appendChild(el('div','pill','No subagent dispatches in period'));
+  }
 
   document.getElementById('sess-sub').textContent = 'top ' + R.topSessions.length + ' of ' + fmtInt(R.totalSessions);
   renderTable('sess-tbl', [['Session / Intent',false],['Project',false],['Date',false],['Spend',true],['Tokens',true]],
@@ -240,10 +347,14 @@ footer{margin-top:36px;padding-top:16px;border-top:1px solid var(--rule);display
     a.href = document.getElementById('share-cv').toDataURL('image/png'); a.click();
   };
   document.getElementById('cp-txt').onclick = () => {
+    const fl = document.getElementById('flash');
+    const show = msg => { fl.textContent = msg; fl.style.display='inline'; setTimeout(()=>{ fl.style.display='none'; }, 1800); };
+    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+      show('clipboard unavailable');
+      return;
+    }
     const txt = 'AI usage ('+R.period.from+' -> '+R.period.to+'): '+fmtUSD(R.summary.totalCostUSD)+', '+fmtTok(R.summary.totalTokens)+' tokens across '+fmtInt(R.summary.sessions)+' sessions ('+fmtPct(R.cache.hitRate)+' cache hit, '+fmtUSD(R.cache.savedUSD)+' saved).';
-    if (navigator.clipboard) navigator.clipboard.writeText(txt);
-    const fl = document.getElementById('flash'); fl.textContent = 'copied'; fl.style.display='inline';
-    setTimeout(()=>{ fl.style.display='none'; }, 1600);
+    navigator.clipboard.writeText(txt).then(() => show('copied'), () => show('copy failed'));
   };
 })();
 </script></body></html>

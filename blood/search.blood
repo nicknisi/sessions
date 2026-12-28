@@ -137,10 +137,127 @@ priv struct CjkSeg {
     glued: bool
 }
 
+priv fn hw_kana_base(cp: u32) -> u32 {
+    // U+FF66..U+FF9D halfwidth katakana -> fullwidth katakana
+    if cp == 0xFF66 { return 0x30F2 } // ｦ -> ヲ
+    if cp == 0xFF67 { return 0x30A1 }
+    if cp == 0xFF68 { return 0x30A3 }
+    if cp == 0xFF69 { return 0x30A5 }
+    if cp == 0xFF6A { return 0x30A7 }
+    if cp == 0xFF6B { return 0x30A9 }
+    if cp == 0xFF6C { return 0x30E3 }
+    if cp == 0xFF6D { return 0x30E5 }
+    if cp == 0xFF6E { return 0x30E7 }
+    if cp == 0xFF6F { return 0x30C3 }
+    if cp == 0xFF70 { return 0x30FC } // ｰ -> ー
+    if cp >= 0xFF71 && cp <= 0xFF75 { return 0x30A2 + (cp - 0xFF71) * 2 } // ｱ..ｵ
+    if cp >= 0xFF76 && cp <= 0xFF81 { return 0x30AB + (cp - 0xFF76) * 2 } // ｶ..ﾁ
+    if cp == 0xFF82 { return 0x30C4 } // ﾂ -> ツ
+    if cp == 0xFF83 { return 0x30C6 } // ﾃ -> テ
+    if cp == 0xFF84 { return 0x30C8 } // ﾄ -> ト
+    if cp >= 0xFF85 && cp <= 0xFF89 { return 0x30CA + (cp - 0xFF85) } // ﾅ..ﾉ
+    if cp >= 0xFF8A && cp <= 0xFF8E { return 0x30CF + (cp - 0xFF8A) * 3 } // ﾊ..ﾎ
+    if cp >= 0xFF8F && cp <= 0xFF93 { return 0x30DE + (cp - 0xFF8F) } // ﾏ..ﾓ
+    if cp == 0xFF94 { return 0x30E4 } // ﾔ
+    if cp == 0xFF95 { return 0x30E6 } // ﾕ
+    if cp == 0xFF96 { return 0x30E8 } // ﾖ
+    if cp >= 0xFF97 && cp <= 0xFF9B { return 0x30E9 + (cp - 0xFF97) } // ﾗ..ﾛ
+    if cp == 0xFF9C { return 0x30EF } // ﾜ
+    if cp == 0xFF9D { return 0x30F3 } // ﾝ
+    if cp == 0xFF9E { return 0x3099 }
+    if cp == 0xFF9F { return 0x309A }
+    0u32
+}
+
+priv fn apply_dakuten(base: u32, mark: u32) -> Option<u32> {
+    if mark == 0xFF9E {
+        if base == 0x30A6 { return .Some(0x30F4) } // ウ゛ -> ヴ
+        if (base >= 0x30AB && base <= 0x30C1 && (base - 0x30AB) % 2 == 0)
+            || base == 0x30C4 || base == 0x30C6 || base == 0x30C8
+            || (base >= 0x30CF && base <= 0x30DB && (base - 0x30CF) % 3 == 0) {
+            return .Some(base + 1)
+        }
+    } else if mark == 0xFF9F {
+        if base >= 0x30CF && base <= 0x30DB && (base - 0x30CF) % 3 == 0 {
+            return .Some(base + 2)
+        }
+    }
+    .None
+}
+
+pub fn char_as_u32(cp: u32) -> u32 { cp }
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+pub fn normalize_cjk_text(text: str) -> str {
+    let cps: Vec<u32> = []
+    for c in text.chars() { cps.push(char_as_u32(c)) }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < cps.len() {
+        let cp = cps[i]
+        // 1. Hangul Jamo NFC composition: L (U+1100..U+1112) + V (U+1161..U+1175) [+ T (U+11A8..U+11C2)]
+        if cp >= 0x1100u32 && cp <= 0x1112u32 && i + 1 < cps.len() && cps[i + 1] >= 0x1161u32 && cps[i + 1] <= 0x1175u32 {
+            let l_idx = cp - 0x1100u32
+            let v_idx = cps[i + 1] - 0x1161u32
+            let t_idx: u32 = 0u32
+            let adv: u64 = 2
+            if i + 2 < cps.len() && cps[i + 2] >= 0x11A8u32 && cps[i + 2] <= 0x11C2u32 {
+                t_idx = cps[i + 2] - 0x11A7u32
+                adv = 3
+            }
+            let syl = 0xAC00u32 + (l_idx * 21u32 + v_idx) * 28u32 + t_idx
+            push_utf8_cp(mut out, syl)
+            i += adv
+            continue
+        }
+        // 2. Halfwidth Katakana -> Fullwidth Katakana (combining dakuten/handakuten)
+        if cp >= 0xFF66u32 && cp <= 0xFF9Du32 {
+            let mapped = hw_kana_base(cp)
+            let adv: u64 = 1
+            if i + 1 < cps.len() && (cps[i + 1] == 0xFF9Eu32 || cps[i + 1] == 0xFF9Fu32) {
+                if apply_dakuten(mapped, cps[i + 1]) is .Some(voiced) {
+                    mapped = voiced
+                    adv = 2
+                }
+            }
+            push_utf8_cp(mut out, mapped)
+            i += adv
+            continue
+        }
+        // 3. Fullwidth ASCII -> ASCII
+        if cp >= 0xFF01u32 && cp <= 0xFF5Eu32 {
+            push_utf8_cp(mut out, cp - 0xFEE0u32)
+            i += 1
+            continue
+        }
+        push_utf8_cp(mut out, cp)
+        i += 1
+    }
+    out.to_str() ?? text.clone()
+}
+
 priv fn cjk_segment(text: str) -> Vec<CjkSeg> {
+    let norm = normalize_cjk_text(text)
     let out: Vec<CjkSeg> = []
     let separated = true
-    for c in text.chars() {
+    for c in norm.chars() {
         let cjk = is_cjk_scalar(c)
         let is_let = cjk || std.text.is_alphanumeric(c)
         if !is_let {
@@ -245,7 +362,7 @@ priv fn cjk_term_expr(term: str) -> str {
 
 pub fn build_cjk_query(raw: str) -> str {
     let exprs: Vec<str> = []
-    for tok in raw.split(" ") {
+    for tok in collapse_ws(raw).split(" ") {
         let t = tok.trim()
         if t.is_empty() { continue }
         let e = cjk_term_expr(t)
@@ -255,9 +372,9 @@ pub fn build_cjk_query(raw: str) -> str {
 }
 
 pub fn build_cjk_snippet(text: str, raw_query: str) -> str {
-    let hay = unicode_lower(text)
+    let hay = unicode_lower(normalize_cjk_text(text))
     let best_byte: Option<u64> = .None
-    for tok in raw_query.split(" ") {
+    for tok in collapse_ws(normalize_cjk_text(raw_query)).split(" ") {
         let t = unicode_lower(tok.replace("\"", "").replace("'", "").trim())
         if t.is_empty() { continue }
         if (try hay.find(t)) is .Ok(pos) {
@@ -875,11 +992,15 @@ pub fn search_sessions_with_exclude(db: Db, args: SearchSessionsArgs, exclude: O
 
     // Optional semantic lane: runs ONLY when stored vectors exist, an embedder is
     // reachable, and the query embeds cleanly (zero overhead when absent).
-    if has_any_session_vectors(db) {
+    if has_any_session_vectors(db) && Sqlite.embed_cooldown_active(now_epoch_ms()) == 0 {
         if detect_embedder() is .Some(ecfg) {
             let vrows = load_session_vectors_for_model(db, ecfg.id)
             if !vrows.is_empty() {
-                if embed_texts(ecfg, [query.clone()], "2.5") is .Some(qvecs) && !qvecs.is_empty() {
+                let qvecs_opt = embed_texts(ecfg, [query.clone()], "2.5")
+                if qvecs_opt.is_none() {
+                    Sqlite.embed_mark_failed(now_epoch_ms(), 60_000)
+                }
+                if qvecs_opt is .Some(qvecs) && !qvecs.is_empty() {
                     let top_k: u64 = if limit > 50 { limit } else { 50 }
                     let sims = top_k_similar(qvecs[0].view_of(), vrows.view_of(), top_k)
                     let floor = abstention_threshold()

@@ -1389,6 +1389,7 @@ pub fn compute_wrapped_content(
     from: str,
     to: str,
     tool_opt: Option<str>,
+    tz: str,
 ) -> Option<(WrappedContentOut, Option<WrappedSessionOfYearOut>)> needs { Sqlite, std.sys.Env, std.sys.Fs } {
     let db_p = index_db_path()
     if !(std.sys.Fs.exists(db_p) ?? false) { return .None }
@@ -1400,16 +1401,20 @@ pub fn compute_wrapped_content(
         .Some(t) => .Some(t.clone())
         .None => .None
     }
+    // Widen SQL prefilter by +/- 1 day so sessions crossing UTC midnight are bucketed in `tz`.
+    let sql_from = shift_ymd(from, -1)
+    let sql_to = shift_ymd(to, 1)
     let pwhere = "s.created_at >= ? AND s.created_at <= ? AND s.created_at != '?' AND s.message_count > 0${junk_cwd_sql("s.cwd")}"
     let twhere = if idx_tool.is_some() { " AND s.tool = ?" } else { "" }
 
-    // 1. Sessions scan
+    // 1. Sessions scan (filter exact local-tz date window and collect qualifying paths)
     let q_sess = "SELECT file_path, cwd, tool, session_id, created_at, started_at, date, first_prompt, custom_title, message_count, files_touched, files_read, commands, errored, error_count, closing_user, closing_assistant, branch, branches, repo FROM sessions s WHERE $pwhere$twhere"
     let st_s = db.prepare(q_sess) catch { SqlError { .. } => return .None }
     defer st_s.finalize()
-    let _ = try st_s.bind_text(1, from)
-    let _ = try st_s.bind_text(2, to)
+    let _ = try st_s.bind_text(1, sql_from)
+    let _ = try st_s.bind_text(2, sql_to)
     if idx_tool is .Some(it) { let _ = try st_s.bind_text(3, it) }
+    let valid_paths: Set<str> = Set.new()
 
     let indexed_sessions: u64 = 0
     let file_counts: Map<str, u64> = Map.new()
@@ -1438,12 +1443,20 @@ pub fn compute_wrapped_content(
     let best_soy: Option<WrappedSessionOfYearOut> = .None
 
     while st_s.step() ?? false {
-        indexed_sessions += 1
+        let fpath = st_s.col_str(0)
         let cwd = st_s.col_str(1)
         let tool = st_s.col_str(2)
         let created_at = st_s.col_str(4)
         let started_at = st_s.col_str(5)
         let date = st_s.col_str(6)
+        let local_day = if !started_at.is_empty() && parse_iso_ms(started_at).is_some() {
+            local_ymd_for_iso(started_at, tz)
+        } else {
+            created_at.clone()
+        }
+        if local_day < from || local_day > to { continue }
+        let _ = valid_paths.insert(move fpath)
+        indexed_sessions += 1
         let first_prompt = st_s.col_str(7)
         let custom_title = st_s.col_str(8)
         let mc_i = st_s.col_i64(9)
@@ -1464,8 +1477,8 @@ pub fn compute_wrapped_content(
         if mc > 2 { msg_counts.push(mc) } else { drive_bys += 1 }
         if errored { sess_errored += 1 }
         total_errors += err_c
-        if is_iso_day(created_at) {
-            let wd = ymd_weekday(created_at[0..10])
+        if is_iso_day(local_day) {
+            let wd = ymd_weekday(local_day[0..10])
             err_wd[wd] = err_wd[wd] + err_c
         }
 
@@ -1529,7 +1542,7 @@ pub fn compute_wrapped_content(
 
         if !started_at.is_empty() {
             if parse_iso_ms(started_at) is .Some(ms) {
-                let day_s = if started_at.len() >= 10 { started_at[0..10].clone() } else { date.clone() }
+                let day_s = local_day.clone()
                 timeline.push((ms, tool.clone(), proj_name.clone(), move day_s))
             }
         }
@@ -1677,12 +1690,13 @@ pub fn compute_wrapped_content(
     let q_ut = "SELECT m.text, m.file_path FROM message_fts m JOIN sessions s ON s.file_path = m.file_path WHERE $pwhere$twhere AND m.role = 'user' AND m.msg_index >= 0"
     if (try db.prepare(q_ut)) is .Ok(stu) {
         defer stu.finalize()
-        let _ = try stu.bind_text(1, from)
-        let _ = try stu.bind_text(2, to)
+        let _ = try stu.bind_text(1, sql_from)
+        let _ = try stu.bind_text(2, sql_to)
         if idx_tool is .Some(it) { let _ = try stu.bind_text(3, it) }
         while stu.step() ?? false {
             let txt = stu.col_str(0)
             let fp = stu.col_str(1)
+            if !valid_paths.contains(fp) { continue }
             let raw = txt.trim()
             if raw.is_empty() { continue }
             total_user += 1

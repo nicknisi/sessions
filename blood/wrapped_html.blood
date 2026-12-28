@@ -35,7 +35,7 @@ button:hover{border-color:var(--accent)}button.on{background:var(--accent);color
 .stat-row .lbl{font-size:16px;font-weight:600;color:var(--ink)}
 .stat-row .sub{font-size:13px;color:var(--muted);font-family:var(--mono);width:100%}
 .bars{display:flex;flex-direction:column;gap:10px;margin-top:14px}
-.brow{display:grid;grid-template-columns:160px 1fr 90px;gap:12px;align-items:center;font-size:13px}
+.brow{display:grid;grid-template-columns:160px 1fr 100px;gap:12px;align-items:center;font-size:13px}
 .brow .nm{font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .brow .track{height:10px;background:rgba(255,255,255,.06);border-radius:999px;overflow:hidden}
 .brow .fill{height:100%;background:linear-gradient(90deg,var(--accent),var(--accent2));border-radius:999px}
@@ -58,6 +58,7 @@ button:hover{border-color:var(--accent)}button.on{background:var(--accent);color
 .roast{border-color:rgba(251,113,133,.45)}
 .roast .kicker{color:var(--accent3)}
 .foot{margin-top:14px;font-family:var(--mono);font-size:11px;color:var(--muted)}
+svg{width:100%;height:auto;display:block;margin-top:14px}
 canvas{width:100%;max-width:760px;height:auto;border-radius:14px;border:1px solid var(--rule);display:block;margin-bottom:14px}
 </style></head><body>
 <div class="bar">
@@ -79,20 +80,65 @@ canvas{width:100%;max-width:760px;height:auto;border-radius:14px;border:1px soli
   let full = $full_s;
   let stealth = $stealth_s;
   const WDS = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+  const ns = 'http://www.w3.org/2000/svg';
   const fmtInt = n => Number(n||0).toLocaleString('en-US');
   const fmtUSD = n => '$' + Math.round(Number(n||0)).toLocaleString('en-US');
   const fmtTok = n => n>=1e9?(n/1e9).toFixed(2)+'B':n>=1e6?(n/1e6).toFixed(1)+'M':n>=1e3?(n/1e3).toFixed(1)+'K':String(n||0);
   const fmtDur = ms => { const m=Math.round((ms||0)/60000); return m>=60 ? Math.floor(m/60)+'h '+(m%60)+'m' : m+'m'; };
   const hrLbl = h => h===0?'12 AM':h===12?'12 PM':h<12?h+' AM':(h-12)+' PM';
   const el = (tag, cls, txt) => { const e=document.createElement(tag); if(cls)e.className=cls; if(txt!==undefined)e.textContent=txt; return e; };
+  const escRe = s => s.replace(/[.*+?^$${}()|[\\]\\\\]/g, '\\\\$$&');
 
   const repoMap = new Map();
   let repoIdx = 1;
+  function buildRepoMap() {
+    repoMap.clear(); repoIdx = 1;
+    const register = name => {
+      if (!name || name.length < 2) return;
+      const k = name.toLowerCase();
+      if (!repoMap.has(k)) repoMap.set(k, 'project-' + (repoIdx++));
+    };
+    (D.projects || []).forEach(p => register(p.name));
+    if (D.longestSession) register(D.longestSession.project);
+    if (D.loops && D.loops.longest) register(D.loops.longest.project);
+    if (D.sessionOfYear) register(D.sessionOfYear.project);
+    if (D.content && D.content.abandoned) register(D.content.abandoned.name);
+    if (D.content && D.content.allProjects) D.content.allProjects.forEach(register);
+  }
+
   const maskRepo = name => {
     if (!stealth || !name) return name || 'unknown';
-    if (!repoMap.has(name)) repoMap.set(name, 'project-' + (repoIdx++));
-    return repoMap.get(name);
+    const k = name.toLowerCase();
+    if (!repoMap.has(k)) repoMap.set(k, 'project-' + (repoIdx++));
+    return repoMap.get(k);
   };
+
+  const maskFile = fp => {
+    if (!stealth || !fp) return fp || '';
+    const dot = fp.lastIndexOf('.');
+    return dot > fp.lastIndexOf('/') ? '*' + fp.slice(dot) : '[redacted-file]';
+  };
+
+  function maskText(text) {
+    if (!stealth || !text) return text || '';
+    let out = String(text);
+    // Redact known top-file paths first (longest first)
+    if (D.content && D.content.topFiles) {
+      D.content.topFiles.slice().sort((a,b) => b.name.length - a.name.length).forEach(f => {
+        if (f.name && f.name.length >= 3) {
+          out = out.replace(new RegExp(escRe(f.name), 'gi'), maskFile(f.name));
+        }
+      });
+    }
+    // Redact generic slash-separated file paths with extensions
+    out = out.replace(/(?:[A-Za-z0-9_.-]+\\/)+[A-Za-z0-9_.-]+(\\.[A-Za-z0-9]{1,8})/g, '*$$1');
+    // Redact known project/repo names (longest first, word-boundary guarded)
+    const keys = [...repoMap.keys()].filter(k => k.length >= 3).sort((a,b) => b.length - a.length);
+    for (const k of keys) {
+      out = out.replace(new RegExp('\\\\b' + escRe(k) + '\\\\b', 'gi'), repoMap.get(k));
+    }
+    return out;
+  }
 
   function makeSlide(kicker, title, isReel, extraCls) {
     const s = el('section', 'slide' + (extraCls ? ' '+extraCls : '') + (!full && !isReel ? ' reel-hide' : ''));
@@ -104,9 +150,9 @@ canvas{width:100%;max-width:760px;height:auto;border-radius:14px;border:1px soli
   function render() {
     const deck = document.getElementById('deck');
     deck.innerHTML = '';
-    repoMap.clear(); repoIdx = 1;
+    buildRepoMap();
 
-    // 1. Hero slide
+    // 1. Hero slide + weekly activity sparkline SVG
     const hero = makeSlide(D.period.from + ' -> ' + D.period.to + ' · ' + D.tz, 'Your ' + D.year + ' with AI Agents', true, 'hero');
     hero.appendChild(el('p','lead', D.dataBegins ? 'Local transcripts starting ' + D.dataBegins + ' · computed 100% on your machine.' : 'Computed 100% locally.'));
     const kpis = el('div','kpis');
@@ -119,6 +165,30 @@ canvas{width:100%;max-width:760px;height:auto;border-radius:14px;border:1px soli
       const k = el('div','kpi'); k.appendChild(el('div','v',v)); k.appendChild(el('div','l',l)); kpis.appendChild(k);
     });
     hero.appendChild(kpis);
+    if (D.daily && D.daily.length > 1) {
+      const W = 800, H = 72;
+      const byTok = D.daily.some(d => d.tokens > 0);
+      const maxV = Math.max(1, ...D.daily.map(d => byTok ? d.tokens : d.messages));
+      const svg = document.createElementNS(ns, 'svg');
+      svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+      const step = W / D.daily.length;
+      D.daily.forEach((d, i) => {
+        const v = byTok ? d.tokens : d.messages;
+        const bh = Math.max(v > 0 ? 2 : 0, (v / maxV) * (H - 6));
+        const r = document.createElementNS(ns, 'rect');
+        r.setAttribute('x', (i * step).toFixed(1));
+        r.setAttribute('y', (H - bh).toFixed(1));
+        r.setAttribute('width', Math.max(1.5, step - 0.8).toFixed(1));
+        r.setAttribute('height', bh.toFixed(1));
+        r.setAttribute('fill', 'var(--accent)');
+        r.setAttribute('fill-opacity', '0.85');
+        const tt = document.createElementNS(ns, 'title');
+        tt.textContent = d.date + ': ' + fmtTok(d.tokens) + ' tokens · ' + fmtInt(d.messages) + ' msgs';
+        r.appendChild(tt);
+        svg.appendChild(r);
+      });
+      hero.appendChild(svg);
+    }
     deck.appendChild(hero);
 
     // 2. Persona slide
@@ -195,7 +265,7 @@ canvas{width:100%;max-width:760px;height:auto;border-radius:14px;border:1px soli
       deck.appendChild(s);
     }
 
-    // 6. Top Projects
+    // 6. Top Projects + Top Commands / Files
     if (D.projects && D.projects.length) {
       const s = makeSlide('where you lived', 'Top Projects', false);
       const bars = el('div','bars');
@@ -208,10 +278,13 @@ canvas{width:100%;max-width:760px;height:auto;border-radius:14px;border:1px soli
         bars.appendChild(row);
       });
       s.appendChild(bars);
+      if (D.content && D.content.topCommands && D.content.topCommands.length) {
+        s.appendChild(el('div','foot', 'Top commands: ' + D.content.topCommands.map(c => (stealth ? c.name.split(/\\s+/)[0] : c.name) + ' (' + fmtInt(c.sessions) + ')').join(' · ')));
+      }
       deck.appendChild(s);
     }
 
-    // 7. Endurance: Biggest Day, Longest Sitting, Longest Autonomous Loop
+    // 7. Endurance & Session of the Year
     {
       const s = makeSlide('endurance & records', 'The Marathons', false);
       const list = el('div','stat-list');
@@ -233,7 +306,15 @@ canvas{width:100%;max-width:760px;height:auto;border-radius:14px;border:1px soli
         const r = el('div','stat-row');
         r.appendChild(el('div','big', fmtDur(lp.durationMs)));
         r.appendChild(el('div','lbl', 'Longest autonomous Claude loop (' + lp.steps + ' steps)'));
-        r.appendChild(el('div','sub', 'started ' + lp.startClock + ' on ' + lp.date + ' · ' + maskRepo(lp.project) + ' · ' + fmtInt(D.loops.count) + ' total loops'));
+        r.appendChild(el('div','sub', 'started ' + lp.startClock + ' on ' + lp.date + ' · ' + maskRepo(lp.project) + ' · ' + fmtInt(D.loops.count) + ' total loops' + (lp.prompt ? ' · "' + maskText(lp.prompt) + '"' : '')));
+        list.appendChild(r);
+      }
+      if (D.sessionOfYear) {
+        const sy = D.sessionOfYear;
+        const r = el('div','stat-row');
+        r.appendChild(el('div','big', fmtInt(sy.messageCount)));
+        r.appendChild(el('div','lbl', 'Session of the year: "' + maskText(sy.title) + '"'));
+        r.appendChild(el('div','sub', maskRepo(sy.project) + ' · ' + sy.date + ' · ' + fmtInt(sy.filesTouched) + ' files touched' + (sy.shipped ? ' · shipped' : '')));
         list.appendChild(r);
       }
       if (D.longestGap) {
@@ -246,24 +327,25 @@ canvas{width:100%;max-width:760px;height:auto;border-radius:14px;border:1px soli
       deck.appendChild(s);
     }
 
-    // 8. Word of the Year & Session of the Year
+    // 8. Word of the Year (stealth-safe if word matches a private repo name)
     if (D.wordOfYear) {
       const w = D.wordOfYear;
-      const s = makeSlide('your vocabulary', 'Word of the Year: "' + w.word + '"', true);
+      const shownWord = maskText(w.word);
+      const s = makeSlide('your vocabulary', 'Word of the Year: "' + shownWord + '"', true);
       s.appendChild(el('p','lead', 'Used in ' + fmtInt(w.count) + ' prompts across ' + fmtInt(w.sessions) + ' sessions.'));
-      if (w.runnersUp && w.runnersUp.length) s.appendChild(el('div','foot', 'Runners-up: ' + w.runnersUp.join(' · ')));
+      if (w.runnersUp && w.runnersUp.length) s.appendChild(el('div','foot', 'Runners-up: ' + w.runnersUp.map(maskText).join(' · ')));
       deck.appendChild(s);
     }
 
-    // 9. Dynamic Fun Cards
+    // 9. Dynamic Fun Cards (stealth-masked)
     (D.fun || []).forEach((fc, idx) => {
       const s = makeSlide(fc.kicker, fc.title, idx < 3);
       const list = el('div','stat-list');
       fc.stats.forEach(st => {
         const r = el('div','stat-row');
         r.appendChild(el('div','big', st.big));
-        r.appendChild(el('div','lbl', st.label));
-        if (st.sub) r.appendChild(el('div','sub', st.sub));
+        r.appendChild(el('div','lbl', maskText(st.label)));
+        if (st.sub) r.appendChild(el('div','sub', maskText(st.sub)));
         list.appendChild(r);
       });
       s.appendChild(list);
@@ -271,20 +353,20 @@ canvas{width:100%;max-width:760px;height:auto;border-radius:14px;border:1px soli
       deck.appendChild(s);
     });
 
-    // 10. Tape Monitor (local verbatim quotes & leaked thoughts)
+    // 10. Tape Monitor (stealth-masked local verbatim quotes & leaked thoughts)
     if (D.content && ((D.content.verbatimQuotes||[]).length || (D.content.leakedThoughts||[]).length)) {
       const s = makeSlide('tape monitor · strictly local', 'Caught on Tape', false);
       const qg = el('div','quotes');
-      (D.content.verbatimQuotes||[]).slice(0,4).forEach(q => qg.appendChild(el('div','quote','YOU: "' + q + '"')));
-      (D.content.leakedThoughts||[]).slice(0,4).forEach(q => qg.appendChild(el('div','quote','AI THOUGHT: "' + q + '"')));
+      (D.content.verbatimQuotes||[]).slice(0,4).forEach(q => qg.appendChild(el('div','quote','YOU: "' + maskText(q) + '"')));
+      (D.content.leakedThoughts||[]).slice(0,4).forEach(q => qg.appendChild(el('div','quote','AI THOUGHT: "' + maskText(q) + '"')));
       s.appendChild(qg);
       deck.appendChild(s);
     }
 
     // 11. Extras / AI Roast slides
     (D.extras || []).forEach(ex => {
-      const s = makeSlide(ex.title || 'the verdict', ex.headline, true, 'roast');
-      if (ex.subline) s.appendChild(el('p','lead', ex.subline));
+      const s = makeSlide(ex.title || 'the verdict', maskText(ex.headline), true, 'roast');
+      if (ex.subline) s.appendChild(el('p','lead', maskText(ex.subline)));
       if (ex.footnote) s.appendChild(el('div','foot', ex.footnote));
       deck.appendChild(s);
     });
@@ -312,7 +394,8 @@ canvas{width:100%;max-width:760px;height:auto;border-radius:14px;border:1px soli
     ctx.fillText(fmtInt(D.totals.sessions) + ' sessions · ' + fmtTok(D.totals.tokens) + ' tokens · ' + (D.totals.costUSD>0?fmtUSD(D.totals.costUSD)+' at list prices':fmtInt(D.totals.messages)+' replies'), 64, 255);
     ctx.fillStyle = '#34d399'; ctx.font = '700 24px ui-monospace,monospace';
     const topM = D.models[0] ? D.models[0].label : 'AI';
-    ctx.fillText('TOP MODEL: ' + topM + '   STREAK: ' + (D.totals.longestStreak?D.totals.longestStreak.days+'d':D.totals.activeDays+'d') + (D.wordOfYear ? '   WORD: ' + D.wordOfYear.word.toUpperCase() : ''), 64, 360);
+    const safeWord = D.wordOfYear ? maskText(D.wordOfYear.word).toUpperCase() : '';
+    ctx.fillText('TOP MODEL: ' + topM + '   STREAK: ' + (D.totals.longestStreak?D.totals.longestStreak.days+'d':D.totals.activeDays+'d') + (safeWord ? '   WORD: ' + safeWord : ''), 64, 360);
     ctx.fillStyle = '#9392a6'; ctx.font = '600 20px ui-monospace,monospace';
     ctx.fillText('sessions-blood wrapped · computed locally' + (stealth ? ' · stealth on' : ''), 64, 565);
 

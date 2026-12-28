@@ -205,7 +205,8 @@ test "sqlite search_sessions, grep_sessions, analytics, and get_memory work end 
         assert gr.total_sessions == 1
         assert gr.hits[0].msg_index == 1
 
-        let ad = run_activity_digest(ro, ActivityDigestArgs { start_date: "2026-12-01", end_date: "2026-12-31" })?
+        let ih_ad = IndexHandle { db: .Some(ro), last_refresh_ms: 0 }
+        let ad = run_activity_digest(ro, ActivityDigestArgs { start_date: "2026-12-01", end_date: "2026-12-31" }, [], mut ih_ad)?
         assert ad.total_sessions == 1
         assert ad.total_messages == 4
         assert ad.days.len() == 1
@@ -440,6 +441,7 @@ prefix_rule(pattern=["git", "status"], decision="allow")
             .set("SESSIONS_CODEX_DIR", codex_root)?
             .set("SESSIONS_PI_HERMES_DIR", std.path.join(root, "hermes"))?
             .set("SESSIONS_DATA_DIR", data_d)?
+                .set("SESSIONS_ARCHIVE_DIR", std.path.join(data_d, "archive"))?
             .set("SESSIONS_OPENCODE_DB", oc_db_path)?
             .set("CLAUDE_CODE_SESSION_ID", "live-claude-123")?
         provide { std.sys.Env.Overlay(move patch) } {
@@ -580,6 +582,7 @@ test "v1 memory schema (without always_on/merged_into) and group-scoped memories
             }
 
             let grp_patch = std.sys.EnvPatch.new().set("SESSIONS_DATA_DIR", data_d)?
+                .set("SESSIONS_ARCHIVE_DIR", std.path.join(data_d, "archive"))?
             provide { std.sys.Env.Overlay(move grp_patch) } {
                 let (mp, _) = run_get_memory_from_db(mem_db, "${td.path()}/authkit-next/packages/core", .None)
                 assert mp.count == 3
@@ -827,5 +830,196 @@ test "phase 6: wrapped model canonicalization, streaks/gaps, and extras" {
 
         let ex = coerce_wrapped_extras("```json\n[{\"title\":\"Boss\",\"headline\":\"Shipped at 4am\",\"subline\":\"Again\"}]\n```")
         assert ex.len() == 1 && ex[0].headline == "Shipped at 4am"
+    }
+}
+
+test "regression: CJK NFD Hangul, halfwidth Katakana, tab queries, and **/ glob boundary" {
+    // NFD Hangul Jamo (ㄱ ㅓ ㅁ ㅅ ㅐ ㄱ) normalizes to precomposed 검색
+    let nfd_kor = "\u{1100}\u{1165}\u{11B7}\u{1109}\u{1162}\u{11A8}"
+    assert normalize_cjk_text(nfd_kor) == "검색"
+    // Halfwidth Katakana ｶﾀｶﾅ -> カタカナ
+    assert normalize_cjk_text("ｶﾀｶﾅ") == "カタカナ"
+    // Tab-separated CJK query splits into OR terms just like spaces
+    let q_tab = build_cjk_query("검색\t없는")
+    let q_sp = build_cjk_query("검색 없는")
+    assert q_tab == q_sp && q_tab.contains(" OR ")
+    // **/ glob must enforce a `/` path boundary before the suffix
+    assert path_glob_match("/repos/**/app", "/repos/app")
+    assert path_glob_match("/repos/**/app", "/repos/team/app")
+    assert !path_glob_match("/repos/**/app", "/repos/teamapp")
+}
+
+test "regression: ordinary .git checkout root, quoted Codex TOML keys, and Claude sibling hook preservation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sessions-blood-reg-")?
+        defer { let _ = try dir.close() }
+        let repo = std.path.join(dir.path(), "my-repo")
+        let sub = std.path.join(std.path.join(repo, "src"), "nested")
+        std.sys.Fs.make_dir_all(std.path.join(repo, ".git"))?
+        std.sys.Fs.make_dir_all(sub)?
+        assert git_repo_root_of(sub) == repo
+
+        // Quoted TOML keys must be updated in place, not duplicated
+        let qtoml = "[mcp_servers.sessions]\n\"command\" = \"old\"\n'args' = [\"--old\"]\n"
+        let mres = merge_codex_config(qtoml, "/opt/bin/sessions-blood")
+        assert mres is .Ok(_)
+        if mres is .Ok((merged, changed)) {
+            assert changed
+            assert !merged.contains("\"command\" = \"old\"")
+            assert !merged.contains("'args' = [\"--old\"]")
+            assert merged.contains("command = \"/opt/bin/sessions-blood\"")
+            assert merged.contains("args = [\"--mcp\"]")
+        }
+
+        // Removing our SessionStart hook must keep sibling user hooks in the same group
+        let grp_raw = "{\"hooks\":[{\"type\":\"command\",\"command\":\"sessions context --hook\",\"timeout\":10000},{\"type\":\"command\",\"command\":\"echo keep-me\"}]}"
+        let grp_val = std.json.Value.parse(grp_raw)?
+        let (removed, surv) = filter_our_hook_group(grp_val)
+        assert removed
+        assert surv is .Some(_)
+        if surv is .Some(sv) {
+            let enc = sv.encode()
+            assert enc.contains("echo keep-me")
+            assert !enc.contains("sessions context --hook")
+        }
+    }
+}
+
+test "regression: Bun memory.db NOT NULL created_at/updated_at, UTF-16 len, and invalid report timestamps" {
+    provide { std.sys.Host } {
+        provide { Sqlite } {
+            let dir = std.r#test.TempDir.with_prefix("sessions-blood-mem-bun-")?
+            defer { let _ = try dir.close() }
+            let mdb = std.path.join(dir.path(), "memory.db")
+            // Create Bun-style memory.db with NOT NULL created_at/updated_at (NO defaults)
+            {
+                let db = Db.open_rw(mdb)?
+                defer db.close()
+                db.exec("""
+                    CREATE TABLE memory (
+                        id TEXT PRIMARY KEY,
+                        v INTEGER NOT NULL,
+                        text TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        scope_type TEXT NOT NULL,
+                        scope_key TEXT NOT NULL DEFAULT '',
+                        author TEXT NOT NULL,
+                        evidence TEXT NOT NULL,
+                        state TEXT NOT NULL,
+                        snoozed_until TEXT,
+                        always_on INTEGER NOT NULL DEFAULT 0,
+                        merged_into TEXT,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                """)?
+            }
+            let patch = std.sys.EnvPatch.new().set("SESSIONS_DATA_DIR", dir.path())?
+            provide { std.sys.Env.Overlay(move patch) } {
+                let id = fingerprint_text("Use strict TypeScript settings")
+                let r1 = MemoryRecordOut {
+                    v: 1, id: id.clone(), text: "Use strict TypeScript settings", kind: "preference",
+                    scope: MemoryScopeOut { kind: "global", key: "" }, author: "test",
+                    evidence: MemoryEvidenceOut { distinct_phrasings: 1, sessions: ["s1"], first_seen: "2026-05-01", last_seen: "2026-05-01" },
+                    state: "candidate", snoozed_until: .None, always_on: false, merged_into: .None,
+                }
+                let r2 = MemoryRecordOut {
+                    v: 1, id: id.clone(), text: "Use strict TypeScript settings", kind: "preference",
+                    scope: MemoryScopeOut { kind: "global", key: "" }, author: "test",
+                    evidence: MemoryEvidenceOut { distinct_phrasings: 1, sessions: ["s2"], first_seen: "2026-05-01", last_seen: "2026-05-02" },
+                    state: "candidate", snoozed_until: .None, always_on: false, merged_into: .None,
+                }
+                // Duplicate IDs in the same batch must combine evidence AND satisfy NOT NULL created_at/updated_at
+                upsert_memory_candidates([move r1, move r2])?
+                let db = Db.open_ro(mdb)?
+                defer db.close()
+                let st = db.prepare("SELECT evidence, created_at, updated_at FROM memory WHERE id = ?")?
+                defer st.finalize()
+                st.bind_text(1, id)?
+                assert st.step()?
+                let ev = st.col_str(0)
+                assert ev.contains("s1") && ev.contains("s2")
+                assert !st.col_str(1).is_empty() && !st.col_str(2).is_empty()
+            }
+
+            // UTF-16 length matches JS string.length (Hangul = 1 code unit, emoji = 2)
+            assert utf16_len("검색") == 2
+            assert utf16_len("🚀") == 2
+
+            // Invalid timestamps must be skipped before weekly aggregation
+            let pe = PricingEngine.new()
+            let bad_ev = UsageEvent {
+                tool: "claude-code", provider: "anthropic", model: "claude-opus-4-8",
+                timestamp: "not-a-date", session_id: "s-bad", project_path: .Some("/tmp/p"),
+                tokens: UsageTokens { input: 100, output: 50, cache_read: 0, cache_write: 0 },
+            }
+            let rep = build_usage_report([move bad_ev], .None, .None, .None, .None, "UTC", "2026-05-01T12:00:00Z", mut pe)
+            assert rep.summary.messages == 0 && rep.daily.is_empty()
+        }
+    }
+}
+
+test "regression: SESSIONS_ARCHIVE=0 opt-out and vault-only rebuild after cache clear" {
+    provide { std.sys.Host } {
+        provide { Sqlite } {
+            let dir = std.r#test.TempDir.with_prefix("sessions-blood-vopt-")?
+            defer { let _ = try dir.close() }
+            let claude_p = std.path.join(dir.path(), "claude-proj")
+            let sess_dir = std.path.join(claude_p, "proj-a")
+            let data_d = std.path.join(dir.path(), "data")
+            let arc_d = std.path.join(data_d, "archive")
+            let cache_d = std.path.join(dir.path(), "cache")
+            std.sys.Fs.make_dir_all(sess_dir)?
+            std.sys.Fs.make_dir_all(cache_d)?
+            let sess_file = std.path.join(sess_dir, "s-v1.jsonl")
+            std.sys.write_text(sess_file, "{\"type\":\"user\",\"sessionId\":\"s-v1\",\"cwd\":\"/tmp/repo-v1\",\"timestamp\":\"2026-05-01T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"hello vault\"}}\n")?
+
+            // 1. With SESSIONS_ARCHIVE=0, refresh must NOT write archive manifest
+            let p_off = std.sys.EnvPatch.new()
+                .set("SESSIONS_CLAUDE_DIR", claude_p)?
+                .set("SESSIONS_PI_DIR", std.path.join(dir.path(), "no-pi"))?
+                .set("SESSIONS_PI_EXTRA_DIRS", "")?
+                .set("SESSIONS_CODEX_DIR", std.path.join(dir.path(), "no-codex"))?
+                .set("SESSIONS_OPENCODE_DB", std.path.join(dir.path(), "no-oc.db"))?
+                .set("SESSIONS_DATA_DIR", data_d)?
+                .set("SESSIONS_ARCHIVE_DIR", arc_d)?
+                .set("SESSIONS_ARCHIVE", "0")?
+            provide { std.sys.Env.Overlay(move p_off) } {
+                let db1 = Db.open_rw(std.path.join(cache_d, "idx1.db"))?
+                defer db1.close()
+                ensure_schema(db1)?
+                let r1 = refresh_index_db(db1, false)?
+                assert r1.updated == 1
+                assert !(std.sys.Fs.exists(vault_manifest_path(arc_d)) ?? false)
+            }
+
+            // 2. With archiving enabled, archive once, delete live file, then rebuild fresh index.db -> vault restores it
+            let p_on = std.sys.EnvPatch.new()
+                .set("SESSIONS_CLAUDE_DIR", claude_p)?
+                .set("SESSIONS_PI_DIR", std.path.join(dir.path(), "no-pi"))?
+                .set("SESSIONS_PI_EXTRA_DIRS", "")?
+                .set("SESSIONS_CODEX_DIR", std.path.join(dir.path(), "no-codex"))?
+                .set("SESSIONS_OPENCODE_DB", std.path.join(dir.path(), "no-oc.db"))?
+                .set("SESSIONS_DATA_DIR", data_d)?
+                .set("SESSIONS_ARCHIVE_DIR", arc_d)?
+                .set("SESSIONS_ARCHIVE", "1")?
+            provide { std.sys.Env.Overlay(move p_on) } {
+                let db2 = Db.open_rw(std.path.join(cache_d, "idx2.db"))?
+                defer db2.close()
+                ensure_schema(db2)?
+                let _ = refresh_index_db(db2, false)?
+                assert std.sys.Fs.exists(vault_manifest_path(arc_d)) ?? false
+
+                // Remove live transcript and rebuild into a brand-new index.db (simulating --clear-cache)
+                std.sys.Fs.remove(sess_file)?
+                let db3 = Db.open_rw(std.path.join(cache_d, "idx3.db"))?
+                defer db3.close()
+                ensure_schema(db3)?
+                let r3 = refresh_index_db(db3, false)?
+                assert r3.updated == 1
+                let sr = search_sessions(db3, SearchSessionsArgs { query: .Some("vault"), limit: .Some(10) })?
+                assert sr.count == 1
+            }
+        }
     }
 }

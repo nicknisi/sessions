@@ -1059,7 +1059,7 @@ pub fn worktree_roots_for_repo(repo_path: str) -> (str, Vec<str>) needs { std.sy
 
 priv fn memo_container_for(cwd: str, fallback_repo: str, mut memo: Map<str, str>) -> str needs { std.sys.Fs } {
     if memo.lookup(cwd) is .Some(hit) { return move hit }
-    let mc = main_checkout_of(cwd)
+    let mc = git_repo_root_of(cwd)
     let resolved = if !mc.is_empty() {
         move mc
     } else if !fallback_repo.is_empty() {
@@ -1155,7 +1155,7 @@ priv fn derive_cluster_scope(containers: Map<str, u64>) -> MemoryScopeOut {
 pub fn mine_corrective_clusters(
     index_db: Db,
     repo_scope: Option<str>,
-) -> Vec<MemoryRecordOut> needs { Sqlite, std.sys.Fs, std.sys.Process } {
+) -> Vec<MemoryRecordOut> needs { Sqlite, std.sys.Fs, std.sys.Process } fails { SqlError } {
     let fts_match = "always OR never OR instead OR remember OR dont OR \"don t\" OR stop OR wrong OR again OR told OR said OR revert OR undo"
     let interruption_match = "no OR wait OR wrong OR stop"
 
@@ -1178,20 +1178,16 @@ pub fn mine_corrective_clusters(
     } else {
         "SELECT m.file_path, m.text, s.cwd, s.repo, s.date FROM message_fts m JOIN sessions s ON s.file_path = m.file_path WHERE m.role = 'user' AND m.msg_index >= 0 AND length(m.text) BETWEEN 25 AND 400 AND message_fts MATCH ?"
     }
-    if (try index_db.prepare(sql1)) is .Ok(st) {
+    {
+        let st = index_db.prepare(sql1)?
         defer st.finalize()
-        let bound = try {
-            let next_i = if !scope_roots.is_empty() { bind_roots_scope(st, scope_roots, 1i32)? } else { 1i32 }
-            st.bind_text(next_i, fts_match)?
-            true
-        } catch { SqlError { .. } => false }
-        if bound {
-            while st.step() ?? false {
-                collect_mined_row(
-                    st.col_str(0), st.col_str(1), st.col_str(2), st.col_str(3), st.col_str(4),
-                    target_container, mut container_memo, mut accs, mut keys,
-                )
-            }
+        let next_i = if !scope_roots.is_empty() { bind_roots_scope(st, scope_roots, 1i32)? } else { 1i32 }
+        st.bind_text(next_i, fts_match)?
+        while st.step()? {
+            collect_mined_row(
+                st.col_str(0), st.col_str(1), st.col_str(2), st.col_str(3), st.col_str(4),
+                target_container, mut container_memo, mut accs, mut keys,
+            )
         }
     }
 
@@ -1202,20 +1198,16 @@ pub fn mine_corrective_clusters(
     } else {
         "SELECT b.file_path, b.text, s.cwd, s.repo, s.date FROM message_fts b JOIN message_fts a ON a.rowid = b.rowid - 1 AND a.file_path = b.file_path AND a.msg_index = b.msg_index - 1 JOIN sessions s ON s.file_path = b.file_path WHERE a.role = 'user' AND b.role = 'user' AND a.msg_index >= 0 AND b.msg_index >= 0 AND length(b.text) BETWEEN 25 AND 400 AND b.text MATCH ?"
     }
-    if (try index_db.prepare(sql2)) is .Ok(st2) {
+    {
+        let st2 = index_db.prepare(sql2)?
         defer st2.finalize()
-        let bound2 = try {
-            let next_i = if !scope_roots.is_empty() { bind_roots_scope(st2, scope_roots, 1i32)? } else { 1i32 }
-            st2.bind_text(next_i, interruption_match)?
-            true
-        } catch { SqlError { .. } => false }
-        if bound2 {
-            while st2.step() ?? false {
-                collect_mined_row(
-                    st2.col_str(0), st2.col_str(1), st2.col_str(2), st2.col_str(3), st2.col_str(4),
-                    target_container, mut container_memo, mut accs, mut keys,
-                )
-            }
+        let next_i = if !scope_roots.is_empty() { bind_roots_scope(st2, scope_roots, 1i32)? } else { 1i32 }
+        st2.bind_text(next_i, interruption_match)?
+        while st2.step()? {
+            collect_mined_row(
+                st2.col_str(0), st2.col_str(1), st2.col_str(2), st2.col_str(3), st2.col_str(4),
+                target_container, mut container_memo, mut accs, mut keys,
+            )
         }
     }
 
@@ -1316,7 +1308,7 @@ pub fn run_get_memory_recurrence(
         }
     }
 
-    let clusters = mine_corrective_clusters(index_db, repo_scope)
+    let clusters = mine_corrective_clusters(index_db, repo_scope) catch { SqlError { .. } => [] }
     let violations: Vec<RecurrenceMatchOut> = []
     let fuzzy: Vec<RecurrenceMatchOut> = []
     let repeats: Vec<RecurrenceRepeatOut> = []

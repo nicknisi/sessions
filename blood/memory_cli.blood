@@ -18,11 +18,14 @@ pub fn ensure_memory_schema(db: Db) needs { Sqlite } fails { SqlError } {
             text TEXT NOT NULL,
             kind TEXT NOT NULL,
             scope_type TEXT NOT NULL,
-            scope_key TEXT NOT NULL,
+            scope_key TEXT NOT NULL DEFAULT '',
             author TEXT NOT NULL,
             evidence TEXT NOT NULL,
             state TEXT NOT NULL,
-            snoozed_until TEXT
+            snoozed_until TEXT,
+            always_on INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS mine_watermark (
             file_path TEXT PRIMARY KEY,
@@ -37,6 +40,23 @@ pub fn ensure_memory_schema(db: Db) needs { Sqlite } fails { SqlError } {
     }
     if !has_mi {
         db.exec("ALTER TABLE memory ADD COLUMN merged_into TEXT")?
+    }
+    let has_ca = false
+    let has_ua = false
+    {
+        let tst = db.prepare("PRAGMA table_info(memory)")?
+        defer tst.finalize()
+        while tst.step()? {
+            let cn = tst.col_str(1)
+            if cn == "created_at" { has_ca = true }
+            if cn == "updated_at" { has_ua = true }
+        }
+    }
+    if !has_ca {
+        db.exec("ALTER TABLE memory ADD COLUMN created_at TEXT NOT NULL DEFAULT ''")?
+    }
+    if !has_ua {
+        db.exec("ALTER TABLE memory ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''")?
     }
     db.exec("""
         CREATE INDEX IF NOT EXISTS idx_memory_state ON memory(state);
@@ -104,10 +124,11 @@ pub fn upsert_memory_candidates(records: [MemoryRecordOut]) needs { Sqlite, std.
         existing_by_id.insert(ex.id.clone(), clone_mem_record(ex))
     }
 
+    let now_iso = epoch_ms_to_iso(now_epoch_ms())
     let st = db.prepare("""
-        INSERT INTO memory (id, v, text, kind, scope_type, scope_key, author, evidence, state, snoozed_until, always_on, merged_into)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET evidence = excluded.evidence
+        INSERT INTO memory (id, v, text, kind, scope_type, scope_key, author, evidence, state, snoozed_until, always_on, merged_into, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET evidence = excluded.evidence, updated_at = excluded.updated_at
     """)?
     defer st.finalize()
     db.exec("BEGIN IMMEDIATE")?
@@ -122,6 +143,15 @@ pub fn upsert_memory_candidates(records: [MemoryRecordOut]) needs { Sqlite, std.
                 last_seen: r.evidence.last_seen.clone(),
             }
         }
+        let updated_rec = clone_mem_record(r)
+        updated_rec.evidence = MemoryEvidenceOut {
+            distinct_phrasings: ev.distinct_phrasings,
+            sessions: ev.sessions.clone(),
+            first_seen: ev.first_seen.clone(),
+            last_seen: ev.last_seen.clone(),
+        }
+        existing_by_id.insert(r.id.clone(), move updated_rec)
+
         st.reset()
         st.bind_text(1, r.id)?
         st.bind_i64(2, r.v)?
@@ -134,13 +164,15 @@ pub fn upsert_memory_candidates(records: [MemoryRecordOut]) needs { Sqlite, std.
         st.bind_text(9, r.state)?
         match r.snoozed_until {
             .Some(su) => st.bind_text(10, su)?
-            .None => st.bind_text(10, "")? // will be fixed below if needed
+            .None => st.bind_text(10, "")?
         }
         st.bind_i64(11, if r.always_on { 1 } else { 0 })?
         match r.merged_into {
             .Some(mi) => st.bind_text(12, mi)?
             .None => st.bind_text(12, "")?
         }
+        st.bind_text(13, now_iso)?
+        st.bind_text(14, now_iso)?
         let _ = st.step()?
     }
     // Keep empty snoozed_until / merged_into as SQL NULL to match TS store byte-for-byte.
@@ -518,7 +550,9 @@ priv fn run_memory_mine(
     let mined = if changed_set is .Some(cs) && cs.len() == 0 {
         []
     } else {
-        let all_clusters = mine_corrective_clusters(db, repo_scope)
+        let all_clusters = mine_corrective_clusters(db, repo_scope) catch {
+            e => { std.sys.Stdio.eprintln("error: mining query failed: ${e.message}"); return 1 }
+        }
         let author = git_author_email()
         let filtered: Vec<MemoryRecordOut> = []
         for cl in all_clusters {
@@ -677,9 +711,15 @@ priv fn run_memory_report(
         } else {
             "all"
         }
-        let counts: Map<str, u64> = Map.new()
+        let sess_by_mem: Map<str, Set<str>> = Map.new()
         for v in rep.violations {
-            counts.insert(v.memory.id.clone(), v.sessions.len())
+            let sset = sess_by_mem.remove(v.memory.id) ?? Set.new()
+            for sid in v.sessions { let _ = sset.insert(sid.clone()) }
+            sess_by_mem.insert(v.memory.id.clone(), move sset)
+        }
+        let counts: Map<str, u64> = Map.new()
+        for mid in sess_by_mem.keys_view() {
+            if sess_by_mem.get_view(mid) is .Some(ss) { counts.insert(mid.clone(), ss.len()) }
         }
         let snap = SnapshotLine { v: 1, date: rep.generated_at.clone(), scope: move scope_lbl, counts: move counts }
         let ddir = data_dir()
@@ -719,7 +759,10 @@ priv fn run_memory_documented(argv: [str]) -> u8 needs { Sqlite, std.sys.Env, st
     let sources: Vec<str> = []
     let facts: Vec<DocumentedFactOut> = []
 
-    let ch = std.path.join(home_dir(), ".claude")
+    let ch = match std.sys.Env.var("SESSIONS_CLAUDE_DIR") {
+        .Some(cd) if !cd.is_empty() => std.path.parent(trim_trailing_slashes(cd)) ?? std.path.join(home_dir(), ".claude")
+        _ => std.path.join(home_dir(), ".claude")
+    }
     let candidates: Vec<(str, str)> = [
         ("~/.claude/CLAUDE.md", std.path.join(ch, "CLAUDE.md")),
         ("CLAUDE.md", std.path.join(container, "CLAUDE.md")),
@@ -856,25 +899,32 @@ priv fn run_memory_triage(action: str, argv: [str]) -> u8 needs { Sqlite, std.sy
     let db = open_memory_rw() catch { e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 } }
     defer db.close()
 
+    let now_ts = epoch_ms_to_iso(now_epoch_ms())
     if action == "reject" {
-        let st = db.prepare("UPDATE memory SET state = 'rejected', snoozed_until = NULL WHERE id = ?") catch {
-            e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
-        }
-        defer st.finalize()
-        let _ = try st.bind_text(1, id)
-        let _ = try st.step()
+        let ok = try {
+            let st = db.prepare("UPDATE memory SET state = 'rejected', snoozed_until = NULL, updated_at = ? WHERE id = ?")?
+            defer st.finalize()
+            st.bind_text(1, now_ts)?
+            st.bind_text(2, id)?
+            let _ = st.step()?
+            true
+        } catch { e => { std.sys.Stdio.eprintln("error: ${e.message}"); false } }
+        if !ok { return 1 }
         std.sys.Stdio.eprintln("  rejected $id")
         return 0
     }
     if action == "snooze" {
         let until = add_days_iso(today_iso_date(), SNOOZE_DAYS)
-        let st = db.prepare("UPDATE memory SET state = 'snoozed', snoozed_until = ? WHERE id = ?") catch {
-            e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
-        }
-        defer st.finalize()
-        let _ = try st.bind_text(1, until)
-        let _ = try st.bind_text(2, id)
-        let _ = try st.step()
+        let ok = try {
+            let st = db.prepare("UPDATE memory SET state = 'snoozed', snoozed_until = ?, updated_at = ? WHERE id = ?")?
+            defer st.finalize()
+            st.bind_text(1, until)?
+            st.bind_text(2, now_ts)?
+            st.bind_text(3, id)?
+            let _ = st.step()?
+            true
+        } catch { e => { std.sys.Stdio.eprintln("error: ${e.message}"); false } }
+        if !ok { return 1 }
         std.sys.Stdio.eprintln("  snoozed $id until $until")
         return 0
     }
@@ -909,65 +959,75 @@ priv fn run_memory_triage(action: str, argv: [str]) -> u8 needs { Sqlite, std.sy
         return 1
     }
 
-    let kept_id = id.clone()
-    if as_opt.is_some() {
-        let new_id = fingerprint_text(final_text)
-        if new_id != id {
-            let new_rec = clone_mem_record(rec)
-            new_rec.id = new_id.clone()
-            new_rec.text = final_text.clone()
-            upsert_memory_candidates([move new_rec]) catch {
-                e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
-            }
-            if (try db.prepare("UPDATE memory SET state = 'merged', merged_into = ?, snoozed_until = NULL WHERE id = ? OR merged_into = ?")) is .Ok(mst) {
-                defer mst.finalize()
-                let _ = try mst.bind_text(1, new_id)
-                let _ = try mst.bind_text(2, id)
-                let _ = try mst.bind_text(3, id)
-                let _ = try mst.step()
-            }
-            kept_id = move new_id
-        }
-    }
+    let target_id = if as_opt.is_some() { fingerprint_text(final_text) } else { id.clone() }
+    let rephrasing = as_opt.is_some() && target_id != id
 
-    // Check always-on budget when granting --always-on
-    if always_on_opt == .Some(true) {
+    let will_be_always_on = match always_on_opt {
+        .Some(v) => v
+        .None => rec.always_on
+    }
+    if will_be_always_on && (always_on_opt == .Some(true) || rephrasing) {
         let standing_count: u64 = 0
         let standing_chars: u64 = 0
         for r in all {
-            if r.state == "approved" && r.always_on && r.id != kept_id {
+            if r.state == "approved" && r.always_on && r.id != target_id && r.id != id {
                 standing_count += 1
-                standing_chars += r.text.len()
+                standing_chars += utf16_len(r.text)
             }
         }
-        if standing_count + 1 > ALWAYS_ON_MAX_ENTRIES || standing_chars + final_text.len() > ALWAYS_ON_MAX_CHARS {
+        if standing_count + 1 > ALWAYS_ON_MAX_ENTRIES || standing_chars + utf16_len(final_text) > ALWAYS_ON_MAX_CHARS {
             std.sys.Stdio.eprintln("error: --always-on refused: budget exceeded ($standing_count/$ALWAYS_ON_MAX_ENTRIES entries, $standing_chars/$ALWAYS_ON_MAX_CHARS chars)")
             return 1
         }
     }
 
-    if (try db.prepare("UPDATE memory SET state = 'approved', snoozed_until = NULL WHERE id = ?")) is .Ok(st) {
+    let kept_id = target_id.clone()
+    if rephrasing {
+        let new_rec = clone_mem_record(rec)
+        new_rec.id = kept_id.clone()
+        new_rec.text = final_text.clone()
+        upsert_memory_candidates([move new_rec]) catch {
+            e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+        }
+        let merge_ok = try {
+            let mst = db.prepare("UPDATE memory SET state = 'merged', merged_into = ?, snoozed_until = NULL, updated_at = ? WHERE id = ? OR merged_into = ?")?
+            defer mst.finalize()
+            mst.bind_text(1, kept_id)?
+            mst.bind_text(2, now_ts)?
+            mst.bind_text(3, id)?
+            mst.bind_text(4, id)?
+            let _ = mst.step()?
+            true
+        } catch { e => { std.sys.Stdio.eprintln("error: ${e.message}"); false } }
+        if !merge_ok { return 1 }
+    }
+
+    let write_ok = try {
+        let st = db.prepare("UPDATE memory SET state = 'approved', snoozed_until = NULL, updated_at = ? WHERE id = ?")?
         defer st.finalize()
-        let _ = try st.bind_text(1, kept_id)
-        let _ = try st.step()
-    }
-    if always_on_opt is .Some(ao) {
-        if (try db.prepare("UPDATE memory SET always_on = ? WHERE id = ?")) is .Ok(st) {
-            defer st.finalize()
-            let _ = try st.bind_i64(1, if ao { 1 } else { 0 })
-            let _ = try st.bind_text(2, kept_id)
-            let _ = try st.step()
+        st.bind_text(1, now_ts)?
+        st.bind_text(2, kept_id)?
+        let _ = st.step()?
+        if always_on_opt is .Some(ao) {
+            let st2 = db.prepare("UPDATE memory SET always_on = ?, updated_at = ? WHERE id = ?")?
+            defer st2.finalize()
+            st2.bind_i64(1, if ao { 1 } else { 0 })?
+            st2.bind_text(2, now_ts)?
+            st2.bind_text(3, kept_id)?
+            let _ = st2.step()?
         }
-    }
-    if canon_scope is .Some(cs) {
-        if (try db.prepare("UPDATE memory SET scope_type = ?, scope_key = ? WHERE id = ?")) is .Ok(st) {
-            defer st.finalize()
-            let _ = try st.bind_text(1, cs.kind)
-            let _ = try st.bind_text(2, cs.key)
-            let _ = try st.bind_text(3, kept_id)
-            let _ = try st.step()
+        if canon_scope is .Some(cs) {
+            let st3 = db.prepare("UPDATE memory SET scope_type = ?, scope_key = ?, updated_at = ? WHERE id = ?")?
+            defer st3.finalize()
+            st3.bind_text(1, cs.kind)?
+            st3.bind_text(2, cs.key)?
+            st3.bind_text(3, now_ts)?
+            st3.bind_text(4, kept_id)?
+            let _ = st3.step()?
         }
-    }
+        true
+    } catch { e => { std.sys.Stdio.eprintln("error: ${e.message}"); false } }
+    if !write_ok { return 1 }
 
     let notes: Vec<str> = []
     if always_on_opt == .Some(true) { notes.push("always-on") }
@@ -1282,14 +1342,17 @@ priv fn run_memory_import(argv: [str]) -> u8 needs { Sqlite, std.sys.Env, std.sy
     let records: Vec<MemoryRecordOut> = []
     let flagged: u64 = 0
     for m in bundle.memories {
-        if m.text.len() < MINE_MIN_TEXT_LEN || m.text.len() > MINE_MAX_TEXT_LEN { continue }
+        let tlen = utf16_len(m.text)
+        if tlen < MINE_MIN_TEXT_LEN || tlen > MINE_MAX_TEXT_LEN { continue }
+        let expected_id = fingerprint_text(m.text)
+        if m.id != expected_id { continue }
         if !is_scan_clean(m.text) {
             flagged += 1
             continue
         }
         records.push(MemoryRecordOut {
             v: MEMORY_SCHEMA_VERSION,
-            id: m.id.clone(),
+            id: move expected_id,
             text: m.text.clone(),
             kind: m.kind.clone(),
             scope: MemoryScopeOut { kind: m.scope.kind.clone(), key: m.scope.key.clone() },
@@ -1360,4 +1423,14 @@ pub fn run_memory_cli(
     if sub == "import" { return run_memory_import(rest) }
     std.sys.Stdio.eprintln("error: unknown subcommand: $sub")
     1
+}
+
+/// Count UTF-16 code units matching JS/TS `string.length` (BMP = 1, supplementary = 2).
+pub fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        let cp = char_as_u32(c)
+        n += if cp > 0xFFFFu32 { 2 } else { 1 }
+    }
+    n
 }

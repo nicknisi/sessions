@@ -59,6 +59,7 @@ pub struct ClaudeUserTurn {
 }
 
 pub struct ParsedUsageFile {
+    pub read_ok: bool
     pub events: Vec<UsageEvent>
     pub agent_types: Map<str, AgentNameEntry>
     pub user_turns: Vec<ClaudeUserTurn>
@@ -129,7 +130,7 @@ pub fn parse_claude_usage_file(path: str) -> ParsedUsageFile needs { Sqlite, std
     }
 
     let raw = std.sys.Fs.read(path) catch {
-        std.sys.IoError { .. } => return ParsedUsageFile { events: [], agent_types: move agent_types, user_turns: [] }
+        std.sys.IoError { .. } => return ParsedUsageFile { read_ok: false, events: [], agent_types: move agent_types, user_turns: [] }
     }
     let slice = raw.view_of()
     let pos: u64 = 0
@@ -168,6 +169,7 @@ pub fn parse_claude_usage_file(path: str) -> ParsedUsageFile needs { Sqlite, std
         if t != "assistant" { continue }
         let .Some(sid) = (c.opt_str("sessionId") ?? .None) else { continue }
         let .Some(ts) = (c.opt_str("timestamp") ?? .None) else { continue }
+        if parse_iso_ms(ts).is_none() { continue }
         let .Some(msg) = (c.opt_field("message") ?? .None) else { continue }
         let .Some(model) = (msg.opt_str("model") ?? .None) else { continue }
         let .Some(u) = (msg.opt_field("usage") ?? .None) else { continue }
@@ -233,7 +235,7 @@ pub fn parse_claude_usage_file(path: str) -> ParsedUsageFile needs { Sqlite, std
             agent: move agent_ref,
         })
     }
-    ParsedUsageFile { events: move events, agent_types: move agent_types, user_turns: move user_turns }
+    ParsedUsageFile { read_ok: true, events: move events, agent_types: move agent_types, user_turns: move user_turns }
 }
 
 // ——— Pi usage parser (src/report/parsers/pi.ts) ———
@@ -269,12 +271,12 @@ priv fn cursor_f64_opt(c: std.json.Cursor, key: str) -> Option<f64> {
     }
 }
 
-pub fn parse_pi_usage_file(path: str) -> ParsedUsageFile needs { std.sys.Fs } {
+pub fn parse_pi_usage_file(path: str) -> ParsedUsageFile needs { Sqlite, std.sys.Fs } {
     let events: Vec<UsageEvent> = []
     let agent_types: Map<str, AgentNameEntry> = Map.new()
     let sub_info = pi_subagent_info(path)
     let raw = std.sys.Fs.read(path) catch {
-        std.sys.IoError { .. } => return ParsedUsageFile { events: [], agent_types: Map.new(), user_turns: [] }
+        std.sys.IoError { .. } => return ParsedUsageFile { read_ok: false, events: [], agent_types: Map.new(), user_turns: [] }
     }
     let slice = raw.view_of()
     let sess_id = ""
@@ -303,6 +305,7 @@ pub fn parse_pi_usage_file(path: str) -> ParsedUsageFile needs { std.sys.Fs } {
         if t == "compaction" || t == "branch_summary" {
             if sess_id.is_empty() || cur_provider.is_empty() || cur_model.is_empty() || cur_faux { continue }
             let .Some(ts) = (c.opt_str("timestamp") ?? .None) else { continue }
+            if parse_iso_ms(ts).is_none() { continue }
             let .Some(u) = (c.opt_field("usage") ?? .None) else { continue }
             let inp = cursor_u64_field(u, "input")
             let outp = cursor_u64_field(u, "output")
@@ -347,6 +350,7 @@ pub fn parse_pi_usage_file(path: str) -> ParsedUsageFile needs { std.sys.Fs } {
         }
         if t != "message" || sess_id.is_empty() { continue }
         let .Some(ts) = (c.opt_str("timestamp") ?? .None) else { continue }
+        if parse_iso_ms(ts).is_none() { continue }
         let .Some(msg) = (c.opt_field("message") ?? .None) else { continue }
         if ((msg.opt_str("role") ?? .None) ?? "") != "assistant" { continue }
         let prov = (msg.opt_str("provider") ?? .None) ?? ((c.opt_str("provider") ?? .None) ?? "")
@@ -404,15 +408,15 @@ pub fn parse_pi_usage_file(path: str) -> ParsedUsageFile needs { std.sys.Fs } {
             agent: move agent_ref,
         })
     }
-    ParsedUsageFile { events: move events, agent_types: move agent_types, user_turns: [] }
+    ParsedUsageFile { read_ok: true, events: move events, agent_types: move agent_types, user_turns: [] }
 }
 
 // ——— Codex usage parser (src/report/parsers/codex.ts) ———
 
-pub fn parse_codex_usage_file(path: str) -> ParsedUsageFile needs { std.sys.Fs } {
+pub fn parse_codex_usage_file(path: str) -> ParsedUsageFile needs { Sqlite, std.sys.Fs } {
     let events: Vec<UsageEvent> = []
     let raw = std.sys.Fs.read(path) catch {
-        std.sys.IoError { .. } => return ParsedUsageFile { events: [], agent_types: Map.new(), user_turns: [] }
+        std.sys.IoError { .. } => return ParsedUsageFile { read_ok: false, events: [], agent_types: Map.new(), user_turns: [] }
     }
     let slice = raw.view_of()
     let sess_id = ""
@@ -438,6 +442,7 @@ pub fn parse_codex_usage_file(path: str) -> ParsedUsageFile needs { std.sys.Fs }
         if t != "event_msg" || sess_id.is_empty() || model.is_empty() { continue }
         if ((p.opt_str("type") ?? .None) ?? "") != "token_count" { continue }
         let .Some(ts) = (c.opt_str("timestamp") ?? .None) else { continue }
+        if parse_iso_ms(ts).is_none() { continue }
         let .Some(info) = (p.opt_field("info") ?? .None) else { continue }
         let .Some(u) = (info.opt_field("last_token_usage") ?? .None) else { continue }
         let raw_in = cursor_u64_field(u, "input_tokens")
@@ -454,7 +459,7 @@ pub fn parse_codex_usage_file(path: str) -> ParsedUsageFile needs { std.sys.Fs }
             tokens: UsageTokens { input: uncached_in, output: outp, cache_read: cached, cache_write: 0 },
         })
     }
-    ParsedUsageFile { events: move events, agent_types: Map.new(), user_turns: [] }
+    ParsedUsageFile { read_ok: true, events: move events, agent_types: Map.new(), user_turns: [] }
 }
 
 // ——— OpenCode usage parser (src/report/parsers/opencode.ts) ———
@@ -727,90 +732,95 @@ pub fn gather_all_usage(
     let cache_db: Option<Db> = if no_cache { .None } else { open_usage_cache_db() }
     defer { if cache_db is .Some(d) { d.close() } }
 
-    // Preload cached stats in one scan.
-    let cached_stat: Map<str, (f64, i64)> = Map.new()
-    if cache_db is .Some(cdb) {
-        if (try cdb.prepare("SELECT path, mtime_ms, size FROM files")) is .Ok(st) {
-            defer st.finalize()
-            while st.step() ?? false {
-                cached_stat.insert(st.col_str(0), (st.col_f64(1), st.col_i64(2)))
-            }
-        }
-    }
-
-    let all_events: Vec<UsageEvent> = []
-    let all_turns: Vec<ClaudeUserTurn> = []
-    let all_agents: Map<str, AgentNameEntry> = Map.new()
-
-    let to_write: Vec<(str, f64, i64, str, str, str)> = []
-
-    let st_get_row: Option<Stmt> = match cache_db {
-        .Some(cdb) => match try cdb.prepare("SELECT events, agent_types, user_turns FROM files WHERE path = ?") {
-            .Ok(s) => .Some(s)
-            .Err(_) => .None
-        }
-        .None => .None
-    }
-    defer { if st_get_row is .Some(s) { s.finalize() } }
-
+    // Stat active candidate sources once and index by path for single-scan cache hydration.
+    let active_sources: Vec<(str, str, f64, i64)> = []
+    let active_stat: Map<str, (f64, i64)> = Map.new()
     for src in sources {
         let st_opt = try std.sys.Fs.stat(src.1)
         let .Ok(st) = st_opt else { continue }
         let mtime_ms = st.modified.ns.to_f64() / 1_000_000.0
         let size = st.len.to_i64()
         if threshold_ms is .Some(th) && mtime_ms < th { continue }
+        active_stat.insert(src.1.clone(), (mtime_ms, size))
+        active_sources.push((src.0.clone(), src.1.clone(), mtime_ms, size))
+    }
 
-        let hit_cache = false
-        if cached_stat.lookup(src.1) is .Some((cm, cs)) && cs == size {
-            let diff = cm - mtime_ms
-            let ad = if diff < 0.0 { -diff } else { diff }
-            if ad < 1.0 {
-                if st_get_row is .Some(gs) {
-                    gs.reset()
-                    if (try gs.bind_text(1, src.1)) is .Ok(_) && (gs.step() ?? false) {
-                        let ev_j = gs.col_str(0)
-                        let ag_j = gs.col_str(1)
-                        let ut_j = gs.col_str(2)
-                        if (try std.json.decode<Vec<UsageEvent>>(ev_j)) is .Ok(evs) {
-                            for ev in evs { all_events.push(clone_usage_event(ev)) }
-                            if (try std.json.decode<Map<str, AgentNameEntry>>(ag_j)) is .Ok(am) {
-                                merge_agent_map(mut all_agents, am)
+    let all_events: Vec<UsageEvent> = []
+    let all_turns: Vec<ClaudeUserTurn> = []
+    let all_agents: Map<str, AgentNameEntry> = Map.new()
+    let hit_paths: Set<str> = Set.new()
+
+    // Single sequential scan over usage.db (eliminates 20k+ point lookups).
+    if cache_db is .Some(cdb) && !active_sources.is_empty() {
+        let q = if threshold_ms.is_some() {
+            "SELECT path, mtime_ms, size, events, agent_types, user_turns FROM files WHERE mtime_ms >= ?"
+        } else {
+            "SELECT path, mtime_ms, size, events, agent_types, user_turns FROM files"
+        }
+        if (try cdb.prepare(q)) is .Ok(st) {
+            defer st.finalize()
+            let bound_ok = match threshold_ms {
+                .Some(th) => (try st.bind_f64(1, th - 2.0)) is .Ok(_)
+                .None => true
+            }
+            if bound_ok {
+                while st.step() ?? false {
+                    let p = st.col_str(0)
+                    let .Some((lm, ls)) = active_stat.lookup(p) else { continue }
+                    let cs = st.col_i64(2)
+                    if cs != ls { continue }
+                    let diff = st.col_f64(1) - lm
+                    let ad = if diff < 0.0 { -diff } else { diff }
+                    if ad >= 1.0 { continue }
+                    let ev_j = st.col_str(3)
+                    let ag_j = st.col_str(4)
+                    let ut_j = st.col_str(5)
+                    if (try std.json.decode<Vec<UsageEvent>>(ev_j)) is .Ok(evs) {
+                        for ev in evs {
+                            if parse_iso_ms(ev.timestamp).is_some() {
+                                all_events.push(clone_usage_event(ev))
                             }
-                            if (try std.json.decode<Vec<ClaudeUserTurn>>(ut_j)) is .Ok(uts) {
-                                for ut in uts {
-                                    all_turns.push(ClaudeUserTurn { session_id: ut.session_id.clone(), at: ut.at, text: ut.text.clone() })
-                                }
-                            }
-                            hit_cache = true
                         }
+                        if (try std.json.decode<Map<str, AgentNameEntry>>(ag_j)) is .Ok(am) {
+                            merge_agent_map(mut all_agents, am)
+                        }
+                        if (try std.json.decode<Vec<ClaudeUserTurn>>(ut_j)) is .Ok(uts) {
+                            for ut in uts {
+                                all_turns.push(ClaudeUserTurn { session_id: ut.session_id.clone(), at: ut.at, text: ut.text.clone() })
+                            }
+                        }
+                        let _ = hit_paths.insert(move p)
                     }
                 }
             }
         }
+    }
 
-        if !hit_cache {
-            let parsed = if src.0 == "claude" {
-                parse_claude_usage_file(src.1)
-            } else if src.0 == "pi" {
-                parse_pi_usage_file(src.1)
-            } else {
-                parse_codex_usage_file(src.1)
-            }
-            if cache_db.is_some() {
-                to_write.push((
-                    src.1.clone(),
-                    mtime_ms,
-                    size,
-                    std.json.encode(parsed.events),
-                    std.json.encode(parsed.agent_types),
-                    std.json.encode(parsed.user_turns),
-                ))
-            }
-            for ev in parsed.events { all_events.push(clone_usage_event(ev)) }
-            merge_agent_map(mut all_agents, parsed.agent_types)
-            for ut in parsed.user_turns {
-                all_turns.push(ClaudeUserTurn { session_id: ut.session_id.clone(), at: ut.at, text: ut.text.clone() })
-            }
+    let to_write: Vec<(str, f64, i64, str, str, str)> = []
+    for src in active_sources {
+        if hit_paths.contains(src.1) { continue }
+        let parsed = if src.0 == "claude" {
+            parse_claude_usage_file(src.1)
+        } else if src.0 == "pi" {
+            parse_pi_usage_file(src.1)
+        } else {
+            parse_codex_usage_file(src.1)
+        }
+        // Only cache files that were actually read successfully; transient read errors stay retryable.
+        if parsed.read_ok && cache_db.is_some() {
+            to_write.push((
+                src.1.clone(),
+                src.2,
+                src.3,
+                std.json.encode(parsed.events),
+                std.json.encode(parsed.agent_types),
+                std.json.encode(parsed.user_turns),
+            ))
+        }
+        for ev in parsed.events { all_events.push(clone_usage_event(ev)) }
+        merge_agent_map(mut all_agents, parsed.agent_types)
+        for ut in parsed.user_turns {
+            all_turns.push(ClaudeUserTurn { session_id: ut.session_id.clone(), at: ut.at, text: ut.text.clone() })
         }
     }
 
