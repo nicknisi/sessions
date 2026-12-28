@@ -81,6 +81,10 @@ jobs:
           & $installScript -Version $env:BLOOD_VERSION -InstallRoot "$env:LOCALAPPDATA\Programs\Blood" -NoPathUpdate
           "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
+      - name: Fetch Blood dependencies
+        working-directory: blood
+        run: blood pkg fetch
+
       - name: Compile binary (Unix)
         if: runner.os != 'Windows'
         shell: bash

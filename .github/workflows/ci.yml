@@ -124,6 +124,9 @@ jobs:
         run: |
           curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Fetch Blood dependencies
+        working-directory: blood
+        run: blood pkg fetch
       - name: Check Blood sources
         working-directory: blood
         run: blood check
@@ -155,6 +158,9 @@ jobs:
           Invoke-WebRequest -Uri 'https://blood-lang.org/install.ps1' -OutFile $installScript -UseBasicParsing
           & $installScript -Version $env:BLOOD_VERSION -InstallRoot "$env:LOCALAPPDATA\Programs\Blood" -NoPathUpdate
           "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Fetch Blood dependencies
+        working-directory: blood
+        run: blood pkg fetch
       - name: Check Blood sources
         working-directory: blood
         run: blood check
