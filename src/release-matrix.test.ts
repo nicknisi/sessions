@@ -17,35 +17,34 @@ import { isDirectRun, isOneOffNpxRun, resolveNativeBinary } from '../npm/bin/ses
 // named `sessions-<os>-<arch>` with the tokens mise recognizes.
 const workflow = readFileSync(join(import.meta.dir, '..', '.github', 'workflows', 'release.yml'), 'utf8');
 
-// (bun compile target, published artifact base name)
-const EXPECTED: ReadonlyArray<readonly [string, string]> = [
-  ['bun-darwin-arm64', 'sessions-darwin-arm64'],
-  ['bun-darwin-x64', 'sessions-darwin-x86_64'],
-  ['bun-linux-x64', 'sessions-linux-x86_64'],
-  ['bun-linux-arm64', 'sessions-linux-arm64'],
-  ['bun-windows-x64', 'sessions-windows-x86_64'],
+// (runner OS, blood --target flag or empty for native, published artifact base name)
+const EXPECTED: ReadonlyArray<readonly [string, string, string]> = [
+  ['macos-latest', '', 'sessions-darwin-arm64'],
+  ['macos-latest', 'macos-x64', 'sessions-darwin-x86_64'],
+  ['ubuntu-latest', '', 'sessions-linux-x86_64'],
+  ['ubuntu-24.04-arm', '', 'sessions-linux-arm64'],
+  ['windows-latest', '', 'sessions-windows-x86_64'],
 ];
 
-const POSIX_EXPECTED = EXPECTED.filter(([t]) => !t.includes('windows'));
+const POSIX_EXPECTED = EXPECTED.filter(([, , a]) => !a.includes('windows')).map(([os, , a]) => [os, a] as const);
 
 describe('release matrix', () => {
-  for (const [target, artifact] of EXPECTED) {
-    test(`${target} -> ${artifact}`, () => {
-      expect(workflow).toContain(`target: ${target}`);
+  for (const [os, target, artifact] of EXPECTED) {
+    test(`${os}${target ? ` (${target})` : ''} -> ${artifact}`, () => {
+      expect(workflow).toContain(`os: ${os}`);
+      if (target) expect(workflow).toContain(`target: ${target}`);
       expect(workflow).toContain(`artifact: ${artifact}`);
     });
   }
 
-  test('every matrix target has exactly one artifact', () => {
-    const targets = [...workflow.matchAll(/^\s*target: (\S+)/gm)].map((m) => m[1]);
+  test('every matrix entry has exactly one artifact', () => {
     const artifacts = [...workflow.matchAll(/^\s*artifact: (\S+)/gm)].map((m) => m[1]);
-    expect(targets.sort()).toEqual(EXPECTED.map(([t]) => t).sort());
-    expect(artifacts.sort()).toEqual(EXPECTED.map(([, a]) => a).sort());
+    expect(artifacts.sort()).toEqual(EXPECTED.map(([, , a]) => a).sort());
   });
 
   test('linux arm64 counterpart matches x86_64 naming convention', () => {
-    const linux = EXPECTED.filter(([, a]) => a.startsWith('sessions-linux-'));
-    expect(linux.map(([, a]) => a).sort()).toEqual(['sessions-linux-arm64', 'sessions-linux-x86_64']);
+    const linux = EXPECTED.filter(([, , a]) => a.startsWith('sessions-linux-'));
+    expect(linux.map(([, , a]) => a).sort()).toEqual(['sessions-linux-arm64', 'sessions-linux-x86_64']);
   });
 });
 

@@ -1,0 +1,12 @@
+namespace sessions_blood
+
+pub fn render_report_html(r: UsageReportOut) -> str {
+    let payload = std.json.encode(r).replace("<", "\\u003c")
+    let out = std.bytes.Bytes.with_capacity(EMBEDDED_REPORT_RENDERER_JS.len() + payload.len() + 512)
+    out.push_str("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>AI Usage Report</title></head><body>\n<script>")
+    out.push_str(EMBEDDED_REPORT_RENDERER_JS)
+    out.push_str("</script>\n<script>(function(){var d=")
+    out.push_str(payload)
+    out.push_str(";var h=globalThis.__sessionsRenderReport(d);document.open();document.write(h);document.close();})();</script>\n</body></html>\n")
+    out.to_str() ?? ""
+}

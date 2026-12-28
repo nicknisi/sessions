@@ -1,0 +1,310 @@
+namespace sessions_blood
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct VaultEntry {
+    pub tool: str
+    pub cwd: str
+    pub session_id: str
+    pub mtime: f64
+    pub size: i64
+    pub archived_at: str
+    pub vault_path: str
+}
+
+pub fn vault_manifest_path(dir: str) -> str {
+    std.path.join(dir, "manifest.json")
+}
+
+priv fn encode_vault_filename(orig_path: str) -> str {
+    let base = orig_path.replace("/", "-")
+    let i: u64 = 0
+    let b = std.bytes.of_str(base)
+    while i < b.len() && b[i] == '-' { i += 1 }
+    let trimmed = if i < base.len() { base[i..base.len()].clone() } else { "session" }
+    if trimmed.ends_with(".jsonl") { move trimmed } else { "$trimmed.jsonl" }
+}
+
+priv fn is_vault_tool(tool: str) -> bool {
+    tool == "claude" || tool == "pi" || tool == "codex" || tool == "opencode"
+}
+
+pub fn load_vault_manifest(dir: str) -> Map<str, VaultEntry> needs { std.sys.Fs } {
+    let out: Map<str, VaultEntry> = Map.new()
+    let p = vault_manifest_path(dir)
+    if !(std.sys.Fs.exists(p) ?? false) { return move out }
+    let raw = std.sys.Fs.read_text(p) catch {
+        std.sys.IoError { .. } => return move out
+        std.Malformed { .. } => return move out
+    }
+    // Fast path: single-pass typed decode avoids building an intermediate Value AST
+    // and re-encoding/re-decoding 16k+ manifest entries on large vaults.
+    if (try std.json.decode<Map<str, VaultEntry>>(raw)) is .Ok(fast) {
+        let all_valid = for k in fast.keys_view() {
+            if fast.get_view(k) is .Some(e) && !is_vault_tool(e.tool) { break false }
+        } else { true }
+        if all_valid { return move fast }
+        for k in fast.keys_view() {
+            if fast.get_view(k) is .Some(e) && is_vault_tool(e.tool) {
+                out.insert(k.clone(), VaultEntry {
+                    tool: e.tool.clone(),
+                    cwd: e.cwd.clone(),
+                    session_id: e.session_id.clone(),
+                    mtime: e.mtime,
+                    size: e.size,
+                    archived_at: e.archived_at.clone(),
+                    vault_path: e.vault_path.clone(),
+                })
+            }
+        }
+        return move out
+    }
+    // Tolerant fallback: keep valid entries even if one entry in manifest.json has a bad shape.
+    let decoded = std.json.decode<Map<str, std.json.Value>>(raw) catch {
+        std.json.Bad { .. } => return move out
+    }
+    for key in decoded.keys_view() {
+        let .Some(val) = decoded.get_view(key) else { continue }
+        let enc = val.encode()
+        if (try std.json.decode<VaultEntry>(enc)) is .Ok(entry) {
+            if is_vault_tool(entry.tool) {
+                out.insert(key.clone(), move entry)
+            }
+        }
+    }
+    move out
+}
+
+pub fn save_vault_manifest(dir: str, manifest: Map<str, VaultEntry>) needs { Sqlite, std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let path = vault_manifest_path(dir)
+    let tmp = "$path.tmp-${now_epoch_ms()}"
+    let body = std.json.encode(manifest)
+    let _ = try std.sys.write_text(tmp, body)
+    let _ = try std.sys.Fs.rename(tmp, path)
+}
+
+pub fn subagents_dir_for(transcript_path: str) -> str {
+    let stem = if transcript_path.ends_with(".jsonl") {
+        transcript_path[0..(transcript_path.len() - 6)].clone()
+    } else {
+        transcript_path.clone()
+    }
+    std.path.join(stem, "subagents")
+}
+
+priv fn copy_subagent_dir(src: str, dst: str) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(src) ?? false) { return }
+    let entries = std.sys.Fs.list(src) catch { std.sys.IoError { .. } => return }
+    let _ = try std.sys.Fs.make_dir_all(dst)
+    for e in entries {
+        if !(e.kind is .File) { continue }
+        let from = std.path.join(src, e.name)
+        let to = std.path.join(dst, e.name)
+        let st_src = std.sys.Fs.stat(from) catch { std.sys.IoError { .. } => continue }
+        if (try std.sys.Fs.stat(to)) is .Ok(st_dst) && st_dst.len == st_src.len { continue }
+        if (try std.sys.Fs.read(from)) is .Ok(bytes) {
+            let _ = try std.sys.Fs.write(to, bytes)
+        }
+    }
+}
+
+/// Copy one transcript into the durable vault, mutating `manifest` in place.
+/// Returns true if a copy was written/updated, false if unchanged or skipped.
+pub fn archive_file_to_vault(
+    orig_path: str,
+    tool: str,
+    cwd: str,
+    session_id: str,
+    mtime: f64,
+    size: i64,
+    raw_bytes: [u8],
+    mut manifest: Map<str, VaultEntry>,
+    dir: str,
+) -> bool needs { Sqlite, std.sys.Fs } {
+    if tool != "claude" && tool != "pi" && tool != "codex" && tool != "opencode" { return false }
+    if orig_path.starts_with(dir) { return false }
+    if manifest.get_view(orig_path) is .Some(prev) {
+        let diff = prev.mtime - mtime
+        let abs_diff = if diff < 0.0 { -diff } else { diff }
+        if prev.size == size && abs_diff < 1.0 && (std.sys.Fs.exists(prev.vault_path) ?? false) {
+            return false
+        }
+    }
+    let tool_dir = std.path.join(dir, tool)
+    let _ = try std.sys.Fs.make_dir_all(tool_dir)
+    let vp = std.path.join(tool_dir, encode_vault_filename(orig_path))
+    // Always archive the validated `raw_bytes` supplied by the caller so a corrupt
+    // live file recovered from the vault never overwrites its own good archive copy.
+    let copy_vec: Vec<u8> = Vec.with_capacity(raw_bytes.len())
+    for b in raw_bytes { copy_vec.push(b) }
+    if (try std.sys.Fs.write(vp, copy_vec)) is .Err(_) { return false }
+    if tool == "claude" {
+        copy_subagent_dir(subagents_dir_for(orig_path), subagents_dir_for(vp))
+    }
+    manifest.insert(orig_path.clone(), VaultEntry {
+        tool: tool.clone(),
+        cwd: cwd.clone(),
+        session_id: session_id.clone(),
+        mtime,
+        size,
+        archived_at: epoch_ms_to_iso(now_epoch_ms()),
+        vault_path: move vp,
+    })
+    true
+}
+
+priv fn live_source_present(orig_path: str) -> bool needs { Sqlite, std.sys.Env, std.sys.Fs } {
+    if is_opencode_path(orig_path) {
+        return read_opencode_session_bytes(orig_path).is_some()
+    }
+    std.sys.Fs.exists(orig_path) ?? false
+}
+
+priv fn format_bytes_human(n: u64) -> str {
+    if n < 1024 { return "$n B" }
+    let kb_x10 = (n * 10) / 1024
+    if kb_x10 < 10240 {
+        return "${kb_x10 / 10}.${kb_x10 % 10} KB"
+    }
+    let mb_x10 = (n * 10) / (1024 * 1024)
+    if mb_x10 < 10240 {
+        return "${mb_x10 / 10}.${mb_x10 % 10} MB"
+    }
+    let gb_x10 = (n * 10) / (1024 * 1024 * 1024)
+    "${gb_x10 / 10}.${gb_x10 % 10} GB"
+}
+
+pub fn vault_status_report(dir: str) -> str needs { Sqlite, std.sys.Env, std.sys.Fs } {
+    let manifest = load_vault_manifest(dir)
+    let per_count: Map<str, u64> = Map.new()
+    let per_bytes: Map<str, u64> = Map.new()
+    let total_bytes: u64 = 0
+    let vault_only: u64 = 0
+    let total_entries = manifest.len()
+    for path in manifest.keys_view() {
+        let .Some(entry) = manifest.get_view(path) else { continue }
+        let b: u64 = match try std.sys.Fs.stat(entry.vault_path) {
+            .Ok(st) => st.len
+            .Err(_) => 0
+        }
+        total_bytes += b
+        let pc = per_count.lookup(entry.tool) ?? 0u64
+        per_count.insert(entry.tool.clone(), pc + 1)
+        let pb = per_bytes.lookup(entry.tool) ?? 0u64
+        per_bytes.insert(entry.tool.clone(), pb + b)
+        if !live_source_present(path) { vault_only += 1 }
+    }
+    let pl = if total_entries == 1 { "" } else { "s" }
+    let lines: Vec<str> = [
+        "vault: $dir",
+        "  $total_entries archived session$pl, ${format_bytes_human(total_bytes)} total",
+    ]
+    let tools: Vec<str> = []
+    for k in per_count.keys_view() { tools.push(k.clone()) }
+    tools.sort()
+    for t in tools {
+        let cnt = per_count.lookup(t) ?? 0u64
+        let by = per_bytes.lookup(t) ?? 0u64
+        lines.push("  $t: $cnt (${format_bytes_human(by)})")
+    }
+    lines.push("  vault-only (source gone): $vault_only")
+    std.text.join(lines, "\n")
+}
+
+pub fn vault_inspect_report(dir: str, target: str) -> (str, bool) needs { Sqlite, std.sys.Env, std.sys.Fs } {
+    let manifest = load_vault_manifest(dir)
+    let matched_path = ""
+    let matched_entry: Option<VaultEntry> = .None
+    if manifest.get_view(target) is .Some(e) {
+        matched_path = target.clone()
+        matched_entry = .Some(VaultEntry {
+            tool: e.tool.clone(), cwd: e.cwd.clone(), session_id: e.session_id.clone(),
+            mtime: e.mtime, size: e.size, archived_at: e.archived_at.clone(), vault_path: e.vault_path.clone(),
+        })
+    } else {
+        for p in manifest.keys_view() {
+            if manifest.get_view(p) is .Some(e) && e.session_id == target {
+                matched_path = p.clone()
+                matched_entry = .Some(VaultEntry {
+                    tool: e.tool.clone(), cwd: e.cwd.clone(), session_id: e.session_id.clone(),
+                    mtime: e.mtime, size: e.size, archived_at: e.archived_at.clone(), vault_path: e.vault_path.clone(),
+                })
+                break
+            }
+        }
+    }
+    let .Some(entry) = matched_entry else {
+        return ("vault: no archived session for \"$target\" (not an archived path or session id)", false)
+    }
+    let live = live_source_present(matched_path)
+    let archived = std.sys.Fs.exists(entry.vault_path) ?? false
+    let status = if live && archived {
+        "live + archived"
+    } else if archived {
+        "archived (source gone)"
+    } else if live {
+        "source only (vault copy missing)"
+    } else {
+        "missing (source and vault copy both gone)"
+    }
+    let text = std.text.join([
+        "path:       $matched_path",
+        "tool:       ${entry.tool}",
+        "sessionId:  ${entry.session_id}",
+        "cwd:        ${entry.cwd}",
+        "mtime:      ${entry.mtime}",
+        "size:       ${entry.size}",
+        "archivedAt: ${entry.archived_at}",
+        "vaultPath:  ${entry.vault_path}",
+        "status:     $status",
+    ], "\n")
+    (move text, true)
+}
+
+pub fn run_vault_cli(argv: [str]) -> u8 needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if argv.len() == 0 || argv[0] == "-h" || argv[0] == "--help" {
+        std.sys.Stdio.eprintln("""
+sessions vault - inspect the durable transcript archive
+
+Every parseable transcript is copied into the vault on each index refresh, so a
+session survives its source file being garbage-collected by the vendor. The vault
+lives at ~/.local/share/sessions/archive (override: SESSIONS_ARCHIVE_DIR).
+
+Usage:
+  sessions vault status              Per-tool counts, total bytes, vault-only count
+  sessions vault inspect <target>    Show one entry by original path or session id
+""")
+        return 0
+    }
+    let sub = argv[0]
+    if sub == "status" {
+        write_stdout("${vault_status_report(archive_dir())}\n")
+        return 0
+    }
+    if sub == "inspect" {
+        if argv.len() < 2 {
+            std.sys.Stdio.eprintln("error: inspect requires a path or session id")
+            return 1
+        }
+        let (text, found) = vault_inspect_report(archive_dir(), argv[1])
+        if !found {
+            std.sys.Stdio.eprintln(text)
+            return 1
+        }
+        write_stdout("$text\n")
+        return 0
+    }
+    std.sys.Stdio.eprintln("error: unknown vault subcommand: $sub (expected status or inspect)")
+    1
+}
+
+pub fn vault_archiving_enabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("SESSIONS_ARCHIVE") {
+        .Some(v) => {
+            let lo = ascii_lower(v.trim())
+            lo != "0" && lo != "false" && lo != "no" && lo != "off"
+        }
+        .None => true
+    }
+}

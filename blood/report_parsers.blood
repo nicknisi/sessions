@@ -1,0 +1,855 @@
+namespace sessions_blood
+
+priv const USAGE_CACHE_VERSION: i64 = 5
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct UsageTokens {
+    pub input: u64 = 0
+    pub output: u64 = 0
+    pub cache_read: u64 = 0
+    pub cache_write: u64 = 0
+    @std.Json(omit_empty: true)
+    pub cache_write1h: Option<u64> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UsageAgentRef {
+    pub id: str
+    @std.Json(rename: "type")
+    pub kind: str
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct UsageEvent {
+    pub tool: str
+    pub provider: str
+    pub model: str
+    pub timestamp: str
+    pub session_id: str
+    @std.Json(omit_empty: true)
+    pub project_path: Option<str> = .None
+    pub tokens: UsageTokens
+    @std.Json(rename: "costUSD", omit_empty: true)
+    pub cost_usd: Option<f64> = .None
+    @std.Json(omit_empty: true)
+    pub branch: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub speed: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub dedup_key: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub agent: Option<UsageAgentRef> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AgentNameEntry {
+    @std.Json(rename: "type")
+    pub kind: str
+    pub strong: bool
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ClaudeUserTurn {
+    pub session_id: str
+    pub at: i64
+    pub text: str
+}
+
+pub struct ParsedUsageFile {
+    pub read_ok: bool
+    pub events: Vec<UsageEvent>
+    pub agent_types: Map<str, AgentNameEntry>
+    pub user_turns: Vec<ClaudeUserTurn>
+}
+
+pub fn usage_event_total_tokens(t: UsageTokens) -> u64 {
+    t.input + t.output + t.cache_read + t.cache_write
+}
+
+pub fn clone_usage_event(e: UsageEvent) -> UsageEvent {
+    UsageEvent {
+        tool: e.tool.clone(),
+        provider: e.provider.clone(),
+        model: e.model.clone(),
+        timestamp: e.timestamp.clone(),
+        session_id: e.session_id.clone(),
+        project_path: e.project_path.clone(),
+        tokens: UsageTokens {
+            input: e.tokens.input,
+            output: e.tokens.output,
+            cache_read: e.tokens.cache_read,
+            cache_write: e.tokens.cache_write,
+            cache_write1h: e.tokens.cache_write1h,
+        },
+        cost_usd: e.cost_usd,
+        branch: e.branch.clone(),
+        speed: e.speed.clone(),
+        dedup_key: e.dedup_key.clone(),
+        agent: match e.agent {
+            .Some(a) => .Some(UsageAgentRef { id: a.id.clone(), kind: a.kind.clone() })
+            .None => .None
+        },
+    }
+}
+
+// ——— Claude Code usage parser (src/report/parsers/claude-code.ts) ———
+
+priv fn claude_file_agent_id(path: str) -> Option<str> {
+    if !path.contains("/subagents/") { return .None }
+    let bn = basename_of(path)
+    if bn.starts_with("agent-") && bn.ends_with(".jsonl") && bn.len() > 12 {
+        return .Some(bn[6..(bn.len() - 6)].clone())
+    }
+    .None
+}
+
+priv fn read_claude_agent_meta(jsonl_path: str) -> Option<str> needs { std.sys.Fs } {
+    if !jsonl_path.ends_with(".jsonl") { return .None }
+    let meta_p = "${jsonl_path[0..(jsonl_path.len() - 6)]}.meta.json"
+    let raw = std.sys.Fs.read(meta_p) catch { std.sys.IoError { .. } => return .None }
+    let c = std.json.Cursor.new(raw.view_of())
+    match c.opt_str("agentType") ?? .None {
+        .Some(at) if !at.is_empty() => .Some(move at)
+        _ => .None
+    }
+}
+
+pub fn parse_claude_usage_file(path: str) -> ParsedUsageFile needs { Sqlite, std.sys.Fs } {
+    let events: Vec<UsageEvent> = []
+    let agent_types: Map<str, AgentNameEntry> = Map.new()
+    let user_turns: Vec<ClaudeUserTurn> = []
+
+    let file_agent_id = claude_file_agent_id(path)
+    if file_agent_id is .Some(faid) {
+        if read_claude_agent_meta(path) is .Some(mt) {
+            agent_types.insert(faid.clone(), AgentNameEntry { kind: move mt, strong: true })
+        }
+    }
+
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return ParsedUsageFile { read_ok: false, events: [], agent_types: move agent_types, user_turns: [] }
+    }
+    let slice = raw.view_of()
+    let pos: u64 = 0
+    while next_line_slice(slice, pos) is .Some((s, e, next)) {
+        pos = next
+        if e <= s { continue }
+        let line = slice[s..e]
+        let c = std.json.Cursor.new(line)
+        let t = (c.opt_str("type") ?? .None) ?? ""
+        if t == "user" {
+            if (c.opt_field("toolUseResult") ?? .None) is .Some(tur) {
+                let aid = (tur.opt_str("agentId") ?? .None) ?? ""
+                let atype = (tur.opt_str("agentType") ?? .None) ?? ""
+                if !aid.is_empty() && !atype.is_empty() && !agent_types.contains(aid) {
+                    agent_types.insert(move aid, AgentNameEntry { kind: move atype, strong: false })
+                }
+            }
+            if (c.opt_str("sessionId") ?? .None) is .Some(sid) && (c.opt_str("timestamp") ?? .None) is .Some(ts) {
+                if parse_iso_ms(ts) is .Some(at_ms) {
+                    if (c.opt_field("message") ?? .None) is .Some(msg) {
+                        if (msg.opt_field("content") ?? .None) is .Some(cf) {
+                            let txt = strip_injected(extract_cursor_text_blocks(cf, "text", "input_text")).trim()
+                            if !txt.is_empty() && is_genuine_user_turn(c, txt) {
+                                user_turns.push(ClaudeUserTurn {
+                                    session_id: move sid,
+                                    at: at_ms,
+                                    text: cap_str(txt, 200),
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if t != "assistant" { continue }
+        let .Some(sid) = (c.opt_str("sessionId") ?? .None) else { continue }
+        let .Some(ts) = (c.opt_str("timestamp") ?? .None) else { continue }
+        if parse_iso_ms(ts).is_none() { continue }
+        let .Some(msg) = (c.opt_field("message") ?? .None) else { continue }
+        let .Some(model) = (msg.opt_str("model") ?? .None) else { continue }
+        let .Some(u) = (msg.opt_field("usage") ?? .None) else { continue }
+
+        let inp_i = (u.opt_i64("input_tokens") ?? .None) ?? 0
+        let out_i = (u.opt_i64("output_tokens") ?? .None) ?? 0
+        let cr_i = (u.opt_i64("cache_read_input_tokens") ?? .None) ?? 0
+        let cw_i = (u.opt_i64("cache_creation_input_tokens") ?? .None) ?? 0
+        let cw1h_i: i64 = match u.opt_field("cache_creation") ?? .None {
+            .Some(cc) => (cc.opt_i64("ephemeral_1h_input_tokens") ?? .None) ?? 0
+            .None => 0
+        }
+        let speed_opt: Option<str> = match u.opt_str("speed") ?? .None {
+            .Some(sp) if sp == "standard" || sp == "fast" => .Some(move sp)
+            _ => .None
+        }
+        let dedup_opt: Option<str> = match msg.opt_str("id") ?? .None {
+            .Some(mid) if !mid.is_empty() => {
+                let rid = (c.opt_str("requestId") ?? .None) ?? ""
+                .Some("$mid|$rid")
+            }
+            _ => .None
+        }
+        let rec_aid: Option<str> = match c.opt_str("agentId") ?? .None {
+            .Some(a) if !a.is_empty() => .Some(move a)
+            _ => match c.opt_field("data") ?? .None {
+                .Some(df) => match df.opt_str("agentId") ?? .None {
+                    .Some(a) if !a.is_empty() => .Some(move a)
+                    _ => .None
+                }
+                .None => .None
+            }
+        }
+        let eff_aid: Option<str> = match rec_aid {
+            .Some(a) => .Some(move a)
+            .None => {
+                let is_side = (c.opt_bool("isSidechain") ?? .None) ?? false
+                if is_side || file_agent_id.is_some() { file_agent_id.clone() } else { .None }
+            }
+        }
+        let agent_ref: Option<UsageAgentRef> = match eff_aid {
+            .Some(aid) => .Some(UsageAgentRef { id: move aid, kind: "unknown" })
+            .None => .None
+        }
+        events.push(UsageEvent {
+            tool: "claude-code",
+            provider: "anthropic",
+            model: move model,
+            timestamp: move ts,
+            session_id: move sid,
+            project_path: c.opt_str("cwd") ?? .None,
+            tokens: UsageTokens {
+                input: if inp_i > 0 { inp_i.to_u64() } else { 0 },
+                output: if out_i > 0 { out_i.to_u64() } else { 0 },
+                cache_read: if cr_i > 0 { cr_i.to_u64() } else { 0 },
+                cache_write: if cw_i > 0 { cw_i.to_u64() } else { 0 },
+                cache_write1h: if cw1h_i > 0 { .Some(cw1h_i.to_u64()) } else { .None },
+            },
+            cost_usd: .None,
+            branch: c.opt_str("gitBranch") ?? .None,
+            speed: move speed_opt,
+            dedup_key: move dedup_opt,
+            agent: move agent_ref,
+        })
+    }
+    ParsedUsageFile { read_ok: true, events: move events, agent_types: move agent_types, user_turns: move user_turns }
+}
+
+// ——— Pi usage parser (src/report/parsers/pi.ts) ———
+
+priv fn is_faux_pi(provider: str, model: str, api: str) -> bool {
+    provider == "faux" || model == "faux-1" || api == "faux" || api.starts_with("faux:")
+}
+
+priv fn pi_subagent_info(path: str) -> Option<(str, str)> {
+    // Pattern: .../<ts>_<parentUuid>/<dispatch>/<run-N>/<file>.jsonl
+    let parts = path.split("/")
+    if parts.len() < 4 { return .None }
+    let n = parts.len()
+    let run_seg = parts[n - 2]
+    if !run_seg.starts_with("run-") { return .None }
+    let disp_seg = parts[n - 3]
+    let par_seg = parts[n - 4]
+    let .Some(uid) = trailing_uuid(par_seg) else { return .None }
+    .Some((move uid, "$disp_seg/$run_seg"))
+}
+
+priv fn cursor_u64_field(c: std.json.Cursor, key: str) -> u64 {
+    match c.opt_i64(key) ?? .None {
+        .Some(v) if v > 0 => v.to_u64()
+        _ => 0
+    }
+}
+
+priv fn cursor_f64_opt(c: std.json.Cursor, key: str) -> Option<f64> {
+    match c.opt_field(key) ?? .None {
+        .Some(f) => try f.as_f64()
+        .None => .None
+    }
+}
+
+pub fn parse_pi_usage_file(path: str) -> ParsedUsageFile needs { Sqlite, std.sys.Fs } {
+    let events: Vec<UsageEvent> = []
+    let agent_types: Map<str, AgentNameEntry> = Map.new()
+    let sub_info = pi_subagent_info(path)
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return ParsedUsageFile { read_ok: false, events: [], agent_types: Map.new(), user_turns: [] }
+    }
+    let slice = raw.view_of()
+    let sess_id = ""
+    let sess_cwd: Option<str> = .None
+    let cur_provider = ""
+    let cur_model = ""
+    let cur_faux = false
+
+    let pos: u64 = 0
+    while next_line_slice(slice, pos) is .Some((s, e, next)) {
+        pos = next
+        if e <= s { continue }
+        let c = std.json.Cursor.new(slice[s..e])
+        let t = (c.opt_str("type") ?? .None) ?? ""
+        if t == "session" {
+            sess_id = (c.opt_str("id") ?? .None) ?? ""
+            sess_cwd = c.opt_str("cwd") ?? .None
+            continue
+        }
+        if t == "model_change" {
+            if (c.opt_str("provider") ?? .None) is .Some(p) && !p.is_empty() { cur_provider = move p }
+            if (c.opt_str("modelId") ?? .None) is .Some(m) && !m.is_empty() { cur_model = move m }
+            cur_faux = is_faux_pi(cur_provider, cur_model, "")
+            continue
+        }
+        if t == "compaction" || t == "branch_summary" {
+            if sess_id.is_empty() || cur_provider.is_empty() || cur_model.is_empty() || cur_faux { continue }
+            let .Some(ts) = (c.opt_str("timestamp") ?? .None) else { continue }
+            if parse_iso_ms(ts).is_none() { continue }
+            let .Some(u) = (c.opt_field("usage") ?? .None) else { continue }
+            let inp = cursor_u64_field(u, "input")
+            let outp = cursor_u64_field(u, "output")
+            let cr = cursor_u64_field(u, "cacheRead")
+            let cw = cursor_u64_field(u, "cacheWrite")
+            let cw1h = cursor_u64_field(u, "cacheWrite1h")
+            let cost_opt: Option<f64> = match u.opt_field("cost") ?? .None {
+                .Some(cf) => match cursor_f64_opt(cf, "total") {
+                    .Some(v) if v > 0.0 => .Some(v)
+                    _ => .None
+                }
+                .None => .None
+            }
+            let tot = inp + outp + cr + cw
+            if tot == 0 && cost_opt.is_none() { continue }
+            let (eff_sid, agent_ref) = match sub_info {
+                .Some((psid, aid)) => {
+                    agent_types.insert(aid.clone(), AgentNameEntry { kind: "subagent", strong: true })
+                    (psid.clone(), Option<UsageAgentRef>.Some(UsageAgentRef { id: aid.clone(), kind: "subagent" }))
+                }
+                .None => (sess_id.clone(), Option<UsageAgentRef>.None)
+            }
+            let cost_s = match cost_opt { .Some(v) => "$v", .None => "" }
+            events.push(UsageEvent {
+                tool: "pi",
+                provider: cur_provider.clone(),
+                model: cur_model.clone(),
+                timestamp: ts.clone(),
+                session_id: move eff_sid,
+                project_path: sess_cwd.clone(),
+                tokens: UsageTokens {
+                    input: inp, output: outp, cache_read: cr, cache_write: cw,
+                    cache_write1h: if cw1h > 0 { .Some(cw1h) } else { .None },
+                },
+                cost_usd: cost_opt,
+                branch: .None,
+                speed: .None,
+                dedup_key: .Some("pi|$t|$ts|$tot|$cost_s"),
+                agent: move agent_ref,
+            })
+            continue
+        }
+        if t != "message" || sess_id.is_empty() { continue }
+        let .Some(ts) = (c.opt_str("timestamp") ?? .None) else { continue }
+        if parse_iso_ms(ts).is_none() { continue }
+        let .Some(msg) = (c.opt_field("message") ?? .None) else { continue }
+        if ((msg.opt_str("role") ?? .None) ?? "") != "assistant" { continue }
+        let prov = (msg.opt_str("provider") ?? .None) ?? ((c.opt_str("provider") ?? .None) ?? "")
+        let mdl = (msg.opt_str("model") ?? .None) ?? ((c.opt_str("model") ?? .None) ?? "")
+        let api = (msg.opt_str("api") ?? .None) ?? ""
+        if prov.is_empty() || mdl.is_empty() { continue }
+        cur_provider = prov.clone()
+        cur_model = mdl.clone()
+        cur_faux = is_faux_pi(prov, mdl, api)
+        if cur_faux { continue }
+        let u_opt: Option<std.json.Cursor> = match msg.opt_field("usage") ?? .None {
+            .Some(uf) => .Some(uf)
+            .None => c.opt_field("usage") ?? .None
+        }
+        let .Some(u) = u_opt else { continue }
+        let inp = cursor_u64_field(u, "input")
+        let outp = cursor_u64_field(u, "output")
+        let cr = cursor_u64_field(u, "cacheRead")
+        let cw = cursor_u64_field(u, "cacheWrite")
+        let cw1h = cursor_u64_field(u, "cacheWrite1h")
+        let cost_opt: Option<f64> = match u.opt_field("cost") ?? .None {
+            .Some(cf) => match cursor_f64_opt(cf, "total") {
+                .Some(v) if v > 0.0 => .Some(v)
+                _ => .None
+            }
+            .None => .None
+        }
+        if (inp + outp + cr + cw) == 0 && cost_opt.is_none() { continue }
+        let dk: Option<str> = match msg.opt_str("responseId") ?? .None {
+            .Some(rid) if !rid.is_empty() => .Some("pi|$rid")
+            _ => .None
+        }
+        let (eff_sid, agent_ref) = match sub_info {
+            .Some((psid, aid)) => {
+                agent_types.insert(aid.clone(), AgentNameEntry { kind: "subagent", strong: true })
+                (psid.clone(), Option<UsageAgentRef>.Some(UsageAgentRef { id: aid.clone(), kind: "subagent" }))
+            }
+            .None => (sess_id.clone(), Option<UsageAgentRef>.None)
+        }
+        events.push(UsageEvent {
+            tool: "pi",
+            provider: move prov,
+            model: move mdl,
+            timestamp: move ts,
+            session_id: move eff_sid,
+            project_path: sess_cwd.clone(),
+            tokens: UsageTokens {
+                input: inp, output: outp, cache_read: cr, cache_write: cw,
+                cache_write1h: if cw1h > 0 { .Some(cw1h) } else { .None },
+            },
+            cost_usd: cost_opt,
+            branch: .None,
+            speed: .None,
+            dedup_key: move dk,
+            agent: move agent_ref,
+        })
+    }
+    ParsedUsageFile { read_ok: true, events: move events, agent_types: move agent_types, user_turns: [] }
+}
+
+// ——— Codex usage parser (src/report/parsers/codex.ts) ———
+
+pub fn parse_codex_usage_file(path: str) -> ParsedUsageFile needs { Sqlite, std.sys.Fs } {
+    let events: Vec<UsageEvent> = []
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return ParsedUsageFile { read_ok: false, events: [], agent_types: Map.new(), user_turns: [] }
+    }
+    let slice = raw.view_of()
+    let sess_id = ""
+    let sess_cwd: Option<str> = .None
+    let model = ""
+
+    let pos: u64 = 0
+    while next_line_slice(slice, pos) is .Some((s, e, next)) {
+        pos = next
+        if e <= s { continue }
+        let c = std.json.Cursor.new(slice[s..e])
+        let t = (c.opt_str("type") ?? .None) ?? ""
+        let .Some(p) = (c.opt_field("payload") ?? .None) else { continue }
+        if t == "session_meta" {
+            if (p.opt_str("id") ?? .None) is .Some(id) && !id.is_empty() { sess_id = move id }
+            sess_cwd = p.opt_str("cwd") ?? .None
+            continue
+        }
+        if t == "turn_context" {
+            if (p.opt_str("model") ?? .None) is .Some(m) && !m.is_empty() { model = move m }
+            continue
+        }
+        if t != "event_msg" || sess_id.is_empty() || model.is_empty() { continue }
+        if ((p.opt_str("type") ?? .None) ?? "") != "token_count" { continue }
+        let .Some(ts) = (c.opt_str("timestamp") ?? .None) else { continue }
+        if parse_iso_ms(ts).is_none() { continue }
+        let .Some(info) = (p.opt_field("info") ?? .None) else { continue }
+        let .Some(u) = (info.opt_field("last_token_usage") ?? .None) else { continue }
+        let raw_in = cursor_u64_field(u, "input_tokens")
+        let cached = cursor_u64_field(u, "cached_input_tokens")
+        let outp = cursor_u64_field(u, "output_tokens")
+        let uncached_in: u64 = if raw_in > cached { raw_in - cached } else { 0 }
+        events.push(UsageEvent {
+            tool: "codex",
+            provider: "openai",
+            model: model.clone(),
+            timestamp: move ts,
+            session_id: sess_id.clone(),
+            project_path: sess_cwd.clone(),
+            tokens: UsageTokens { input: uncached_in, output: outp, cache_read: cached, cache_write: 0 },
+        })
+    }
+    ParsedUsageFile { read_ok: true, events: move events, agent_types: Map.new(), user_turns: [] }
+}
+
+// ——— OpenCode usage parser (src/report/parsers/opencode.ts) ———
+
+pub fn parse_opencode_usage_db(db_path: str) -> Vec<UsageEvent> needs { Sqlite, std.sys.Fs } {
+    let out: Vec<UsageEvent> = []
+    if !(std.sys.Fs.exists(db_path) ?? false) { return move out }
+    let db = Db.open_ro(db_path) catch { SqlError { .. } => return move out }
+    defer db.close()
+
+    let has_v2 = false
+    if (try db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_v2'")) is .Ok(chk) {
+        defer chk.finalize()
+        has_v2 = chk.step() ?? false
+    }
+
+    let queries: Vec<(str, bool)> = []
+    if has_v2 {
+        queries.push(("SELECT sm.session_id, sm.data, s.directory FROM session_message sm JOIN session_v2 s ON s.id = sm.session_id WHERE sm.type = 'assistant'", true))
+    }
+    let has_leg = false
+    if (try db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session'")) is .Ok(chk2) {
+        defer chk2.finalize()
+        has_leg = chk2.step() ?? false
+    }
+    if has_leg {
+        let lsql = if has_v2 {
+            "SELECT m.session_id, m.data, s.directory FROM message m JOIN session s ON s.id = m.session_id WHERE json_extract(m.data, '$.role') = 'assistant' AND NOT EXISTS (SELECT 1 FROM session_v2 v WHERE v.id = m.session_id)"
+        } else {
+            "SELECT m.session_id, m.data, s.directory FROM message m JOIN session s ON s.id = m.session_id WHERE json_extract(m.data, '$.role') = 'assistant'"
+        }
+        queries.push((move lsql, false))
+    }
+
+    for q in queries {
+        if (try db.prepare(q.0)) is .Ok(st) {
+            defer st.finalize()
+            while st.step() ?? false {
+                let sid = st.col_str(0)
+                let data = st.col_str(1)
+                let dir = st.col_str(2)
+                let b = std.bytes.of_str(data)
+                let c = std.json.Cursor.new(b.view_of())
+                if !q.1 && ((c.opt_str("role") ?? .None) ?? "") != "assistant" { continue }
+                let model_id = (c.opt_str("modelID") ?? .None) ?? match c.opt_field("model") ?? .None {
+                    .Some(mf) => (mf.opt_str("id") ?? .None) ?? ""
+                    .None => ""
+                }
+                let prov_id = (c.opt_str("providerID") ?? .None) ?? match c.opt_field("model") ?? .None {
+                    .Some(mf) => (mf.opt_str("providerID") ?? .None) ?? ""
+                    .None => ""
+                }
+                if model_id.is_empty() || prov_id.is_empty() { continue }
+                let .Some(toks) = (c.opt_field("tokens") ?? .None) else { continue }
+                let ts_ms: Option<i64> = match c.opt_field("time") ?? .None {
+                    .Some(tf) => match tf.opt_i64("completed") ?? .None {
+                        .Some(v) => .Some(v)
+                        .None => tf.opt_i64("created") ?? .None
+                    }
+                    .None => .None
+                }
+                let .Some(tms) = ts_ms else { continue }
+                let inp = cursor_u64_field(toks, "input")
+                let outp = cursor_u64_field(toks, "output") + cursor_u64_field(toks, "reasoning")
+                let cr: u64 = match toks.opt_field("cache") ?? .None {
+                    .Some(cf) => cursor_u64_field(cf, "read")
+                    .None => 0
+                }
+                let cw: u64 = match toks.opt_field("cache") ?? .None {
+                    .Some(cf) => cursor_u64_field(cf, "write")
+                    .None => 0
+                }
+                let cost_opt: Option<f64> = match cursor_f64_opt(c, "cost") {
+                    .Some(v) if v > 0.0 => .Some(v)
+                    _ => .None
+                }
+                let proj_opt: Option<str> = match c.opt_field("path") ?? .None {
+                    .Some(pf) => match pf.opt_str("cwd") ?? .None {
+                        .Some(cw_s) if !cw_s.is_empty() => .Some(move cw_s)
+                        _ => if dir.is_empty() { .None } else { .Some(dir.clone()) }
+                    }
+                    .None => if dir.is_empty() { .None } else { .Some(dir.clone()) }
+                }
+                out.push(UsageEvent {
+                    tool: "opencode",
+                    provider: move prov_id,
+                    model: move model_id,
+                    timestamp: epoch_ms_to_iso(tms),
+                    session_id: move sid,
+                    project_path: move proj_opt,
+                    tokens: UsageTokens { input: inp, output: outp, cache_read: cr, cache_write: cw },
+                    cost_usd: cost_opt,
+                })
+            }
+        }
+    }
+    move out
+}
+
+// ——— Shared usage.db v5 cache + dedup + agent-type resolution ———
+
+priv fn open_usage_cache_db() -> Option<Db> needs { Sqlite, std.sys.Env, std.sys.Fs } {
+    let cdir = std.path.parent(index_db_path()) ?? ""
+    if cdir.is_empty() { return .None }
+    let _ = try std.sys.Fs.make_dir_all(cdir)
+    let path = std.path.join(cdir, "usage.db")
+    let db = Db.open_rw(path) catch { SqlError { .. } => return .None }
+    let ok = try {
+        db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;")?
+        let cur_v: i64 = 0
+        {
+            let vst = db.prepare("PRAGMA user_version")?
+            defer vst.finalize()
+            if vst.step()? { cur_v = vst.col_i64(0) }
+        }
+        if cur_v != USAGE_CACHE_VERSION {
+            db.exec("DROP TABLE IF EXISTS files; PRAGMA user_version = 5;")?
+        }
+        db.exec("""
+            CREATE TABLE IF NOT EXISTS files (
+                path TEXT PRIMARY KEY,
+                mtime_ms REAL NOT NULL,
+                size INTEGER NOT NULL,
+                events TEXT NOT NULL,
+                agent_types TEXT NOT NULL DEFAULT '{}',
+                user_turns TEXT NOT NULL DEFAULT '[]'
+            );
+        """)?
+        true
+    } catch { SqlError { .. } => false }
+    if !ok {
+        db.close()
+        return .None
+    }
+    .Some(db)
+}
+
+priv fn walk_jsonl_all(root: str, max_depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let full = std.path.join(root, e.name)
+        if e.kind is .Dir {
+            if max_depth > 0 { walk_jsonl_all(full, max_depth - 1, mut out) }
+        } else if e.kind is .File && e.name.ends_with(".jsonl") {
+            out.push(move full)
+        }
+    }
+}
+
+priv fn dedupe_and_resolve(
+    raw_events: [UsageEvent],
+    agent_types: Map<str, AgentNameEntry>,
+) -> Vec<UsageEvent> {
+    let pos_map: Map<str, u64> = Map.new()
+    let out: Vec<UsageEvent> = Vec.with_capacity(raw_events.len())
+    for e in raw_events {
+        if e.dedup_key is .Some(dk) && !dk.is_empty() {
+            if pos_map.lookup(dk) is .Some(pi) {
+                let cur_v = usage_event_total_tokens(out[pi].tokens)
+                let new_v = usage_event_total_tokens(e.tokens)
+                let better = new_v > cur_v
+                    || (new_v == cur_v && (e.cost_usd ?? 0.0) > (out[pi].cost_usd ?? 0.0))
+                    || (new_v == cur_v && e.speed == .Some("fast") && out[pi].speed != .Some("fast"))
+                if better { out[pi] = clone_usage_event(e) }
+            } else {
+                pos_map.insert(dk.clone(), out.len())
+                out.push(clone_usage_event(e))
+            }
+        } else {
+            out.push(clone_usage_event(e))
+        }
+    }
+    let i: u64 = 0
+    while i < out.len() {
+        if out[i].agent is .Some(a) {
+            let resolved = if a.id.starts_with("acompact-") {
+                "auto-compact"
+            } else {
+                match agent_types.get_view(a.id) {
+                    .Some(en) => en.kind.clone()
+                    .None => "unknown"
+                }
+            }
+            out[i].agent = .Some(UsageAgentRef { id: a.id.clone(), kind: move resolved })
+        }
+        i += 1
+    }
+    move out
+}
+
+pub struct GatheredUsageData {
+    pub events: Vec<UsageEvent>
+    pub user_turns: Vec<ClaudeUserTurn>
+}
+
+priv fn merge_agent_map(mut into: Map<str, AgentNameEntry>, from: Map<str, AgentNameEntry>) {
+    for k in from.keys_view() {
+        let .Some(en) = from.get_view(k) else { continue }
+        let take = match into.get_view(k) {
+            .None => true
+            .Some(cur) => en.strong && !cur.strong
+        }
+        if take {
+            into.insert(k.clone(), AgentNameEntry { kind: en.kind.clone(), strong: en.strong })
+        }
+    }
+}
+
+pub fn gather_all_usage(
+    tool_filter: Option<str>,
+    since_ymd: Option<str>,
+    no_cache: bool,
+) -> GatheredUsageData needs { Sqlite, std.sys.Env, std.sys.Fs } {
+    let want_claude = tool_filter.is_none() || tool_filter == .Some("claude-code")
+    let want_pi = tool_filter.is_none() || tool_filter == .Some("pi")
+    let want_codex = tool_filter.is_none() || tool_filter == .Some("codex")
+    let want_oc = tool_filter.is_none() || tool_filter == .Some("opencode")
+
+    // Subtract 1 day margin from `since` so timezone shifts never skip an in-range file.
+    let threshold_ms: Option<f64> = match since_ymd {
+        .Some(sy) if is_iso_day(sy) => match parse_iso_ms("${sy}T00:00:00.000Z") {
+            .Some(ms) => .Some((ms - 86_400_000i64).to_f64())
+            .None => .None
+        }
+        _ => .None
+    }
+
+    let sources: Vec<(str, str)> = [] // (kind: "claude"|"pi"|"codex", file_path)
+    let seen_files: Set<str> = Set.new()
+    if want_claude {
+        let fs: Vec<str> = []
+        walk_jsonl_all(claude_dir(), 6, mut fs)
+        for f in fs { if seen_files.insert(f.clone()) { sources.push(("claude", f.clone())) } }
+    }
+    if want_pi {
+        let fs: Vec<str> = []
+        walk_jsonl_all(pi_dir(), 8, mut fs)
+        for extra_d in pi_extra_dirs() {
+            walk_jsonl_all(extra_d, 8, mut fs)
+        }
+        for f in fs { if seen_files.insert(f.clone()) { sources.push(("pi", f.clone())) } }
+    }
+    if want_codex {
+        let fs: Vec<str> = []
+        walk_jsonl_all(codex_dir(), 6, mut fs)
+        for f in fs { if seen_files.insert(f.clone()) { sources.push(("codex", f.clone())) } }
+    }
+
+    // Include vault-only transcripts whose live source vanished.
+    let adir = archive_dir()
+    let vm = load_vault_manifest(adir)
+    for orig in vm.keys_view() {
+        if std.sys.Fs.exists(orig) ?? false { continue }
+        let .Some(ve) = vm.get_view(orig) else { continue }
+        if !(std.sys.Fs.exists(ve.vault_path) ?? false) { continue }
+        if ve.tool == "claude" && want_claude {
+            if seen_files.insert(ve.vault_path.clone()) { sources.push(("claude", ve.vault_path.clone())) }
+            let sdir = subagents_dir_for(ve.vault_path)
+            let sfs: Vec<str> = []
+            walk_jsonl_all(sdir, 2, mut sfs)
+            for sf in sfs { if seen_files.insert(sf.clone()) { sources.push(("claude", sf.clone())) } }
+        } else if ve.tool == "pi" && want_pi {
+            if seen_files.insert(ve.vault_path.clone()) { sources.push(("pi", ve.vault_path.clone())) }
+        } else if ve.tool == "codex" && want_codex {
+            if seen_files.insert(ve.vault_path.clone()) { sources.push(("codex", ve.vault_path.clone())) }
+        }
+    }
+
+    let cache_db: Option<Db> = if no_cache { .None } else { open_usage_cache_db() }
+    defer { if cache_db is .Some(d) { d.close() } }
+
+    // Stat active candidate sources once and index by path for single-scan cache hydration.
+    let active_sources: Vec<(str, str, f64, i64)> = []
+    let active_stat: Map<str, (f64, i64)> = Map.new()
+    for src in sources {
+        let st_opt = try std.sys.Fs.stat(src.1)
+        let .Ok(st) = st_opt else { continue }
+        let mtime_ms = st.modified.ns.to_f64() / 1_000_000.0
+        let size = st.len.to_i64()
+        if threshold_ms is .Some(th) && mtime_ms < th { continue }
+        active_stat.insert(src.1.clone(), (mtime_ms, size))
+        active_sources.push((src.0.clone(), src.1.clone(), mtime_ms, size))
+    }
+
+    let all_events: Vec<UsageEvent> = []
+    let all_turns: Vec<ClaudeUserTurn> = []
+    let all_agents: Map<str, AgentNameEntry> = Map.new()
+    let hit_paths: Set<str> = Set.new()
+
+    // Single sequential scan over usage.db (eliminates 20k+ point lookups).
+    if cache_db is .Some(cdb) && !active_sources.is_empty() {
+        let q = if threshold_ms.is_some() {
+            "SELECT path, mtime_ms, size, events, agent_types, user_turns FROM files WHERE mtime_ms >= ?"
+        } else {
+            "SELECT path, mtime_ms, size, events, agent_types, user_turns FROM files"
+        }
+        if (try cdb.prepare(q)) is .Ok(st) {
+            defer st.finalize()
+            let bound_ok = match threshold_ms {
+                .Some(th) => (try st.bind_f64(1, th - 2.0)) is .Ok(_)
+                .None => true
+            }
+            if bound_ok {
+                while st.step() ?? false {
+                    let p = st.col_str(0)
+                    let .Some((lm, ls)) = active_stat.lookup(p) else { continue }
+                    let cs = st.col_i64(2)
+                    if cs != ls { continue }
+                    let diff = st.col_f64(1) - lm
+                    let ad = if diff < 0.0 { -diff } else { diff }
+                    if ad >= 1.0 { continue }
+                    let ev_j = st.col_str(3)
+                    let ag_j = st.col_str(4)
+                    let ut_j = st.col_str(5)
+                    if (try std.json.decode<Vec<UsageEvent>>(ev_j)) is .Ok(evs) {
+                        for ev in evs {
+                            if parse_iso_ms(ev.timestamp).is_some() {
+                                all_events.push(clone_usage_event(ev))
+                            }
+                        }
+                        if (try std.json.decode<Map<str, AgentNameEntry>>(ag_j)) is .Ok(am) {
+                            merge_agent_map(mut all_agents, am)
+                        }
+                        if (try std.json.decode<Vec<ClaudeUserTurn>>(ut_j)) is .Ok(uts) {
+                            for ut in uts {
+                                all_turns.push(ClaudeUserTurn { session_id: ut.session_id.clone(), at: ut.at, text: ut.text.clone() })
+                            }
+                        }
+                        let _ = hit_paths.insert(move p)
+                    }
+                }
+            }
+        }
+    }
+
+    let to_write: Vec<(str, f64, i64, str, str, str)> = []
+    for src in active_sources {
+        if hit_paths.contains(src.1) { continue }
+        let parsed = if src.0 == "claude" {
+            parse_claude_usage_file(src.1)
+        } else if src.0 == "pi" {
+            parse_pi_usage_file(src.1)
+        } else {
+            parse_codex_usage_file(src.1)
+        }
+        // Only cache files that were actually read successfully; transient read errors stay retryable.
+        if parsed.read_ok && cache_db.is_some() {
+            to_write.push((
+                src.1.clone(),
+                src.2,
+                src.3,
+                std.json.encode(parsed.events),
+                std.json.encode(parsed.agent_types),
+                std.json.encode(parsed.user_turns),
+            ))
+        }
+        for ev in parsed.events { all_events.push(clone_usage_event(ev)) }
+        merge_agent_map(mut all_agents, parsed.agent_types)
+        for ut in parsed.user_turns {
+            all_turns.push(ClaudeUserTurn { session_id: ut.session_id.clone(), at: ut.at, text: ut.text.clone() })
+        }
+    }
+
+    if !to_write.is_empty() {
+        if cache_db is .Some(cdb) {
+            if (try cdb.exec("BEGIN IMMEDIATE")) is .Ok(_) {
+                if (try cdb.prepare("INSERT OR REPLACE INTO files (path, mtime_ms, size, events, agent_types, user_turns) VALUES (?, ?, ?, ?, ?, ?)")) is .Ok(ws) {
+                    defer ws.finalize()
+                    for w in to_write {
+                        ws.reset()
+                        let _ = try ws.bind_text(1, w.0)
+                        let _ = try ws.bind_f64(2, w.1)
+                        let _ = try ws.bind_i64(3, w.2)
+                        let _ = try ws.bind_text(4, w.3)
+                        let _ = try ws.bind_text(5, w.4)
+                        let _ = try ws.bind_text(6, w.5)
+                        let _ = try ws.step()
+                    }
+                }
+                let _ = try cdb.exec("COMMIT")
+            }
+        }
+    }
+
+    let merged = dedupe_and_resolve(all_events.view_of(), all_agents)
+    if want_oc {
+        for oe in parse_opencode_usage_db(opencode_db_path()) {
+            merged.push(clone_usage_event(oe))
+        }
+    }
+    GatheredUsageData { events: move merged, user_turns: move all_turns }
+}

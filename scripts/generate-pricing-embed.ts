@@ -155,6 +155,39 @@ async function emitFormatted(path: string, pricing: PricingMap, generatedAt: str
   return readFileSync(path, 'utf8');
 }
 
+const bloodPricingPath = join(import.meta.dir, '..', 'blood', 'pricing_data.blood');
+
+function escapeBloodPricingStr(s: string): string {
+  return '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\$/g, '$$$$') + '"';
+}
+
+function fmtBloodF64(v: number): string {
+  const s = String(v);
+  return s.includes('.') || s.includes('e') || s.includes('E') ? s : `${s}.0`;
+}
+
+function optBloodF64(v: number | undefined): string {
+  return v === undefined ? '.None' : `.Some(${fmtBloodF64(v)})`;
+}
+
+function emitBloodPricing(pricing: PricingMap): void {
+  const lines: string[] = [
+    '// Auto-generated from src/report/pricing-data.generated.ts',
+    '// Regenerate with: bun run generate-pricing-embed',
+    'namespace sessions_blood',
+    '',
+    'pub fn load_embedded_pricing(mut map: Map<str, ModelPricing>) {',
+  ];
+  for (const k of Object.keys(pricing).sort()) {
+    const v = pricing[k]!;
+    lines.push(
+      `    map.insert(${escapeBloodPricingStr(k)}, ModelPricing { input_per_token: ${fmtBloodF64(v.inputPerToken)}, output_per_token: ${fmtBloodF64(v.outputPerToken)}, cache_read_per_token: ${optBloodF64(v.cacheReadPerToken)}, cache_write_per_token: ${optBloodF64(v.cacheWritePerToken)}, input_above_200k: ${optBloodF64(v.inputPerTokenAbove200k)}, output_above_200k: ${optBloodF64(v.outputPerTokenAbove200k)}, cache_read_above_200k: ${optBloodF64(v.cacheReadPerTokenAbove200k)}, cache_write_above_200k: ${optBloodF64(v.cacheWritePerTokenAbove200k)} })`,
+    );
+  }
+  lines.push('}');
+  writeFileSync(bloodPricingPath, `${lines.join('\n')}\n`);
+}
+
 async function main(): Promise<void> {
   const json = await fetchSource(SOURCE_URL);
 
@@ -182,6 +215,7 @@ async function main(): Promise<void> {
   const next = await emitFormatted(outPath, pricing, generatedAt);
 
   if (next === prior) {
+    emitBloodPricing(pricing);
     warn(`no change (${count} models)`);
     return;
   }
@@ -190,10 +224,12 @@ async function main(): Promise<void> {
   // genuinely changed: bump GENERATED_AT and re-emit the canonical form.
   if (prior !== '' && withoutTimestamp(next) === withoutTimestamp(prior)) {
     writeFileSync(outPath, prior);
+    emitBloodPricing(pricing);
     warn(`no change (${count} models)`);
     return;
   }
   await emitFormatted(outPath, pricing, new Date().toISOString());
+  emitBloodPricing(pricing);
   warn(`wrote ${outPath} (${count} models)`);
 }
 

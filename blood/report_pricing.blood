@@ -1,0 +1,387 @@
+namespace sessions_blood
+
+priv const TIER_THRESHOLD: f64 = 200_000.0
+priv const PRICING_TTL_MS: i64 = 86_400_000
+priv const LITELLM_PRICING_URL: str = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
+
+@derive(Copy)
+pub struct ModelPricing {
+    pub input_per_token: f64
+    pub output_per_token: f64
+    pub cache_read_per_token: Option<f64> = .None
+    pub cache_write_per_token: Option<f64> = .None
+    pub input_above_200k: Option<f64> = .None
+    pub output_above_200k: Option<f64> = .None
+    pub cache_read_above_200k: Option<f64> = .None
+    pub cache_write_above_200k: Option<f64> = .None
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct PricingWarningOut {
+    pub model: str
+    pub tokens: u64
+    @std.Json(omit_empty: true)
+    pub priced_as: Option<str> = .None
+}
+
+pub struct PricingEngine {
+    pub map: Map<str, ModelPricing>
+    pub overrides: Vec<str>
+    pub find_cache: Map<str, Option<ModelPricing>>
+    pub family_cache: Map<str, Option<(str, ModelPricing)>>
+    pub warnings: Map<str, PricingWarningOut>
+    pub warning_order: Vec<str>
+}
+
+priv fn add_override(mut map: Map<str, ModelPricing>, mut keys: Vec<str>, k: str, inp: f64, outp: f64, cw: f64, cr: f64) {
+    map.insert(k.clone(), ModelPricing {
+        input_per_token: inp,
+        output_per_token: outp,
+        cache_read_per_token: .Some(cr),
+        cache_write_per_token: .Some(cw),
+    })
+    keys.push(k.clone())
+}
+
+pub fn load_builtin_overrides(mut map: Map<str, ModelPricing>) -> Vec<str> {
+    let keys: Vec<str> = []
+    add_override(mut map, mut keys, "claude-opus-4-8", 5e-6, 25e-6, 6.25e-6, 0.5e-6)
+    add_override(mut map, mut keys, "claude-opus-4-7", 5e-6, 25e-6, 6.25e-6, 0.5e-6)
+    add_override(mut map, mut keys, "claude-opus-4-6", 5e-6, 25e-6, 6.25e-6, 0.5e-6)
+    add_override(mut map, mut keys, "claude-opus-4-5", 5e-6, 25e-6, 6.25e-6, 0.5e-6)
+    add_override(mut map, mut keys, "claude-opus-4", 15e-6, 75e-6, 18.75e-6, 1.5e-6)
+    add_override(mut map, mut keys, "claude-sonnet-4-6", 3e-6, 15e-6, 3.75e-6, 0.3e-6)
+    add_override(mut map, mut keys, "claude-haiku-4-5", 1e-6, 5e-6, 1.25e-6, 0.1e-6)
+    add_override(mut map, mut keys, "claude-fable-5", 10e-6, 50e-6, 12.5e-6, 1e-6)
+    add_override(mut map, mut keys, "gpt-5.5", 5e-6, 30e-6, 5e-6, 0.5e-6)
+    add_override(mut map, mut keys, "gpt-5.4", 2.5e-6, 15e-6, 2.5e-6, 0.25e-6)
+    move keys
+}
+
+pub fn PricingEngine.new() -> PricingEngine {
+    let map: Map<str, ModelPricing> = Map.new()
+    load_embedded_pricing(mut map)
+    let overrides = load_builtin_overrides(mut map)
+    PricingEngine {
+        map: move map,
+        overrides: move overrides,
+        find_cache: Map.new(),
+        family_cache: Map.new(),
+        warnings: Map.new(),
+        warning_order: [],
+    }
+}
+
+pub fn PricingEngine.reset_warnings(mut pe: PricingEngine) {
+    pe.warnings = Map.new()
+    pe.warning_order = []
+}
+
+pub fn PricingEngine.drain_warnings(mut pe: PricingEngine) -> Vec<PricingWarningOut> {
+    let out: Vec<PricingWarningOut> = []
+    for k in pe.warning_order {
+        if pe.warnings.remove(k) is .Some(w) { out.push(move w) }
+    }
+    pe.warning_order = []
+    move out
+}
+
+pub fn PricingEngine.overlay_litellm_json(mut pe: PricingEngine, raw: str) {
+    let decoded = std.json.decode<Map<str, std.json.Value>>(raw) catch { std.json.Bad { .. } => return }
+    let added = false
+    for model in decoded.keys_view() {
+        let .Some(val) = decoded.get_view(model) else { continue }
+        if !val.is_object() { continue }
+        let inp_opt: Option<f64> = match val.get_view("input_cost_per_token") { .Some(v) => v.as_f64(), .None => .None }
+        let out_opt: Option<f64> = match val.get_view("output_cost_per_token") { .Some(v) => v.as_f64(), .None => .None }
+        let .Some(inp) = inp_opt else { continue }
+        let .Some(outp) = out_opt else { continue }
+        let cr: Option<f64> = match val.get_view("cache_read_input_token_cost") { .Some(v) => v.as_f64(), .None => .None }
+        let cw: Option<f64> = match val.get_view("cache_creation_input_token_cost") { .Some(v) => v.as_f64(), .None => .None }
+        let ia: Option<f64> = match val.get_view("input_cost_per_token_above_200k_tokens") { .Some(v) => v.as_f64(), .None => .None }
+        let oa: Option<f64> = match val.get_view("output_cost_per_token_above_200k_tokens") { .Some(v) => v.as_f64(), .None => .None }
+        let cra: Option<f64> = match val.get_view("cache_read_input_token_cost_above_200k_tokens") { .Some(v) => v.as_f64(), .None => .None }
+        let cwa: Option<f64> = match val.get_view("cache_creation_input_token_cost_above_200k_tokens") { .Some(v) => v.as_f64(), .None => .None }
+        pe.map.insert(model.clone(), ModelPricing {
+            input_per_token: inp,
+            output_per_token: outp,
+            cache_read_per_token: cr,
+            cache_write_per_token: cw,
+            input_above_200k: ia,
+            output_above_200k: oa,
+            cache_read_above_200k: cra,
+            cache_write_above_200k: cwa,
+        })
+        added = true
+    }
+    if added {
+        pe.find_cache = Map.new()
+        pe.family_cache = Map.new()
+    }
+}
+
+pub fn PricingEngine.load_runtime_cache(mut pe: PricingEngine, force_refresh: bool) needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cdir = std.path.parent(index_db_path()) ?? ""
+    if cdir.is_empty() { return }
+    let cache_path = std.path.join(cdir, "pricing.json")
+    let need_fetch = force_refresh
+    if !need_fetch {
+        match try std.sys.Fs.stat(cache_path) {
+            .Ok(st) => {
+                let mtime_ms = st.modified.ns / 1_000_000
+                if (now_epoch_ms() - mtime_ms) > PRICING_TTL_MS { need_fetch = true }
+            }
+            .Err(_) => { need_fetch = true }
+        }
+    }
+    if need_fetch {
+        if curl_get(LITELLM_PRICING_URL, "", "3") is .Some(body) && body.starts_with("{") {
+            let _ = try std.sys.Fs.make_dir_all(cdir)
+            let _ = try std.sys.write_text(cache_path, body)
+            pe.overlay_litellm_json(body)
+            return
+        }
+    }
+    let cached_opt: Option<str> = try std.sys.Fs.read_text(cache_path)
+    if cached_opt is .Some(cached) {
+        pe.overlay_litellm_json(cached)
+    }
+}
+
+priv fn norm_pricing_key(s: str) -> str {
+    ascii_lower(s.replace(".", "-").replace("@", "-"))
+}
+
+priv fn is_alnum_ascii(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_digit_ascii(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn suffix_allows_match(key: str, suffix: str) -> bool {
+    if suffix.is_empty() { return true }
+    let sb = std.bytes.of_str(suffix)
+    let sv = sb.view_of()
+    if is_alnum_ascii(sv[0]) { return false }
+    let kb = std.bytes.of_str(key)
+    let kv = kb.view_of()
+    if kv.len() == 0 || !is_digit_ascii(kv[kv.len() - 1]) { return true }
+    if sv[0] != '-' && sv[0] != '.' { return true }
+    let di: u64 = 1
+    while di < sv.len() && is_digit_ascii(sv[di]) { di += 1 }
+    let dlen = di - 1
+    if dlen == 0 { return true }
+    let after_ok = di >= sv.len() || !is_alnum_ascii(sv[di])
+    dlen == 8 && after_ok
+}
+
+priv fn contains_pricing_key(value: str, key: str) -> bool {
+    if key.is_empty() || key.len() > value.len() { return false }
+    let vb = std.bytes.of_str(value)
+    let vv = vb.view_of()
+    let from: u64 = 0
+    while from <= value.len() - key.len() {
+        let idx = value.find_from(key, from) catch { NotFound { .. } => return false }
+        let before_ok = idx == 0 || !is_alnum_ascii(vv[idx - 1])
+        let suffix = value[(idx + key.len())..value.len()]
+        if before_ok && suffix_allows_match(key, suffix) { return true }
+        from = idx + 1
+    }
+    false
+}
+
+priv fn pricing_key_matches(cand: str, model: str, norm_model: str) -> bool {
+    if contains_pricing_key(model, cand) || contains_pricing_key(cand, model) { return true }
+    let nc = norm_pricing_key(cand)
+    contains_pricing_key(norm_model, nc) || contains_pricing_key(nc, norm_model)
+}
+
+pub fn PricingEngine.find_pricing(mut pe: PricingEngine, model_id: str) -> Option<ModelPricing> {
+    if pe.find_cache.lookup(model_id) is .Some(hit) { return hit }
+    if pe.map.lookup(model_id) is .Some(exact) {
+        pe.find_cache.insert(model_id.clone(), .Some(exact))
+        return .Some(exact)
+    }
+    let nm = norm_pricing_key(model_id)
+    let best_key = ""
+    let best_val: Option<ModelPricing> = .None
+    for k in pe.map.keys_view() {
+        if !pricing_key_matches(k, model_id, nm) { continue }
+        let better = best_val.is_none() || k.len() > best_key.len() || (k.len() == best_key.len() && k < best_key)
+        if better {
+            best_key = k.clone()
+            best_val = pe.map.lookup(k)
+        }
+    }
+    pe.find_cache.insert(model_id.clone(), best_val)
+    best_val
+}
+
+priv fn stem_at_boundary(nk: str, stem: str) -> Option<u64> {
+    let nb = std.bytes.of_str(nk)
+    let nv = nb.view_of()
+    let from: u64 = 0
+    while from + stem.len() <= nk.len() {
+        let idx = nk.find_from(stem, from) catch { NotFound { .. } => return .None }
+        if idx == 0 || nv[idx - 1] == '/' { return .Some(idx) }
+        from = idx + 1
+    }
+    .None
+}
+
+priv fn parse_ver_segments(rest: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for part in rest.split("-") {
+        if part.is_empty() { continue }
+        let num: Option<i64> = try std.num.parse_i64(part)
+        if num is .Some(n) { out.push(n) } else { break }
+    }
+    move out
+}
+
+priv fn cmp_ver_vecs(a: [i64], b: [i64]) -> i32 {
+    let n = if a.len() > b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        let av: i64 = if i < a.len() { a[i] } else { -1 }
+        let bv: i64 = if i < b.len() { b[i] } else { -1 }
+        if av > bv { return 1i32 }
+        if av < bv { return -1i32 }
+        i += 1
+    }
+    0i32
+}
+
+priv fn newest_in_family(pe: PricingEngine, stem: str, candidates: [str]) -> Option<(str, ModelPricing)> {
+    let best_key = ""
+    let best_ver: Vec<i64> = []
+    let found = false
+    for k in candidates {
+        let nk = norm_pricing_key(k)
+        let .Some(idx) = stem_at_boundary(nk, stem) else { continue }
+        let ver = parse_ver_segments(nk[(idx + stem.len())..nk.len()])
+        let c = cmp_ver_vecs(ver.view_of(), best_ver.view_of())
+        if !found || c > 0i32 || (c == 0i32 && k < best_key) {
+            best_key = k.clone()
+            best_ver = move ver
+            found = true
+        }
+    }
+    if !found { return .None }
+    match pe.map.lookup(best_key) {
+        .Some(p) => .Some((move best_key, p))
+        .None => .None
+    }
+}
+
+pub fn PricingEngine.find_family(mut pe: PricingEngine, model_id: str) -> Option<(str, ModelPricing)> {
+    if pe.family_cache.lookup(model_id) is .Some(hit) { return move hit }
+    let nm = norm_pricing_key(model_id)
+    let res: Option<(str, ModelPricing)> = .None
+    for s in ["claude-fable", "claude-opus", "claude-sonnet", "claude-haiku", "gpt-5"] {
+        if nm.contains(s) {
+            res = newest_in_family(pe, s, pe.overrides.view_of())
+            break
+        }
+    }
+    if res.is_none() {
+        for ps in ["kimi-k", "glm-"] {
+            if stem_at_boundary(nm, ps).is_some() {
+                let all_keys: Vec<str> = []
+                for k in pe.map.keys_view() { all_keys.push(k.clone()) }
+                res = newest_in_family(pe, ps, all_keys.view_of())
+                break
+            }
+        }
+    }
+    let cached: Option<(str, ModelPricing)> = match res {
+        .Some((k, p)) => .Some((k.clone(), p))
+        .None => .None
+    }
+    pe.family_cache.insert(model_id.clone(), move cached)
+    move res
+}
+
+priv fn tiered_cost(tokens: f64, base: f64, above: Option<f64>) -> f64 {
+    if tokens <= 0.0 { return 0.0 }
+    if above is .Some(ab) && tokens > TIER_THRESHOLD {
+        return TIER_THRESHOLD * base + (tokens - TIER_THRESHOLD) * ab
+    }
+    tokens * base
+}
+
+priv fn price_with_rates(p: ModelPricing, inp: u64, outp: u64, cr: u64, cw: u64, cw1h: u64) -> f64 {
+    let cr_rate = p.cache_read_per_token ?? (p.input_per_token * 0.1)
+    let cw_rate = p.cache_write_per_token ?? (p.input_per_token * 1.25)
+    let w5m: u64 = if cw > cw1h { cw - cw1h } else { 0 }
+    let w1h_above: Option<f64> = match p.input_above_200k {
+        .Some(v) => .Some(v * 2.0)
+        .None => .None
+    }
+    tiered_cost(inp.to_f64(), p.input_per_token, p.input_above_200k)
+        + tiered_cost(outp.to_f64(), p.output_per_token, p.output_above_200k)
+        + tiered_cost(cr.to_f64(), cr_rate, p.cache_read_above_200k)
+        + tiered_cost(w5m.to_f64(), cw_rate, p.cache_write_above_200k)
+        + tiered_cost(cw1h.to_f64(), p.input_per_token * 2.0, w1h_above)
+}
+
+priv fn fast_multiplier(model_id: str, speed: Option<str>) -> f64 {
+    if speed != .Some("fast") { return 1.0 }
+    let nm = norm_pricing_key(model_id)
+    if contains_pricing_key(nm, "claude-opus-4-8") || contains_pricing_key(nm, "claude-opus-5") {
+        2.0
+    } else {
+        1.0
+    }
+}
+
+pub fn PricingEngine.compute_cost(
+    mut pe: PricingEngine,
+    model_id: str,
+    inp: u64,
+    outp: u64,
+    cr: u64,
+    cw: u64,
+    cw1h: u64,
+    speed: Option<str>,
+    record_warning: bool,
+) -> f64 {
+    let mult = fast_multiplier(model_id, speed)
+    if pe.find_pricing(model_id) is .Some(p) {
+        return price_with_rates(p, inp, outp, cr, cw, cw1h) * mult
+    }
+    let total = inp + outp + cr + cw
+    if pe.find_family(model_id) is .Some((fkey, fp)) {
+        if record_warning && total > 0 {
+            if pe.warnings.remove(model_id) is .Some(prev) {
+                prev.tokens += total
+                pe.warnings.insert(model_id.clone(), move prev)
+            } else {
+                pe.warning_order.push(model_id.clone())
+                pe.warnings.insert(model_id.clone(), PricingWarningOut {
+                    model: model_id.clone(),
+                    tokens: total,
+                    priced_as: .Some(fkey.clone()),
+                })
+            }
+        }
+        return price_with_rates(fp, inp, outp, cr, cw, cw1h) * mult
+    }
+    if record_warning && total > 0 {
+        if pe.warnings.remove(model_id) is .Some(prev) {
+            prev.tokens += total
+            pe.warnings.insert(model_id.clone(), move prev)
+        } else {
+            pe.warning_order.push(model_id.clone())
+            pe.warnings.insert(model_id.clone(), PricingWarningOut {
+                model: model_id.clone(),
+                tokens: total,
+                priced_as: .None,
+            })
+        }
+    }
+    0.0
+}

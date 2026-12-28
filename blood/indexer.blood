@@ -1,0 +1,906 @@
+namespace sessions_blood
+
+pub const SCHEMA_VERSION: i64 = 14
+
+@derive(Copy, Show)
+pub struct IndexResult {
+    pub total: u64
+    pub updated: u64
+    pub pruned: u64
+}
+
+@derive(Copy)
+priv struct CachedStat {
+    mtime: f64
+    size: i64
+}
+
+priv struct DiscoveredFile {
+    path: str
+    tool: str
+    mtime_ms: f64
+    size: i64
+    is_plugin: bool
+    plugin_idx: u64
+}
+
+
+priv fn archive_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("SESSIONS_ARCHIVE_DIR") {
+        .Some(d) if !d.is_empty() => move d
+        _ => std.path.join(data_dir(), "archive")
+    }
+}
+
+priv fn match_segment_glob(pattern: str, name: str) -> bool {
+    if pattern == "*" { return true }
+    if !pattern.contains("*") && !pattern.contains("?") { return pattern == name }
+    let pb = std.bytes.of_str(pattern)
+    let nb = std.bytes.of_str(name)
+    let pv = pb.view_of()
+    let nv = nb.view_of()
+    let pi: u64 = 0
+    let ni: u64 = 0
+    let star_p: Option<u64> = .None
+    let star_n: u64 = 0
+    while ni < nv.len() {
+        if pi < pv.len() && (pv[pi] == '?' || pv[pi] == nv[ni]) {
+            pi += 1
+            ni += 1
+        } else if pi < pv.len() && pv[pi] == '*' {
+            star_p = .Some(pi)
+            star_n = ni
+            pi += 1
+        } else if star_p is .Some(sp) {
+            pi = sp + 1
+            star_n += 1
+            ni = star_n
+        } else {
+            return false
+        }
+    }
+    while pi < pv.len() && pv[pi] == '*' { pi += 1 }
+    pi == pv.len()
+}
+
+priv fn expand_dir_glob_rec(base: str, segs: [str], idx: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if idx >= segs.len() {
+        if (try std.sys.Fs.stat(base)) is .Ok(st) && (st.kind is .Dir) {
+            out.push(base.clone())
+        }
+        return
+    }
+    let seg = segs[idx]
+    if seg.is_empty() {
+        expand_dir_glob_rec(base, segs, idx + 1, mut out)
+        return
+    }
+    if !seg.contains("*") && !seg.contains("?") {
+        let next = if base == "/" { "/$seg" } else { std.path.join(base, seg) }
+        expand_dir_glob_rec(next, segs, idx + 1, mut out)
+        return
+    }
+    let entries = std.sys.Fs.list(base) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if !(e.kind is .Dir) { continue }
+        if match_segment_glob(seg, e.name) {
+            let next = if base == "/" { "/${e.name}" } else { std.path.join(base, e.name) }
+            expand_dir_glob_rec(next, segs, idx + 1, mut out)
+        }
+    }
+}
+
+pub fn pi_extra_dirs() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let raw = match std.sys.Env.var("SESSIONS_PI_EXTRA_DIRS") {
+        .Some(v) if !v.is_empty() => move v
+        _ => return []
+    }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for entry in raw.split(":") {
+        let t = entry.trim()
+        if t.is_empty() { continue }
+        let expanded = if t == "~" {
+            home_dir()
+        } else if t.starts_with("~/") {
+            std.path.join(home_dir(), t[2..t.len()].clone())
+        } else {
+            move t
+        }
+        let segs = expanded.split("/")
+        let base = if expanded.starts_with("/") { "/" } else { "." }
+        let matches: Vec<str> = []
+        expand_dir_glob_rec(base, segs.view_of(), 0, mut matches)
+        for m in matches {
+            if seen.insert(m.clone()) { out.push(m.clone()) }
+        }
+    }
+    move out
+}
+
+priv fn load_vault_paths() -> Set<str> needs { std.sys.Env, std.sys.Fs } {
+    let paths: Set<str> = Set.new()
+    let mf = std.path.join(archive_dir(), "manifest.json")
+    let raw = std.sys.Fs.read(mf) catch { std.sys.IoError { .. } => return move paths }
+    let cur = std.json.Cursor.new(raw.view_of())
+    if !((cur.kind() ?? .Null) is .Object) { return move paths }
+    while (cur.next_field() ?? .None) is .Some(f) {
+        if (try std.text.from_utf8_slice(f.key_raw)) is .Ok(k) { let _ = paths.insert(move k) }
+    }
+    move paths
+}
+
+priv fn batch_prune_sessions(db: Db, paths: [str]) needs { Sqlite } fails { SqlError } {
+    let tables: Vec<str> = [
+        "sessions", "session_fts", "message_fts",
+        "session_cjk_fts", "message_cjk_fts", "session_vectors",
+    ]
+    let start: u64 = 0
+    while start < paths.len() {
+        let end = start + 400
+        if end > paths.len() { end = paths.len() }
+        let qmarks: Vec<str> = Vec.with_capacity(end - start)
+        let i = start
+        while i < end { qmarks.push("?"); i += 1 }
+        let ph = std.text.join(qmarks, ", ")
+        for tbl in tables {
+            let st = db.prepare("DELETE FROM $tbl WHERE file_path IN ($ph)")?
+            defer st.finalize()
+            let bi: i32 = 1
+            let j = start
+            while j < end {
+                st.bind_text(bi, paths[j])?
+                bi += 1
+                j += 1
+            }
+            let _ = st.step()?
+        }
+        start = end
+    }
+}
+
+priv fn claude_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("SESSIONS_CLAUDE_DIR") {
+        .Some(d) if !d.is_empty() => move d
+        _ => std.path.join(home_dir(), ".claude/projects")
+    }
+}
+
+priv fn pi_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("SESSIONS_PI_DIR") is .Some(d) && !d.is_empty() { return move d }
+    if std.sys.Env.var("PI_CODING_AGENT_SESSION_DIR") is .Some(d) && !d.is_empty() { return move d }
+    if std.sys.Env.var("PI_CODING_AGENT_DIR") is .Some(d) && !d.is_empty() {
+        return std.path.join(d, "sessions")
+    }
+    std.path.join(home_dir(), ".pi/agent/sessions")
+}
+
+priv fn codex_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("SESSIONS_CODEX_DIR") {
+        .Some(d) if !d.is_empty() => move d
+        _ => std.path.join(home_dir(), ".codex/sessions")
+    }
+}
+
+pub fn ensure_schema(db: Db) needs { Sqlite } fails { SqlError } {
+    db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?
+    let ver: i64 = 0
+    {
+        let st = db.prepare("PRAGMA user_version")?
+        defer st.finalize()
+        if st.step()? { ver = st.col_i64(0) }
+    }
+    if ver != SCHEMA_VERSION {
+        db.exec("""
+            DROP TABLE IF EXISTS sessions;
+            DROP TABLE IF EXISTS session_fts;
+            DROP TABLE IF EXISTS message_fts;
+            DROP TABLE IF EXISTS ignored_files;
+            DROP TABLE IF EXISTS session_vectors;
+            DROP TABLE IF EXISTS session_cjk_fts;
+            DROP TABLE IF EXISTS message_cjk_fts;
+            PRAGMA user_version = 14;
+        """)?
+    }
+    db.exec("""
+        CREATE TABLE IF NOT EXISTS sessions (
+            file_path TEXT PRIMARY KEY,
+            mtime REAL NOT NULL,
+            size INTEGER NOT NULL,
+            cwd TEXT NOT NULL,
+            tool TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            date TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT '?',
+            started_at TEXT NOT NULL DEFAULT '',
+            ended_at TEXT NOT NULL DEFAULT '',
+            first_prompt TEXT NOT NULL,
+            custom_title TEXT NOT NULL DEFAULT '',
+            message_count INTEGER NOT NULL DEFAULT 0,
+            files_touched TEXT NOT NULL DEFAULT '[]',
+            files_read TEXT NOT NULL DEFAULT '[]',
+            commands TEXT NOT NULL DEFAULT '[]',
+            errored INTEGER NOT NULL DEFAULT 0,
+            error_count INTEGER NOT NULL DEFAULT 0,
+            closing_user TEXT NOT NULL DEFAULT '',
+            closing_assistant TEXT NOT NULL DEFAULT '',
+            branch TEXT NOT NULL DEFAULT '',
+            branches INTEGER NOT NULL DEFAULT 0,
+            fork_points TEXT NOT NULL DEFAULT '[]',
+            forked_from TEXT NOT NULL DEFAULT '',
+            repo TEXT NOT NULL DEFAULT ''
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS session_fts USING fts5(
+            file_path UNINDEXED,
+            headline,
+            commands,
+            paths,
+            context_text,
+            thinking,
+            tokenize = 'porter unicode61'
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
+            file_path UNINDEXED,
+            msg_index UNINDEXED,
+            role UNINDEXED,
+            text,
+            tokenize = 'porter unicode61'
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS session_cjk_fts USING fts5(
+            file_path UNINDEXED,
+            headline,
+            commands,
+            paths,
+            context_text,
+            thinking,
+            tokenize = 'porter unicode61'
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS message_cjk_fts USING fts5(
+            file_path UNINDEXED,
+            cjk,
+            tokenize = 'porter unicode61'
+        );
+        CREATE TABLE IF NOT EXISTS ignored_files (
+            file_path TEXT PRIMARY KEY,
+            mtime REAL NOT NULL,
+            size INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS session_vectors (
+            file_path TEXT PRIMARY KEY,
+            model TEXT NOT NULL,
+            dim INTEGER NOT NULL,
+            vec BLOB NOT NULL,
+            mtime REAL NOT NULL,
+            size INTEGER NOT NULL
+        );
+    """)?
+}
+
+priv fn stat_file_ms(path: str) -> Option<(f64, i64)> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if !(st.kind is .File) { return .None }
+    let mtime_ms = st.modified.ns.to_f64() / 1_000_000.0
+    .Some((mtime_ms, st.len.to_i64()))
+}
+
+priv fn scan_jsonl_tree(
+    root: str,
+    tool: str,
+    max_depth: u64,
+    skip_subagents: bool,
+    mut out: Vec<DiscoveredFile>,
+) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(root) catch {
+        std.sys.IoError { .. } => return
+    }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let full = std.path.join(root, e.name)
+        if e.kind is .Dir {
+            if skip_subagents && e.name == "subagents" { continue }
+            if max_depth > 0 {
+                scan_jsonl_tree(full, tool, max_depth - 1, skip_subagents, mut out)
+            }
+        } else if e.kind is .File && e.name.ends_with(".jsonl") {
+            if stat_file_ms(full) is .Some((mtime_ms, size)) {
+                out.push(DiscoveredFile {
+                    path: move full,
+                    tool: tool.clone(),
+                    mtime_ms,
+                    size,
+                    is_plugin: false,
+                    plugin_idx: 0,
+                })
+            }
+        }
+    }
+}
+
+priv fn stat_unchanged(prev: CachedStat, mtime_ms: f64, size: i64) -> bool {
+    if prev.size != size { return false }
+    let diff = prev.mtime - mtime_ms
+    let abs_diff = if diff < 0.0 { -diff } else { diff }
+    // Allow 1ms tolerance so Bun's float64 mtimeMs and Blood's ns/1e6 agree cleanly.
+    abs_diff < 1.0
+}
+
+priv fn session_id_from_path(path: str) -> str {
+    let bn = basename_of(path)
+    if bn.ends_with(".jsonl") {
+        bn[0..(bn.len() - 6)].clone()
+    } else {
+        move bn
+    }
+}
+
+priv fn collect_claude_subagent_text(file_path: str, adir: str) -> str needs { std.sys.Fs } {
+    if !file_path.ends_with(".jsonl") { return "" }
+    let base = file_path[0..(file_path.len() - 6)].clone()
+    let live_sub = std.path.join(base, "subagents")
+    let vault_fp = std.path.join(std.path.join(adir, "claude"), encode_vault_filename(file_path))
+    let vault_sub = subagents_dir_for(vault_fp)
+    let sub_dir = live_sub.clone()
+    let entries = std.sys.Fs.list(live_sub) catch {
+        std.sys.IoError { .. } => {
+            sub_dir = vault_sub.clone()
+            std.sys.Fs.list(vault_sub) catch {
+                std.sys.IoError { .. } => return ""
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for e in entries {
+        if !(e.kind is .File) || !e.name.ends_with(".jsonl") { continue }
+        let p = std.path.join(sub_dir, e.name)
+        if read_session_bytes(p) is .Some(raw) {
+            for m in extract_messages(raw.view_of()) {
+                if m.role == "user" && !m.text.is_empty() {
+                    if out.len() > 0 { out.push_byte('\n') }
+                    out.push_str(m.text)
+                }
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn delete_indexed_session(
+    file_path: str,
+    st_del_sess: Stmt,
+    st_del_sfts: Stmt,
+    st_del_mfts: Stmt,
+    st_del_scjk: Stmt,
+    st_del_mcjk: Stmt,
+    st_del_vec: Stmt,
+) needs { Sqlite } fails { SqlError } {
+    for st in [st_del_sess, st_del_sfts, st_del_mfts, st_del_scjk, st_del_mcjk, st_del_vec] {
+        st.reset()
+        st.bind_text(1, file_path)?
+        let _ = st.step()?
+    }
+}
+
+/// Incrementally refresh `index.db` across Claude, Pi, Codex, and installed O1 plugins.
+pub fn refresh_index(include_plugins: bool) -> IndexResult needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } fails { SqlError } {
+    let db_path = index_db_path()
+    let parent = std.path.parent(db_path) ?? ""
+    if !parent.is_empty() {
+        let _ = try std.sys.Fs.make_dir_all(parent)
+    }
+    let db = Db.open_rw(db_path)?
+    defer db.close()
+    ensure_schema(db)?
+    refresh_index_db(db, include_plugins)?
+}
+
+pub struct VaultManifestCache {
+    pub loaded: bool
+    pub dir: str
+    pub mtime_ms: f64
+    pub size: i64
+    pub vault_paths: Set<str>
+    pub vault_entries: Vec<DiscoveredFile>
+}
+
+pub fn VaultManifestCache.new() -> VaultManifestCache {
+    VaultManifestCache {
+        loaded: false,
+        dir: "",
+        mtime_ms: 0.0,
+        size: -1,
+        vault_paths: Set.new(),
+        vault_entries: [],
+    }
+}
+
+pub fn refresh_index_db(db: Db, include_plugins: bool) -> IndexResult needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } fails { SqlError } {
+    let cache = VaultManifestCache.new()
+    refresh_index_db_cached(db, include_plugins, mut cache)?
+}
+
+pub fn refresh_index_db_cached(
+    db: Db,
+    include_plugins: bool,
+    mut vcache: VaultManifestCache,
+) -> IndexResult needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } fails { SqlError } {
+
+    // 1. Load existing mtime+size maps from sessions and ignored_files.
+    let existing: Map<str, CachedStat> = Map.new()
+    let existing_tool: Map<str, str> = Map.new()
+    {
+        let st = db.prepare("SELECT file_path, mtime, size, tool FROM sessions")?
+        defer st.finalize()
+        while st.step()? {
+            let fp = st.col_str(0)
+            let mt = st.col_f64(1)
+            let sz = st.col_i64(2)
+            let tl = st.col_str(3)
+            existing.insert(fp.clone(), CachedStat { mtime: mt, size: sz })
+            existing_tool.insert(move fp, move tl)
+        }
+    }
+    let ignored: Map<str, CachedStat> = Map.new()
+    {
+        let st = db.prepare("SELECT file_path, mtime, size FROM ignored_files")?
+        defer st.finalize()
+        while st.step()? {
+            let fp = st.col_str(0)
+            ignored.insert(move fp, CachedStat { mtime: st.col_f64(1), size: st.col_i64(2) })
+        }
+    }
+
+    // 2. Discover files from built-in tools.
+    let discovered: Vec<DiscoveredFile> = []
+    scan_jsonl_tree(claude_dir(), "claude", 2, true, mut discovered)
+    scan_jsonl_tree(pi_dir(), "pi", 2, false, mut discovered)
+    for extra in pi_extra_dirs() {
+        scan_jsonl_tree(extra, "pi", 1, false, mut discovered)
+    }
+    scan_jsonl_tree(codex_dir(), "codex", 6, false, mut discovered)
+    for oc in discover_opencode_sessions() {
+        discovered.push(DiscoveredFile {
+            path: oc.path.clone(),
+            tool: "opencode",
+            mtime_ms: oc.mtime_ms,
+            size: oc.size,
+            is_plugin: false,
+            plugin_idx: 0,
+        })
+    }
+
+    // 3. Discover sessions from installed O1 plugins (lazy spawn per plugin).
+    let plugins: Vec<InstalledPlugin> = if include_plugins {
+        load_installed_plugins(true)
+    } else {
+        []
+    }
+    let failed_tools: Set<str> = Set.new()
+    let pi: u64 = 0
+    while pi < plugins.len() {
+        let p = plugins[pi]
+        if p.manifest.tools.is_empty() {
+            pi += 1
+            continue
+        }
+        match try PluginClient.spawn(p.manifest.command.view_of(), false) {
+            .Ok(client) => {
+                defer PluginClient.close(move client)
+                for t in p.manifest.tools {
+                    match try client.discover(t.id) {
+                        .Ok(list) => {
+                            for s in list {
+                                discovered.push(DiscoveredFile {
+                                    path: s.path.clone(),
+                                    tool: t.id.clone(),
+                                    mtime_ms: s.mtime_ms,
+                                    size: s.size.to_i64(),
+                                    is_plugin: true,
+                                    plugin_idx: pi,
+                                })
+                            }
+                        }
+                        .Err(_) => { let _ = failed_tools.insert(t.id.clone()) }
+                    }
+                }
+            }
+            .Err(_) => {
+                for t in p.manifest.tools { let _ = failed_tools.insert(t.id.clone()) }
+            }
+        }
+        pi += 1
+    }
+
+    // 4. Merge vault-only sessions into discovery before filtering `changed`, so
+    // rebuilding from scratch (e.g. after `--clear-cache`) restores archived sessions.
+    // Cache manifest metadata by (dir, mtime, size) on the long-lived IndexHandle so
+    // 5s MCP refreshes don't re-parse a multi-MB manifest.json or stat 16k+ vault files.
+    let adir = archive_dir()
+    let vault_enabled = vault_archiving_enabled()
+    let mpath = vault_manifest_path(adir)
+    let cur_mtime: f64 = 0.0
+    let cur_size: i64 = -1
+    if (try std.sys.Fs.stat(mpath)) is .Ok(mst) {
+        cur_mtime = mst.modified.ns.to_f64() / 1_000_000.0
+        cur_size = mst.len.to_i64()
+    }
+    let mdiff = vcache.mtime_ms - cur_mtime
+    let mabs = if mdiff < 0.0 { -mdiff } else { mdiff }
+    let cache_hit = vcache.loaded && vcache.dir == adir && vcache.size == cur_size && mabs < 1.0
+    if !cache_hit {
+        let disc_manifest = load_vault_manifest(adir)
+        let vp_set: Set<str> = Set.new()
+        let v_entries: Vec<DiscoveredFile> = []
+        for vp_key in disc_manifest.keys_view() {
+            if disc_manifest.get_view(vp_key) is .Some(ve) && (std.sys.Fs.exists(ve.vault_path) ?? false) {
+                let _ = vp_set.insert(vp_key.clone())
+                v_entries.push(DiscoveredFile {
+                    path: vp_key.clone(),
+                    tool: ve.tool.clone(),
+                    mtime_ms: ve.mtime,
+                    size: ve.size,
+                    is_plugin: false,
+                    plugin_idx: 0,
+                })
+            }
+        }
+        vcache.loaded = true
+        vcache.dir = adir.clone()
+        vcache.mtime_ms = cur_mtime
+        vcache.size = cur_size
+        vcache.vault_paths = move vp_set
+        vcache.vault_entries = move v_entries
+    }
+    let live_seen: Set<str> = Set.new()
+    for d in discovered { let _ = live_seen.insert(d.path.clone()) }
+    for ve in vcache.vault_entries {
+        if !live_seen.contains(ve.path) {
+            discovered.push(DiscoveredFile {
+                path: ve.path.clone(),
+                tool: ve.tool.clone(),
+                mtime_ms: ve.mtime_ms,
+                size: ve.size,
+                is_plugin: false,
+                plugin_idx: 0,
+            })
+        }
+    }
+
+    // Filter to changed / new entries and track live+vault paths for pruning.
+    let live_paths: Set<str> = Set.new()
+    let changed: Vec<DiscoveredFile> = []
+    for d in discovered {
+        if !live_paths.insert(d.path.clone()) { continue }
+        let needs_vault_backfill = vault_enabled && !d.is_plugin
+            && (d.tool == "claude" || d.tool == "pi" || d.tool == "codex" || d.tool == "opencode")
+            && !vcache.vault_paths.contains(d.path)
+        if !needs_vault_backfill && existing.get_view(d.path) is .Some(prev) && stat_unchanged(prev, d.mtime_ms, d.size) {
+            continue
+        }
+        if ignored.get_view(d.path) is .Some(prev) && stat_unchanged(prev, d.mtime_ms, d.size) {
+            continue
+        }
+        changed.push(DiscoveredFile {
+            path: d.path.clone(),
+            tool: d.tool.clone(),
+            mtime_ms: d.mtime_ms,
+            size: d.size,
+            is_plugin: d.is_plugin,
+            plugin_idx: d.plugin_idx,
+        })
+    }
+
+    let to_prune: Vec<str> = []
+    for fp in existing.keys_view() {
+        if live_paths.contains(fp) || vcache.vault_paths.contains(fp) { continue }
+        let tl = existing_tool.lookup(fp) ?? ""
+        // Preserve opencode rows (read from opencode.db) and failed plugin tools.
+        if tl == "opencode" || failed_tools.contains(tl) { continue }
+        if !include_plugins && tl != "claude" && tl != "pi" && tl != "codex" { continue }
+        to_prune.push(fp.clone())
+    }
+
+    let total = discovered.len()
+    if changed.is_empty() && to_prune.is_empty() {
+        // Still catch up missing vectors if the embedder recovered since the last run.
+        embed_missing_vectors(db)
+        return IndexResult { total, updated: 0, pruned: 0 }
+    }
+
+    // Read changed plugin sessions grouped by plugin index so each plugin spawns once.
+    // Track spawn/RPC failures separately so transient errors never delete rows or negative-cache.
+    let plugin_blobs: Map<str, Vec<u8>> = Map.new()
+    let plugin_subagents: Map<str, str> = Map.new()
+    let failed_plugin_paths: Set<str> = Set.new()
+    let p_idx: u64 = 0
+    while p_idx < plugins.len() {
+        let has_work = for ch in changed {
+            if ch.is_plugin && ch.plugin_idx == p_idx { break true }
+        } else { false }
+        if has_work {
+            match try PluginClient.spawn(plugins[p_idx].manifest.command.view_of(), false) {
+                .Ok(client) => {
+                    defer PluginClient.close(move client)
+                    for ch in changed {
+                        if !ch.is_plugin || ch.plugin_idx != p_idx { continue }
+                        match try client.read_session(ch.tool, ch.path) {
+                            .Ok(.Some(ns)) => {
+                                plugin_blobs.insert(ch.path.clone(), serialize_normalized_session(ns))
+                                if (try client.subagent_text(ch.tool, ch.path)) is .Ok(sub) && !sub.is_empty() {
+                                    plugin_subagents.insert(ch.path.clone(), move sub)
+                                }
+                            }
+                            .Ok(.None) => {}
+                            .Err(_) => { let _ = failed_plugin_paths.insert(ch.path.clone()) }
+                        }
+                    }
+                }
+                .Err(_) => {
+                    for ch in changed {
+                        if ch.is_plugin && ch.plugin_idx == p_idx {
+                            let _ = failed_plugin_paths.insert(ch.path.clone())
+                        }
+                    }
+                }
+            }
+        }
+        p_idx += 1
+    }
+
+    // 5. Write all changed sessions and prune vanished ones in one atomic transaction.
+    let st_ins_sess = db.prepare("""
+        INSERT OR REPLACE INTO sessions (
+            file_path, mtime, size, cwd, tool, session_id, date, created_at, started_at, ended_at,
+            first_prompt, custom_title, message_count, files_touched, files_read, commands,
+            errored, error_count, closing_user, closing_assistant, branch, branches, fork_points,
+            forked_from, repo
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """)?
+    defer st_ins_sess.finalize()
+    let st_ins_sfts = db.prepare(
+        "INSERT INTO session_fts (file_path, headline, commands, paths, context_text, thinking) VALUES (?, ?, ?, ?, ?, ?)",
+    )?
+    defer st_ins_sfts.finalize()
+    let st_ins_mfts = db.prepare(
+        "INSERT INTO message_fts (file_path, msg_index, role, text) VALUES (?, ?, ?, ?)",
+    )?
+    defer st_ins_mfts.finalize()
+    let st_ins_scjk = db.prepare(
+        "INSERT INTO session_cjk_fts (file_path, headline, commands, paths, context_text, thinking) VALUES (?, ?, ?, ?, ?, ?)",
+    )?
+    defer st_ins_scjk.finalize()
+    let st_ins_mcjk = db.prepare(
+        "INSERT INTO message_cjk_fts (rowid, file_path, cjk) VALUES (?, ?, ?)",
+    )?
+    defer st_ins_mcjk.finalize()
+    let st_exists = db.prepare("SELECT 1 FROM sessions WHERE file_path = ? LIMIT 1")?
+    defer st_exists.finalize()
+    let st_ins_ign = db.prepare(
+        "INSERT OR REPLACE INTO ignored_files (file_path, mtime, size) VALUES (?, ?, ?)",
+    )?
+    defer st_ins_ign.finalize()
+    let st_del_ign = db.prepare("DELETE FROM ignored_files WHERE file_path = ?")?
+    defer st_del_ign.finalize()
+    let st_del_sess = db.prepare("DELETE FROM sessions WHERE file_path = ?")?
+    defer st_del_sess.finalize()
+    let st_del_sfts = db.prepare("DELETE FROM session_fts WHERE file_path = ?")?
+    defer st_del_sfts.finalize()
+    let st_del_mfts = db.prepare("DELETE FROM message_fts WHERE file_path = ?")?
+    defer st_del_mfts.finalize()
+    let st_del_scjk = db.prepare("DELETE FROM session_cjk_fts WHERE file_path = ?")?
+    defer st_del_scjk.finalize()
+    let st_del_mcjk = db.prepare("DELETE FROM message_cjk_fts WHERE file_path = ?")?
+    defer st_del_mcjk.finalize()
+    let st_del_vec = db.prepare("DELETE FROM session_vectors WHERE file_path = ?")?
+    defer st_del_vec.finalize()
+
+    let updated: u64 = 0
+    db.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try db.exec("ROLLBACK") }
+    let vault_manifest = if vault_enabled { load_vault_manifest(adir) } else { Map.new() }
+    let vault_dirty = false
+
+    if !to_prune.is_empty() {
+        batch_prune_sessions(db, to_prune.view_of())?
+    }
+
+    for ch in changed {
+        if failed_plugin_paths.contains(ch.path) { continue }
+        st_exists.reset()
+        st_exists.bind_text(1, ch.path)?
+        let has_existing = st_exists.step()?
+
+        let raw_opt: Option<Vec<u8>> = if ch.is_plugin {
+            plugin_blobs.remove(ch.path)
+        } else if ch.tool == "opencode" {
+            read_opencode_session_bytes(ch.path)
+        } else {
+            read_session_bytes(ch.path)
+        }
+        // If live transcript is empty/unusable, try the vault archive before discarding.
+        let use_raw: Option<Vec<u8>> = match raw_opt {
+            .Some(b) if !b.is_empty() => .Some(move b)
+            _ => if !ch.is_plugin { read_session_from_vault(ch.path) } else { .None }
+        }
+        let usable = false
+        if use_raw is .Some(raw_live) && !raw_live.is_empty() {
+            let ex = extract_session(raw_live.view_of(), ch.tool)
+            let raw_final = move raw_live
+            if ex.cwd.is_empty() && !ch.is_plugin && ch.tool != "opencode" {
+                if read_session_from_vault(ch.path) is .Some(vraw) && !vraw.is_empty() {
+                    let vex = extract_session(vraw.view_of(), ch.tool)
+                    if !vex.cwd.is_empty() {
+                        ex = move vex
+                        raw_final = move vraw
+                    }
+                }
+            }
+            if !ex.cwd.is_empty() && !ex.cwd.contains(".claude/worktrees") && !ex.cwd.contains("/.bare") {
+                usable = true
+                if has_existing {
+                    for st in [st_del_sfts, st_del_mfts, st_del_scjk, st_del_mcjk] {
+                        st.reset()
+                        st.bind_text(1, ch.path)?
+                        let _ = st.step()?
+                    }
+                }
+                st_del_ign.reset()
+                st_del_ign.bind_text(1, ch.path)?
+                let _ = st_del_ign.step()?
+
+                let sid = session_id_from_path(ch.path)
+                let files_touched_json = std.json.encode(ex.files_touched)
+                let files_read_json = std.json.encode(ex.files_read)
+                let cmds_json = std.json.encode(ex.commands)
+                let repo = main_checkout_of(ex.cwd)
+                let (branches_cnt, fork_points_json) = if ch.tool == "pi" {
+                    match build_pi_tree(raw_final.view_of()) {
+                        .Some(tree) => (tree.forks.len().to_i64(), std.json.encode(tree.forks))
+                        .None => (0i64, "[]")
+                    }
+                } else {
+                    (0i64, "[]")
+                }
+
+                st_ins_sess.reset()
+                st_ins_sess.bind_text(1, ch.path)?
+                st_ins_sess.bind_f64(2, ch.mtime_ms)?
+                st_ins_sess.bind_i64(3, ch.size)?
+                st_ins_sess.bind_text(4, ex.cwd)?
+                st_ins_sess.bind_text(5, ch.tool)?
+                st_ins_sess.bind_text(6, sid)?
+                st_ins_sess.bind_text(7, ex.date)?
+                st_ins_sess.bind_text(8, ex.created_at)?
+                st_ins_sess.bind_text(9, ex.started_at)?
+                st_ins_sess.bind_text(10, ex.ended_at)?
+                st_ins_sess.bind_text(11, ex.first_prompt)?
+                st_ins_sess.bind_text(12, ex.custom_title)?
+                st_ins_sess.bind_i64(13, ex.message_count.to_i64())?
+                st_ins_sess.bind_text(14, files_touched_json)?
+                st_ins_sess.bind_text(15, files_read_json)?
+                st_ins_sess.bind_text(16, cmds_json)?
+                st_ins_sess.bind_i64(17, if ex.errored { 1 } else { 0 })?
+                st_ins_sess.bind_i64(18, ex.error_count.to_i64())?
+                st_ins_sess.bind_text(19, ex.closing_user)?
+                st_ins_sess.bind_text(20, ex.closing_assistant)?
+                st_ins_sess.bind_text(21, ex.branch)?
+                st_ins_sess.bind_i64(22, branches_cnt)?
+                st_ins_sess.bind_text(23, fork_points_json)?
+                st_ins_sess.bind_text(24, ex.forked_from)?
+                st_ins_sess.bind_text(25, repo)?
+                let _ = st_ins_sess.step()?
+
+                let headline = "${ex.first_prompt}\n${ex.custom_title}"
+                let cmds_text = std.text.join(ex.commands, "\n")
+                let all_paths: Vec<str> = []
+                for p in ex.files_touched { all_paths.push(p.clone()) }
+                for p in ex.files_read { all_paths.push(p.clone()) }
+                let paths_text = std.text.join(all_paths, "\n")
+                let err_text = std.text.join(ex.error_messages, "\n")
+                let ctx_text = if err_text.is_empty() {
+                    ex.custom_context.clone()
+                } else if ex.custom_context.is_empty() {
+                    move err_text
+                } else {
+                    "$err_text\n${ex.custom_context}"
+                }
+
+                st_ins_sfts.reset()
+                st_ins_sfts.bind_text(1, ch.path)?
+                st_ins_sfts.bind_text(2, headline)?
+                st_ins_sfts.bind_text(3, cmds_text)?
+                st_ins_sfts.bind_text(4, paths_text)?
+                st_ins_sfts.bind_text(5, ctx_text)?
+                st_ins_sfts.bind_text(6, ex.thinking)?
+                let _ = st_ins_sfts.step()?
+
+                let cjk_hl = cjk_index_text(headline)
+                let cjk_cm = cjk_index_text(cmds_text)
+                let cjk_pt = cjk_index_text(paths_text)
+                let cjk_ct = cjk_index_text(ctx_text)
+                let cjk_th = cjk_index_text(ex.thinking)
+                if !cjk_hl.is_empty() || !cjk_cm.is_empty() || !cjk_pt.is_empty() || !cjk_ct.is_empty() || !cjk_th.is_empty() {
+                    st_ins_scjk.reset()
+                    st_ins_scjk.bind_text(1, ch.path)?
+                    st_ins_scjk.bind_text(2, cjk_hl)?
+                    st_ins_scjk.bind_text(3, cjk_cm)?
+                    st_ins_scjk.bind_text(4, cjk_pt)?
+                    st_ins_scjk.bind_text(5, cjk_ct)?
+                    st_ins_scjk.bind_text(6, cjk_th)?
+                    let _ = st_ins_scjk.step()?
+                }
+
+                for m in ex.messages {
+                    if m.role == "user" && !m.genuine { continue }
+                    st_ins_mfts.reset()
+                    st_ins_mfts.bind_text(1, ch.path)?
+                    st_ins_mfts.bind_i64(2, m.index.to_i64())?
+                    st_ins_mfts.bind_text(3, m.role)?
+                    st_ins_mfts.bind_text(4, m.text)?
+                    let _ = st_ins_mfts.step()?
+                    let cjk_m = cjk_index_text(m.text)
+                    if !cjk_m.is_empty() {
+                        let rid = db.last_insert_rowid()
+                        st_ins_mcjk.reset()
+                        st_ins_mcjk.bind_i64(1, rid)?
+                        st_ins_mcjk.bind_text(2, ch.path)?
+                        st_ins_mcjk.bind_text(3, cjk_m)?
+                        let _ = st_ins_mcjk.step()?
+                    }
+                }
+
+                let sub_text = if ch.tool == "claude" {
+                    collect_claude_subagent_text(ch.path, adir)
+                } else if ch.tool == "opencode" {
+                    collect_opencode_subagent_text(ch.path)
+                } else if ch.is_plugin {
+                    plugin_subagents.remove(ch.path) ?? ""
+                } else {
+                    ""
+                }
+                if !sub_text.is_empty() {
+                    st_ins_mfts.reset()
+                    st_ins_mfts.bind_text(1, ch.path)?
+                    st_ins_mfts.bind_i64(2, -1)?
+                    st_ins_mfts.bind_text(3, "user")?
+                    st_ins_mfts.bind_text(4, sub_text)?
+                    let _ = st_ins_mfts.step()?
+                    let cjk_sub = cjk_index_text(sub_text)
+                    if !cjk_sub.is_empty() {
+                        let rid = db.last_insert_rowid()
+                        st_ins_mcjk.reset()
+                        st_ins_mcjk.bind_i64(1, rid)?
+                        st_ins_mcjk.bind_text(2, ch.path)?
+                        st_ins_mcjk.bind_text(3, cjk_sub)?
+                        let _ = st_ins_mcjk.step()?
+                    }
+                }
+                if !ch.is_plugin && vault_enabled {
+                    if archive_file_to_vault(ch.path, ch.tool, ex.cwd, sid, ch.mtime_ms, ch.size, raw_final.view_of(), mut vault_manifest, adir) {
+                        vault_dirty = true
+                    }
+                }
+                updated += 1
+            }
+        }
+        if !usable {
+            if has_existing {
+                delete_indexed_session(ch.path, st_del_sess, st_del_sfts, st_del_mfts, st_del_scjk, st_del_mcjk, st_del_vec)?
+            }
+            st_ins_ign.reset()
+            st_ins_ign.bind_text(1, ch.path)?
+            st_ins_ign.bind_f64(2, ch.mtime_ms)?
+            st_ins_ign.bind_i64(3, ch.size)?
+            let _ = st_ins_ign.step()?
+        }
+    }
+
+    if vault_dirty && vault_enabled {
+        save_vault_manifest(adir, vault_manifest)
+        vcache.loaded = false
+    }
+    db.exec("COMMIT")?
+    embed_missing_vectors(db)
+    IndexResult { total, updated, pruned: to_prune.len() }
+}

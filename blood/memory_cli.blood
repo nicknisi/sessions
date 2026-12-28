@@ -1,0 +1,1453 @@
+namespace sessions_blood
+
+priv const MEMORY_SCHEMA_VERSION: i64 = 1
+priv const SNOOZE_DAYS: i64 = 30
+priv const PENDING_PREVIEW_CAP: u64 = 5
+priv const HUMAN_LIST_CAP: u64 = 20
+
+// ——— Read/write SQLite store (matches src/memory/store.ts) ———
+
+pub fn ensure_memory_schema(db: Db) needs { Sqlite } fails { SqlError } {
+    db.exec("""
+        PRAGMA busy_timeout = 5000;
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        CREATE TABLE IF NOT EXISTS memory (
+            id TEXT PRIMARY KEY,
+            v INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            scope_type TEXT NOT NULL,
+            scope_key TEXT NOT NULL DEFAULT '',
+            author TEXT NOT NULL,
+            evidence TEXT NOT NULL,
+            state TEXT NOT NULL,
+            snoozed_until TEXT,
+            always_on INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS mine_watermark (
+            file_path TEXT PRIMARY KEY,
+            mtime REAL NOT NULL,
+            size INTEGER NOT NULL,
+            mined_at TEXT NOT NULL
+        );
+    """)?
+    let (has_ao, has_mi) = memory_table_columns(db)
+    if !has_ao {
+        db.exec("ALTER TABLE memory ADD COLUMN always_on INTEGER NOT NULL DEFAULT 0")?
+    }
+    if !has_mi {
+        db.exec("ALTER TABLE memory ADD COLUMN merged_into TEXT")?
+    }
+    let has_ca = false
+    let has_ua = false
+    {
+        let tst = db.prepare("PRAGMA table_info(memory)")?
+        defer tst.finalize()
+        while tst.step()? {
+            let cn = tst.col_str(1)
+            if cn == "created_at" { has_ca = true }
+            if cn == "updated_at" { has_ua = true }
+        }
+    }
+    if !has_ca {
+        db.exec("ALTER TABLE memory ADD COLUMN created_at TEXT NOT NULL DEFAULT ''")?
+    }
+    if !has_ua {
+        db.exec("ALTER TABLE memory ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''")?
+    }
+    db.exec("""
+        CREATE INDEX IF NOT EXISTS idx_memory_state ON memory(state);
+        CREATE INDEX IF NOT EXISTS idx_memory_scope ON memory(scope_type, scope_key);
+        CREATE INDEX IF NOT EXISTS idx_memory_always_on ON memory(always_on);
+        PRAGMA user_version = 1;
+    """)?
+}
+
+priv fn open_memory_rw() -> Db needs { Sqlite, std.sys.Env, std.sys.Fs } fails { SqlError } {
+    let p = memory_db_path()
+    if (try std.path.parent(p)) is .Ok(par) && !par.is_empty() {
+        let _ = try std.sys.Fs.make_dir_all(par)
+    }
+    let db = Db.open_rw(p)?
+    errdefer db.close()
+    ensure_memory_schema(db)?
+    db
+}
+
+priv fn union_evidence(a: MemoryEvidenceOut, b: MemoryEvidenceOut) -> MemoryEvidenceOut {
+    let seen: Set<str> = Set.new()
+    let sess: Vec<str> = []
+    for s in a.sessions {
+        if seen.insert(s.clone()) { sess.push(s.clone()) }
+    }
+    for s in b.sessions {
+        if seen.insert(s.clone()) { sess.push(s.clone()) }
+    }
+    sess.sort()
+    let dp = if a.distinct_phrasings >= b.distinct_phrasings { a.distinct_phrasings } else { b.distinct_phrasings }
+    let first = if a.first_seen.is_empty() {
+        b.first_seen.clone()
+    } else if b.first_seen.is_empty() {
+        a.first_seen.clone()
+    } else if a.first_seen < b.first_seen {
+        a.first_seen.clone()
+    } else {
+        b.first_seen.clone()
+    }
+    let last = if a.last_seen.is_empty() {
+        b.last_seen.clone()
+    } else if b.last_seen.is_empty() {
+        a.last_seen.clone()
+    } else if a.last_seen > b.last_seen {
+        a.last_seen.clone()
+    } else {
+        b.last_seen.clone()
+    }
+    MemoryEvidenceOut {
+        distinct_phrasings: dp,
+        sessions: move sess,
+        first_seen: move first,
+        last_seen: move last,
+    }
+}
+
+pub fn upsert_memory_candidates(records: [MemoryRecordOut]) needs { Sqlite, std.sys.Env, std.sys.Fs } fails { SqlError } {
+    if records.len() == 0 { return }
+    let db = open_memory_rw()?
+    defer db.close()
+    let (existing_list, _) = load_all_memory_records(memory_db_path())
+    let existing_by_id: Map<str, MemoryRecordOut> = Map.new()
+    for ex in existing_list {
+        existing_by_id.insert(ex.id.clone(), clone_mem_record(ex))
+    }
+
+    let now_iso = epoch_ms_to_iso(now_epoch_ms())
+    let st = db.prepare("""
+        INSERT INTO memory (id, v, text, kind, scope_type, scope_key, author, evidence, state, snoozed_until, always_on, merged_into, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET evidence = excluded.evidence, updated_at = excluded.updated_at
+    """)?
+    defer st.finalize()
+    db.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try db.exec("ROLLBACK") }
+    for r in records {
+        let ev = match existing_by_id.lookup(r.id) {
+            .Some(prev) => union_evidence(prev.evidence, r.evidence)
+            .None => MemoryEvidenceOut {
+                distinct_phrasings: r.evidence.distinct_phrasings,
+                sessions: r.evidence.sessions.clone(),
+                first_seen: r.evidence.first_seen.clone(),
+                last_seen: r.evidence.last_seen.clone(),
+            }
+        }
+        let updated_rec = clone_mem_record(r)
+        updated_rec.evidence = MemoryEvidenceOut {
+            distinct_phrasings: ev.distinct_phrasings,
+            sessions: ev.sessions.clone(),
+            first_seen: ev.first_seen.clone(),
+            last_seen: ev.last_seen.clone(),
+        }
+        existing_by_id.insert(r.id.clone(), move updated_rec)
+
+        st.reset()
+        st.bind_text(1, r.id)?
+        st.bind_i64(2, r.v)?
+        st.bind_text(3, r.text)?
+        st.bind_text(4, r.kind)?
+        st.bind_text(5, r.scope.kind)?
+        st.bind_text(6, r.scope.key)?
+        st.bind_text(7, r.author)?
+        st.bind_text(8, std.json.encode(ev))?
+        st.bind_text(9, r.state)?
+        match r.snoozed_until {
+            .Some(su) => st.bind_text(10, su)?
+            .None => st.bind_text(10, "")?
+        }
+        st.bind_i64(11, if r.always_on { 1 } else { 0 })?
+        match r.merged_into {
+            .Some(mi) => st.bind_text(12, mi)?
+            .None => st.bind_text(12, "")?
+        }
+        st.bind_text(13, now_iso)?
+        st.bind_text(14, now_iso)?
+        let _ = st.step()?
+    }
+    // Keep empty snoozed_until / merged_into as SQL NULL to match TS store byte-for-byte.
+    db.exec("UPDATE memory SET snoozed_until = NULL WHERE snoozed_until = ''")?
+    db.exec("UPDATE memory SET merged_into = NULL WHERE merged_into = ''")?
+    db.exec("COMMIT")?
+}
+
+priv fn git_author_email() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "config")
+    std.sys.arg(mut cmd, "user.email")
+    let out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match out {
+        .Some(o) => {
+            let e = o.stdout.trim()
+            if e.is_empty() { "unknown" } else { move e }
+        }
+        .None => "unknown"
+    }
+}
+
+priv fn add_days_iso(today: str, delta_days: i64) -> str needs { Sqlite } {
+    let .Some(ms) = parse_iso_ms("${today}T00:00:00.000Z") else { return today.clone() }
+    let next = epoch_ms_to_iso(ms + delta_days * 86_400_000i64)
+    if next.len() >= 10 { next[0..10].clone() } else { move next }
+}
+
+// ——— Portable bundle types (src/memory/portable.ts) ———
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct PortableEvidence {
+    pub distinct_phrasings: u64
+    pub first_seen: str
+    pub last_seen: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PortableMemory {
+    pub v: i64
+    pub id: str
+    pub text: str
+    pub kind: str
+    pub scope: MemoryScopeOut
+    pub author: str
+    pub evidence: PortableEvidence
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct MemoryBundleOut {
+    pub v: i64
+    pub exported_at: str
+    pub memories: Vec<PortableMemory>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PendingPreviewItem {
+    pub id: str
+    pub text: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PendingBatchOut {
+    pub count: u64
+    pub preview: Vec<PendingPreviewItem>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DocumentedFactOut {
+    pub source: str
+    pub text: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DocumentedPayloadOut {
+    pub cwd: str
+    pub sources: Vec<str>
+    pub facts: Vec<DocumentedFactOut>
+}
+
+// ——— Prose batch & report renderers (src/memory/cli.ts) ———
+
+priv fn short_md_date(iso: str) -> str {
+    if iso.len() >= 10 { iso[5..10].clone() } else { iso.clone() }
+}
+
+priv fn render_memory_batch(records: [MemoryRecordOut], suppressed: u64) -> str {
+    if records.len() == 0 {
+        return if suppressed > 0 {
+            "No new candidates. $suppressed already triaged and suppressed."
+        } else {
+            "No candidates. Nothing in the mined history looks like a durable fact."
+        }
+    }
+    let untriaged: u64 = 0
+    for r in records { if r.state == "candidate" { untriaged += 1 } }
+    let pl = if records.len() == 1 { "" } else { "s" }
+    let u_part = if untriaged == records.len() { "" } else { " ($untriaged untriaged)" }
+    let s_part = if suppressed > 0 { ", $suppressed suppressed" } else { "" }
+    let out: Vec<str> = ["${records.len()} candidate$pl$u_part$s_part", ""]
+
+    let cap: u64 = if records.len() < HUMAN_LIST_CAP { records.len() } else { HUMAN_LIST_CAP }
+    let i: u64 = 0
+    while i < cap {
+        let r = records[i]
+        let span = if r.evidence.first_seen == r.evidence.last_seen {
+            r.evidence.first_seen.clone()
+        } else {
+            "${r.evidence.first_seen} -> ${r.evidence.last_seen}"
+        }
+        let ppl = if r.evidence.distinct_phrasings == 1 { "" } else { "s" }
+        let spl = if r.evidence.sessions.len() == 1 { "" } else { "s" }
+        let facts: Vec<str> = [
+            "${r.evidence.distinct_phrasings} phrasing$ppl",
+            "${r.evidence.sessions.len()} session$spl",
+        ]
+        if !span.is_empty() { facts.push(move span) }
+        facts.push(r.scope.kind.clone())
+        if r.state != "candidate" { facts.push(r.state.clone()) }
+        out.push("  ${r.text}")
+        out.push("    ${std.text.join(facts, " · ")}")
+        out.push("    ${r.id}")
+        out.push("")
+        i += 1
+    }
+    if records.len() > HUMAN_LIST_CAP {
+        out.push("  … ${records.len() - HUMAN_LIST_CAP} more")
+        out.push("")
+    }
+    out.push("Run /memory to triage these - it clusters paraphrases and writes the decisions back.")
+    out.push("Add --json for the machine-readable batch.")
+    std.text.join(out, "\n")
+}
+
+priv fn render_recurrence_prose(rep: GetMemoryRecurrencePayload) -> str {
+    let stale = match rep.last_mined_at {
+        .Some(lm) if lm.len() >= 10 => "last mine ${lm[0..10]}"
+        .Some(lm) if !lm.is_empty() => "last mine $lm"
+        _ => "never mined"
+    }
+    let lines: Vec<str> = ["memory report - ${rep.generated_at} ($stale)", ""]
+    lines.push("VIOLATIONS (approved memories still being re-corrected)")
+    if rep.violations.is_empty() {
+        lines.push("  none")
+    } else {
+        for v in rep.violations {
+            let spl = if v.sessions.len() == 1 { "" } else { "s" }
+            lines.push("  ${v.sessions.len()}x  \"${v.memory.text}\"        approved, last seen ${short_md_date(v.memory.evidence.last_seen)}")
+            lines.push("      -> matched \"${v.cluster.text}\" in ${v.sessions.len()} session$spl, latest ${short_md_date(v.latest_date)}")
+            lines.push("      sessions: ${std.text.join(v.sessions, ", ")}")
+        }
+    }
+    lines.push("")
+    lines.push("REPEATS (corrections never triaged)")
+    if rep.repeats.is_empty() {
+        lines.push("  none")
+    } else {
+        for r in rep.repeats {
+            let known = if r.candidate_id.is_some() { " (already a candidate)" } else { "" }
+            lines.push("  ${r.sessions.len()}x  \"${r.cluster.text}\"        ${r.sessions.len()} sessions, ${short_md_date(r.first_date)} -> ${short_md_date(r.latest_date)}$known")
+            lines.push("      sessions: ${std.text.join(r.sessions, ", ")}")
+        }
+    }
+    lines.push("")
+    lines.push("FUZZY (possible paraphrases - confirm in /memory triage)")
+    if rep.fuzzy.is_empty() {
+        lines.push("  none")
+    } else {
+        for f in rep.fuzzy {
+            lines.push("  ?   \"${f.memory.text}\" ~ \"${f.cluster.text}\"")
+        }
+    }
+    lines.push("")
+    lines.push("TREND (violation counts vs the previous snapshot)")
+    if rep.trend_note is .Some(tn) && !tn.is_empty() {
+        lines.push("  note: $tn")
+    }
+    if rep.trend.is_empty() {
+        lines.push("  none")
+    } else {
+        let text_by_id: Map<str, str> = Map.new()
+        for v in rep.violations { text_by_id.insert(v.memory.id.clone(), v.memory.text.clone()) }
+        for t in rep.trend {
+            let delta_s = match t.delta {
+                .None => "(new)"
+                .Some(d) => {
+                    let sign = if d >= 0 { "+" } else { "" }
+                    let since_s = match rep.trend_since {
+                        .Some(ts) if !ts.is_empty() => " since ${short_md_date(ts)}"
+                        _ => ""
+                    }
+                    "($sign$d$since_s)"
+                }
+            }
+            let lbl = text_by_id.lookup(t.id) ?? t.id.clone()
+            lines.push("  ${t.violations} $delta_s  \"$lbl\"")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+// ——— Subcommand: `memory pending` ———
+
+priv fn run_memory_pending(argv: [str]) -> u8 needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let json = false
+    for a in argv {
+        if a == "-h" || a == "--help" { print_memory_help(); return 0 }
+        else if a == "--json" { json = true }
+        else { std.sys.Stdio.eprintln("error: unknown option: $a"); return 1 }
+    }
+    let (all, _) = load_all_memory_records(memory_db_path())
+    let cands: Vec<MemoryRecordOut> = []
+    for r in all {
+        if r.state == "candidate" { cands.push(clone_mem_record(r)) }
+    }
+    if json {
+        let prev: Vec<PendingPreviewItem> = []
+        let i: u64 = 0
+        while i < cands.len() && i < PENDING_PREVIEW_CAP {
+            prev.push(PendingPreviewItem { id: cands[i].id.clone(), text: cands[i].text.clone() })
+            i += 1
+        }
+        let batch = PendingBatchOut { count: cands.len(), preview: move prev }
+        let pretty = std.json.format_pretty(std.json.encode(batch)) ?? std.json.encode(batch)
+        write_stdout("$pretty\n")
+        let pl = if batch.count == 1 { "" } else { "s" }
+        std.sys.Stdio.eprintln("  ${batch.count} candidate$pl awaiting triage")
+    } else {
+        write_stdout("${render_memory_batch(cands.view_of(), 0)}\n")
+    }
+    0
+}
+
+// ——— Subcommand: `memory mine` ———
+
+priv struct WatermarkRow {
+    file_path: str
+    mtime: f64
+    size: i64
+}
+
+priv fn read_mine_watermark_map(db: Db) -> Map<str, WatermarkRow> needs { Sqlite } {
+    let out: Map<str, WatermarkRow> = Map.new()
+    if (try db.prepare("SELECT file_path, mtime, size FROM mine_watermark")) is .Ok(st) {
+        defer st.finalize()
+        while st.step() ?? false {
+            let fp = st.col_str(0)
+            out.insert(fp.clone(), WatermarkRow { file_path: move fp, mtime: st.col_f64(1), size: st.col_i64(2) })
+        }
+    }
+    move out
+}
+
+priv fn advance_mine_watermark(rows: [WatermarkRow], mined_at: str) needs { Sqlite, std.sys.Env, std.sys.Fs } fails { SqlError } {
+    if rows.len() == 0 { return }
+    let db = open_memory_rw()?
+    defer db.close()
+    let st = db.prepare("INSERT OR REPLACE INTO mine_watermark (file_path, mtime, size, mined_at) VALUES (?, ?, ?, ?)")?
+    defer st.finalize()
+    db.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try db.exec("ROLLBACK") }
+    for w in rows {
+        st.reset()
+        st.bind_text(1, w.file_path)?
+        st.bind_f64(2, w.mtime)?
+        st.bind_i64(3, w.size)?
+        st.bind_text(4, mined_at)?
+        let _ = st.step()?
+    }
+    db.exec("COMMIT")?
+}
+
+priv fn run_memory_mine(
+    argv: [str],
+    mut index_db: IndexHandle,
+) -> u8 needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let repo_arg: Option<str> = .None
+    let all_flag = false
+    let since_last = false
+    let json = false
+    let i: u64 = 0
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "-h" || a == "--help" { print_memory_help(); return 0 }
+        else if a == "--repo" {
+            i += 1
+            if i >= argv.len() { std.sys.Stdio.eprintln("error: --repo requires a path"); return 1 }
+            repo_arg = .Some(argv[i].clone())
+        } else if a == "--all" { all_flag = true }
+        else if a == "--since-last" { since_last = true }
+        else if a == "--json" { json = true }
+        else { std.sys.Stdio.eprintln("error: unknown option: $a"); return 1 }
+        i += 1
+    }
+    if all_flag && repo_arg.is_some() {
+        std.sys.Stdio.eprintln("error: --all and --repo are mutually exclusive")
+        return 1
+    }
+
+    let cwd = process_cwd()
+    let repo_scope: Option<str> = if all_flag {
+        .None
+    } else if repo_arg is .Some(r) {
+        .Some(container_for_cwd(r))
+    } else if resolve_repo(cwd).is_some() {
+        .Some(container_for_cwd(cwd))
+    } else {
+        std.sys.Stdio.eprintln("  not inside a git repository - mining every repo in the index")
+        .None
+    }
+
+    let db = match ensure_index_db(mut index_db) {
+        .Ok(d) => d
+        .Err(e) => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+    }
+
+    let changed_set: Option<Set<str>> = .None
+    let to_advance: Vec<WatermarkRow> = []
+    if since_last {
+        let mdb = open_memory_rw() catch { e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 } }
+        let wm = read_mine_watermark_map(mdb)
+        mdb.close()
+        if wm.len() == 0 {
+            std.sys.Stdio.eprintln("  no watermark yet - this run mines everything and records one")
+        }
+        let inv: Vec<WatermarkRow> = []
+        if (try db.prepare("SELECT file_path, mtime, size, cwd, repo FROM sessions")) is .Ok(st) {
+            defer st.finalize()
+            let tc_opt: Option<str> = match repo_scope {
+                .Some(rs) => {
+                    let (tc, _) = worktree_roots_for_repo(rs)
+                    .Some(move tc)
+                }
+                .None => .None
+            }
+            while st.step() ?? false {
+                let fp = st.col_str(0)
+                let mt = st.col_f64(1)
+                let sz = st.col_i64(2)
+                let scwd = st.col_str(3)
+                let srepo = st.col_str(4)
+                if tc_opt is .Some(tc) {
+                    let mc = main_checkout_of(scwd)
+                    let c = if !mc.is_empty() { move mc } else if !srepo.is_empty() { trim_trailing_slashes(srepo) } else { trim_trailing_slashes(scwd) }
+                    if c != tc { continue }
+                }
+                inv.push(WatermarkRow { file_path: move fp, mtime: mt, size: sz })
+            }
+        }
+        let cset: Set<str> = Set.new()
+        for entry in inv {
+            let is_ch = match wm.get_view(entry.file_path) {
+                .Some(prev) => {
+                    let diff = prev.mtime - entry.mtime
+                    let ad = if diff < 0.0 { -diff } else { diff }
+                    prev.size != entry.size || ad >= 1.0
+                }
+                .None => true
+            }
+            if is_ch {
+                let _ = cset.insert(entry.file_path.clone())
+                to_advance.push(WatermarkRow { file_path: entry.file_path.clone(), mtime: entry.mtime, size: entry.size })
+            }
+        }
+        let pl = if to_advance.len() == 1 { "" } else { "s" }
+        std.sys.Stdio.eprintln("  ${to_advance.len()} session$pl changed since the last mine")
+        changed_set = .Some(move cset)
+    }
+
+    let scope_desc = match repo_scope { .Some(r) => r.clone(), .None => "all repos" }
+    std.sys.Stdio.eprintln("  mining $scope_desc...")
+
+    let mined = if changed_set is .Some(cs) && cs.len() == 0 {
+        []
+    } else {
+        let all_clusters = mine_corrective_clusters(db, repo_scope) catch {
+            e => { std.sys.Stdio.eprintln("error: mining query failed: ${e.message}"); return 1 }
+        }
+        let author = git_author_email()
+        let filtered: Vec<MemoryRecordOut> = []
+        for cl in all_clusters {
+            let keep = match changed_set {
+                .None => true
+                .Some(cs) => {
+                    let hit = false
+                    for sp in cl.evidence.sessions {
+                        if cs.contains(sp) { hit = true; break }
+                    }
+                    hit
+                }
+            }
+            if keep {
+                let c2 = clone_mem_record(cl)
+                c2.author = author.clone()
+                filtered.push(move c2)
+            }
+        }
+        filtered.sort_by { a, b => std.text.cmp(a.id, b.id) }
+        move filtered
+    }
+
+    // Snapshot suppressed BEFORE upsert.
+    let (pre_stored, _) = load_all_memory_records(memory_db_path())
+    let pre_suppressed: Map<str, MemoryRecordOut> = Map.new()
+    for s in pre_stored {
+        if s.state == "rejected" || s.state == "snoozed" || s.state == "merged" {
+            pre_suppressed.insert(s.id.clone(), clone_mem_record(s))
+        }
+    }
+
+    upsert_memory_candidates(mined.view_of()) catch {
+        e => { std.sys.Stdio.eprintln("error: failed persisting candidates: ${e.message}"); return 1 }
+    }
+    if since_last && !to_advance.is_empty() {
+        advance_mine_watermark(to_advance.view_of(), epoch_ms_to_iso(now_epoch_ms())) catch {
+            e => { std.sys.Stdio.eprintln("error: failed advancing watermark: ${e.message}"); return 1 }
+        }
+    }
+
+    let (post_stored, _) = load_all_memory_records(memory_db_path())
+    let post_map: Map<str, MemoryRecordOut> = Map.new()
+    for s in post_stored { post_map.insert(s.id.clone(), clone_mem_record(s)) }
+
+    let today = today_iso_date()
+    let batch: Vec<MemoryRecordOut> = []
+    let hidden: u64 = 0
+    for r in mined {
+        let cur = match post_map.lookup(r.id) {
+            .Some(st) => {
+                let c = clone_mem_record(r)
+                c.state = st.state.clone()
+                c.snoozed_until = st.snoozed_until.clone()
+                move c
+            }
+            .None => clone_mem_record(r)
+        }
+        let drop_it = match pre_suppressed.lookup(cur.id) {
+            .None => false
+            .Some(sup) => {
+                if sup.state == "rejected" || sup.state == "merged" {
+                    true
+                } else {
+                    let resurface = match sup.snoozed_until {
+                        .Some(until) => today >= until && cur.evidence.distinct_phrasings > sup.evidence.distinct_phrasings
+                        .None => false
+                    }
+                    !resurface
+                }
+            }
+        }
+        if drop_it { hidden += 1 } else { batch.push(move cur) }
+    }
+
+    if json {
+        let pretty = std.json.format_pretty(std.json.encode(batch)) ?? std.json.encode(batch)
+        write_stdout("$pretty\n")
+        let fresh: u64 = 0
+        for b in batch { if b.state == "candidate" { fresh += 1 } }
+        let pl = if batch.len() == 1 { "" } else { "s" }
+        let f_s = if fresh == batch.len() { "" } else { " ($fresh untriaged)" }
+        let h_s = if hidden > 0 { ", $hidden suppressed" } else { "" }
+        std.sys.Stdio.eprintln("  ${batch.len()} candidate$pl$f_s$h_s")
+    } else {
+        write_stdout("${render_memory_batch(batch.view_of(), hidden)}\n")
+    }
+    0
+}
+
+// ——— Subcommand: `memory report` ———
+
+priv fn run_memory_report(
+    argv: [str],
+    mut index_db: IndexHandle,
+) -> u8 needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let repo_arg: Option<str> = .None
+    let all_flag = false
+    let since_opt: Option<str> = .None
+    let json = false
+    let no_snapshot = false
+    let i: u64 = 0
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "-h" || a == "--help" { print_memory_help(); return 0 }
+        else if a == "--repo" {
+            i += 1
+            if i >= argv.len() { std.sys.Stdio.eprintln("error: --repo requires a path"); return 1 }
+            repo_arg = .Some(argv[i].clone())
+        } else if a == "--all" { all_flag = true }
+        else if a == "--since" {
+            i += 1
+            if i >= argv.len() || !is_iso_day(argv[i]) {
+                std.sys.Stdio.eprintln("error: --since takes YYYY-MM-DD")
+                return 1
+            }
+            since_opt = .Some(argv[i].clone())
+        } else if a == "--json" { json = true }
+        else if a == "--no-snapshot" { no_snapshot = true }
+        else { std.sys.Stdio.eprintln("error: unknown option: $a"); return 1 }
+        i += 1
+    }
+    if all_flag && repo_arg.is_some() {
+        std.sys.Stdio.eprintln("error: --all and --repo are mutually exclusive")
+        return 1
+    }
+    if !(std.sys.Fs.exists(memory_db_path()) ?? false) {
+        std.sys.Stdio.eprintln("  no memory store - run sessions memory mine first")
+        return 0
+    }
+    let db = match ensure_index_db(mut index_db) {
+        .Ok(d) => d
+        .Err(e) => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+    }
+    let cwd = process_cwd()
+    let (rep, _) = run_get_memory_recurrence(
+        db,
+        GetMemoryRecurrenceArgs { repo: repo_arg.clone(), all: .Some(all_flag), since: since_opt },
+        cwd.clone(),
+    ) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+    }
+    if json {
+        let pretty = std.json.format_pretty(std.json.encode(rep)) ?? std.json.encode(rep)
+        write_stdout("$pretty\n")
+    } else {
+        write_stdout("${render_recurrence_prose(rep)}\n")
+    }
+    std.sys.Stdio.eprintln("  ${rep.violations.len()} violations, ${rep.repeats.len()} repeats, ${rep.fuzzy.len()} fuzzy")
+
+    if !no_snapshot {
+        let scope_lbl = if all_flag {
+            "all"
+        } else if repo_arg is .Some(r) {
+            container_for_cwd(r)
+        } else if resolve_repo(cwd).is_some() {
+            container_for_cwd(cwd)
+        } else {
+            "all"
+        }
+        let sess_by_mem: Map<str, Set<str>> = Map.new()
+        for v in rep.violations {
+            let sset = sess_by_mem.remove(v.memory.id) ?? Set.new()
+            for sid in v.sessions { let _ = sset.insert(sid.clone()) }
+            sess_by_mem.insert(v.memory.id.clone(), move sset)
+        }
+        let counts: Map<str, u64> = Map.new()
+        for mid in sess_by_mem.keys_view() {
+            if sess_by_mem.get_view(mid) is .Some(ss) { counts.insert(mid.clone(), ss.len()) }
+        }
+        let snap = SnapshotLine { v: 1, date: rep.generated_at.clone(), scope: move scope_lbl, counts: move counts }
+        let ddir = data_dir()
+        let _ = try std.sys.Fs.make_dir_all(ddir)
+        let sp = std.path.join(ddir, "memory-recurrence-snapshots.jsonl")
+        let prev_opt: Option<str> = try std.sys.Fs.read_text(sp)
+        let prev = prev_opt ?? ""
+        let line = std.json.encode(snap)
+        let next = if prev.is_empty() { "$line\n" } else if prev.ends_with("\n") { "$prev$line\n" } else { "$prev\n$line\n" }
+        let _ = try std.sys.write_text(sp, next)
+    }
+    0
+}
+
+// ——— Subcommand: `memory documented` ———
+
+priv fn run_memory_documented(argv: [str]) -> u8 needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let repo_arg: Option<str> = .None
+    let json = false
+    let i: u64 = 0
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "-h" || a == "--help" { print_memory_help(); return 0 }
+        else if a == "--json" { json = true }
+        else if a == "--repo" {
+            i += 1
+            if i >= argv.len() { std.sys.Stdio.eprintln("error: --repo requires a path"); return 1 }
+            repo_arg = .Some(argv[i].clone())
+        } else { std.sys.Stdio.eprintln("error: unknown option: $a"); return 1 }
+        i += 1
+    }
+    let cwd = match repo_arg {
+        .Some(r) => if r.starts_with("/") { move r } else { std.path.normalize(std.path.join(process_cwd(), r)) }
+        .None => process_cwd()
+    }
+    let container = container_for_cwd(cwd)
+    let sources: Vec<str> = []
+    let facts: Vec<DocumentedFactOut> = []
+
+    let ch = match std.sys.Env.var("SESSIONS_CLAUDE_DIR") {
+        .Some(cd) if !cd.is_empty() => std.path.parent(trim_trailing_slashes(cd)) ?? std.path.join(home_dir(), ".claude")
+        _ => std.path.join(home_dir(), ".claude")
+    }
+    let candidates: Vec<(str, str)> = [
+        ("~/.claude/CLAUDE.md", std.path.join(ch, "CLAUDE.md")),
+        ("CLAUDE.md", std.path.join(container, "CLAUDE.md")),
+        ("AGENTS.md", std.path.join(container, "AGENTS.md")),
+    ]
+    for pair in candidates {
+        if std.sys.Fs.exists(pair.1) ?? false {
+            let stmts = read_md_statements(pair.1)
+            if !stmts.is_empty() {
+                sources.push(pair.0.clone())
+                for s in stmts {
+                    facts.push(DocumentedFactOut { source: pair.0.clone(), text: s.clone() })
+                }
+            }
+        }
+    }
+    let mem_dir = std.path.join(std.path.join(claude_dir(), project_slug(container)), "memory")
+    if (try std.sys.Fs.list(mem_dir)) is .Ok(entries) {
+        let found_any = false
+        for e in entries {
+            if !(e.kind is .File) || !e.name.ends_with(".md") || e.name == "MEMORY.md" { continue }
+            let p = std.path.join(mem_dir, e.name)
+            for s in read_md_statements(p) {
+                found_any = true
+                facts.push(DocumentedFactOut { source: "claude:project-memory/${e.name}", text: s.clone() })
+            }
+        }
+        if found_any { sources.push(mem_dir) }
+    }
+
+    if json {
+        let payload = DocumentedPayloadOut { cwd: move cwd, sources: move sources, facts: move facts }
+        let pretty = std.json.format_pretty(std.json.encode(payload)) ?? std.json.encode(payload)
+        write_stdout("$pretty\n")
+        let pl = if payload.facts.len() == 1 { "" } else { "s" }
+        std.sys.Stdio.eprintln("  ${payload.facts.len()} statement$pl already binding here")
+        return 0
+    }
+    if facts.is_empty() {
+        std.sys.Stdio.eprintln("  Nothing found. Looked for CLAUDE.md, AGENTS.md, and Claude Code's memory store for this repo.")
+        return 0
+    }
+    let lines: Vec<str> = ["${facts.len()} statements already binding in $cwd", ""]
+    let cur_src = ""
+    for f in facts {
+        if f.source != cur_src {
+            cur_src = f.source.clone()
+            lines.push("  $cur_src")
+        }
+        let body = if f.text.len() > 120 { "${f.text[0..f.text.floor_char_boundary(119)]}…" } else { f.text.clone() }
+        lines.push("    - $body")
+    }
+    lines.push("")
+    lines.push("Read from: ${std.text.join(sources, ", ")}")
+    lines.push("These are read, never written - a memory that repeats one is noise.")
+    write_stdout("${std.text.join(lines, "\n")}\n")
+    0
+}
+
+// ——— Subcommands: `memory approve`, `reject`, `snooze`, `merge` ———
+
+priv fn run_memory_triage(action: str, argv: [str]) -> u8 needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let id_opt: Option<str> = .None
+    let always_on_opt: Option<bool> = .None
+    let scope_opt: Option<MemoryScopeOut> = .None
+    let as_opt: Option<str> = .None
+
+    let i: u64 = 0
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "-h" || a == "--help" { print_memory_help(); return 0 }
+        else if a == "--always-on" || a == "--no-always-on" {
+            let val = a == "--always-on"
+            if always_on_opt is .Some(prev) && prev != val {
+                std.sys.Stdio.eprintln("error: --always-on and --no-always-on are contradictory - pass one")
+                return 1
+            }
+            always_on_opt = .Some(val)
+        } else if a == "--scope" {
+            i += 1
+            if i >= argv.len() { std.sys.Stdio.eprintln("error: --scope requires a value (group:<name> or repo:<path>)"); return 1 }
+            let sv = argv[i]
+            if sv.starts_with("group:") {
+                let g = sv[6..sv.len()].clone()
+                if g.is_empty() { std.sys.Stdio.eprintln("error: --scope group: requires a group name"); return 1 }
+                scope_opt = .Some(MemoryScopeOut { kind: "group", key: move g })
+            } else if sv.starts_with("repo:") {
+                let rp = sv[5..sv.len()].clone()
+                if rp.is_empty() { std.sys.Stdio.eprintln("error: --scope repo: requires a path - use `repo:.`"); return 1 }
+                scope_opt = .Some(MemoryScopeOut { kind: "repo", key: move rp })
+            } else {
+                std.sys.Stdio.eprintln("error: --scope only accepts group:<name> or repo:<path>, got: $sv")
+                return 1
+            }
+        } else if a == "--as" {
+            i += 1
+            if i >= argv.len() || argv[i].trim().is_empty() {
+                std.sys.Stdio.eprintln("error: --as requires a non-empty phrasing")
+                return 1
+            }
+            as_opt = .Some(argv[i].clone())
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("error: unknown option: $a")
+            return 1
+        } else if id_opt.is_some() {
+            std.sys.Stdio.eprintln("error: unexpected argument: $a (expected exactly one memory id)")
+            return 1
+        } else {
+            id_opt = .Some(a.clone())
+        }
+        i += 1
+    }
+
+    let .Some(id) = id_opt else {
+        std.sys.Stdio.eprintln("error: $action requires a memory id")
+        return 1
+    }
+    if action != "approve" {
+        if always_on_opt.is_some() { std.sys.Stdio.eprintln("error: $action does not take --always-on/--no-always-on"); return 1 }
+        if scope_opt.is_some() { std.sys.Stdio.eprintln("error: $action does not take --scope"); return 1 }
+        if as_opt.is_some() { std.sys.Stdio.eprintln("error: $action does not take --as"); return 1 }
+    }
+
+    let (all, _) = load_all_memory_records(memory_db_path())
+    let found_rec: Option<MemoryRecordOut> = .None
+    for r in all {
+        if r.id == id { found_rec = .Some(clone_mem_record(r)); break }
+    }
+    let .Some(rec) = found_rec else {
+        std.sys.Stdio.eprintln("error: unknown memory id: $id")
+        return 1
+    }
+
+    let db = open_memory_rw() catch { e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 } }
+    defer db.close()
+
+    let now_ts = epoch_ms_to_iso(now_epoch_ms())
+    if action == "reject" {
+        let ok = try {
+            let st = db.prepare("UPDATE memory SET state = 'rejected', snoozed_until = NULL, updated_at = ? WHERE id = ?")?
+            defer st.finalize()
+            st.bind_text(1, now_ts)?
+            st.bind_text(2, id)?
+            let _ = st.step()?
+            true
+        } catch { e => { std.sys.Stdio.eprintln("error: ${e.message}"); false } }
+        if !ok { return 1 }
+        std.sys.Stdio.eprintln("  rejected $id")
+        return 0
+    }
+    if action == "snooze" {
+        let until = add_days_iso(today_iso_date(), SNOOZE_DAYS)
+        let ok = try {
+            let st = db.prepare("UPDATE memory SET state = 'snoozed', snoozed_until = ?, updated_at = ? WHERE id = ?")?
+            defer st.finalize()
+            st.bind_text(1, until)?
+            st.bind_text(2, now_ts)?
+            st.bind_text(3, id)?
+            let _ = st.step()?
+            true
+        } catch { e => { std.sys.Stdio.eprintln("error: ${e.message}"); false } }
+        if !ok { return 1 }
+        std.sys.Stdio.eprintln("  snoozed $id until $until")
+        return 0
+    }
+
+    // approve
+    let canon_scope: Option<MemoryScopeOut> = match scope_opt {
+        .None => .None
+        .Some(sc) => {
+            if sc.kind == "repo" {
+                let abs = if sc.key.starts_with("/") { sc.key.clone() } else { std.path.normalize(std.path.join(process_cwd(), sc.key)) }
+                if !(std.sys.Fs.exists(abs) ?? false) {
+                    std.sys.Stdio.eprintln("error: --scope repo:${sc.key} - no such directory: $abs")
+                    return 1
+                }
+                if resolve_repo(abs).is_none() {
+                    std.sys.Stdio.eprintln("error: --scope repo:${sc.key} is not inside a git repository: $abs")
+                    return 1
+                }
+                .Some(MemoryScopeOut { kind: "repo", key: container_for_cwd(abs) })
+            } else {
+                .Some(move sc)
+            }
+        }
+    }
+
+    let final_text = match as_opt {
+        .Some(t) => normalize_memory_text(t)
+        .None => rec.text.clone()
+    }
+    if !is_scan_clean(final_text) {
+        std.sys.Stdio.eprintln("error: refusing to approve $id: text matches secret or prompt-injection patterns")
+        return 1
+    }
+
+    let target_id = if as_opt.is_some() { fingerprint_text(final_text) } else { id.clone() }
+    let rephrasing = as_opt.is_some() && target_id != id
+
+    let will_be_always_on = match always_on_opt {
+        .Some(v) => v
+        .None => rec.always_on
+    }
+    if will_be_always_on && (always_on_opt == .Some(true) || rephrasing) {
+        let standing_count: u64 = 0
+        let standing_chars: u64 = 0
+        for r in all {
+            if r.state == "approved" && r.always_on && r.id != target_id && r.id != id {
+                standing_count += 1
+                standing_chars += utf16_len(r.text)
+            }
+        }
+        if standing_count + 1 > ALWAYS_ON_MAX_ENTRIES || standing_chars + utf16_len(final_text) > ALWAYS_ON_MAX_CHARS {
+            std.sys.Stdio.eprintln("error: --always-on refused: budget exceeded ($standing_count/$ALWAYS_ON_MAX_ENTRIES entries, $standing_chars/$ALWAYS_ON_MAX_CHARS chars)")
+            return 1
+        }
+    }
+
+    let kept_id = target_id.clone()
+    if rephrasing {
+        let new_rec = clone_mem_record(rec)
+        new_rec.id = kept_id.clone()
+        new_rec.text = final_text.clone()
+        upsert_memory_candidates([move new_rec]) catch {
+            e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+        }
+        let merge_ok = try {
+            let mst = db.prepare("UPDATE memory SET state = 'merged', merged_into = ?, snoozed_until = NULL, updated_at = ? WHERE id = ? OR merged_into = ?")?
+            defer mst.finalize()
+            mst.bind_text(1, kept_id)?
+            mst.bind_text(2, now_ts)?
+            mst.bind_text(3, id)?
+            mst.bind_text(4, id)?
+            let _ = mst.step()?
+            true
+        } catch { e => { std.sys.Stdio.eprintln("error: ${e.message}"); false } }
+        if !merge_ok { return 1 }
+    }
+
+    let write_ok = try {
+        db.exec("BEGIN IMMEDIATE")?
+        let inner_ok = try {
+            let st = db.prepare("UPDATE memory SET state = 'approved', snoozed_until = NULL, updated_at = ? WHERE id = ?")?
+            defer st.finalize()
+            st.bind_text(1, now_ts)?
+            st.bind_text(2, kept_id)?
+            let _ = st.step()?
+            if always_on_opt is .Some(ao) {
+                let st2 = db.prepare("UPDATE memory SET always_on = ?, updated_at = ? WHERE id = ?")?
+                defer st2.finalize()
+                st2.bind_i64(1, if ao { 1 } else { 0 })?
+                st2.bind_text(2, now_ts)?
+                st2.bind_text(3, kept_id)?
+                let _ = st2.step()?
+            }
+            if canon_scope is .Some(cs) {
+                let st3 = db.prepare("UPDATE memory SET scope_type = ?, scope_key = ?, updated_at = ? WHERE id = ?")?
+                defer st3.finalize()
+                st3.bind_text(1, cs.kind)?
+                st3.bind_text(2, cs.key)?
+                st3.bind_text(3, now_ts)?
+                st3.bind_text(4, kept_id)?
+                let _ = st3.step()?
+            }
+            true
+        } catch {
+            e => {
+                let _ = try db.exec("ROLLBACK")
+                std.sys.Stdio.eprintln("error: ${e.message}")
+                false
+            }
+        }
+        if inner_ok {
+            db.exec("COMMIT")?
+            true
+        } else {
+            false
+        }
+    } catch { e => { std.sys.Stdio.eprintln("error: ${e.message}"); false } }
+    if !write_ok { return 1 }
+
+    let notes: Vec<str> = []
+    if always_on_opt == .Some(true) { notes.push("always-on") }
+    else if always_on_opt == .Some(false) { notes.push("always-on cleared") }
+    if canon_scope is .Some(cs) { notes.push("scope ${cs.kind}:${cs.key}") }
+    let note_s = if notes.is_empty() { "" } else { " (${std.text.join(notes, ", ")})" }
+    std.sys.Stdio.eprintln("  approved $kept_id$note_s")
+    if kept_id != id { std.sys.Stdio.eprintln("  rephrased - $id folded in as evidence") }
+    0
+}
+
+priv fn run_memory_merge(argv: [str]) -> u8 needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    for a in argv {
+        if a == "-h" || a == "--help" { print_memory_help(); return 0 }
+        if a.starts_with("-") { std.sys.Stdio.eprintln("error: unknown option: $a"); return 1 }
+    }
+    if argv.len() < 2 {
+        std.sys.Stdio.eprintln("error: merge requires a canonical memory id, then one or more member ids")
+        return 1
+    }
+    let canonical_id = argv[0].clone()
+    let (all, _) = load_all_memory_records(memory_db_path())
+    let by_id: Map<str, MemoryRecordOut> = Map.new()
+    for r in all { by_id.insert(r.id.clone(), clone_mem_record(r)) }
+    let .Some(canon) = by_id.lookup(canonical_id) else {
+        std.sys.Stdio.eprintln("error: unknown memory id: $canonical_id")
+        return 1
+    }
+
+    let members: Vec<MemoryRecordOut> = []
+    let mi: u64 = 1
+    while mi < argv.len() {
+        let mid = argv[mi]
+        let .Some(mrec) = by_id.lookup(mid) else {
+            std.sys.Stdio.eprintln("error: unknown memory id: $mid")
+            return 1
+        }
+        if mid != canonical_id && mrec.state != "merged" {
+            members.push(move mrec)
+        }
+        mi += 1
+    }
+
+    let texts: Set<str> = Set.new()
+    let sess_set: Set<str> = Set.new()
+    let sessions: Vec<str> = []
+    let dates: Vec<str> = []
+
+    let cluster: Vec<MemoryRecordOut> = [clone_mem_record(canon)]
+    for r in all {
+        if r.merged_into == .Some(canonical_id.clone()) { cluster.push(clone_mem_record(r)) }
+    }
+    for m in members { cluster.push(clone_mem_record(m)) }
+
+    for c in cluster {
+        let _ = texts.insert(c.text.clone())
+        for s in c.evidence.sessions {
+            if sess_set.insert(s.clone()) { sessions.push(s.clone()) }
+        }
+        if !c.evidence.first_seen.is_empty() { dates.push(c.evidence.first_seen.clone()) }
+        if !c.evidence.last_seen.is_empty() { dates.push(c.evidence.last_seen.clone()) }
+    }
+    sessions.sort()
+    dates.sort()
+    let first_d = if dates.is_empty() { "" } else { dates[0].clone() }
+    let last_d = if dates.is_empty() { "" } else { dates[dates.len() - 1].clone() }
+    let new_ev = MemoryEvidenceOut {
+        distinct_phrasings: texts.len(),
+        sessions: move sessions,
+        first_seen: move first_d,
+        last_seen: move last_d,
+    }
+    let today = today_iso_date()
+    let resurfaced = canon.state == "snoozed" && match canon.snoozed_until {
+        .Some(until) => today >= until && new_ev.distinct_phrasings > canon.evidence.distinct_phrasings
+        .None => false
+    }
+
+    let db = open_memory_rw() catch { e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 } }
+    defer db.close()
+    if (try db.prepare("UPDATE memory SET evidence = ? WHERE id = ?")) is .Ok(st) {
+        defer st.finalize()
+        let _ = try st.bind_text(1, std.json.encode(new_ev))
+        let _ = try st.bind_text(2, canonical_id)
+        let _ = try st.step()
+    }
+    for m in members {
+        if (try db.prepare("UPDATE memory SET state = 'merged', merged_into = ?, snoozed_until = NULL WHERE id = ?")) is .Ok(st) {
+            defer st.finalize()
+            let _ = try st.bind_text(1, canonical_id)
+            let _ = try st.bind_text(2, m.id)
+            let _ = try st.step()
+        }
+    }
+    if resurfaced {
+        if (try db.prepare("UPDATE memory SET state = 'candidate', snoozed_until = NULL WHERE id = ?")) is .Ok(st) {
+            defer st.finalize()
+            let _ = try st.bind_text(1, canonical_id)
+            let _ = try st.step()
+        }
+    }
+    std.sys.Stdio.eprintln("  merged ${members.len()} into $canonical_id (${new_ev.distinct_phrasings} distinct phrasings)")
+    if resurfaced {
+        std.sys.Stdio.eprintln("  $canonical_id resurfaced - snoozed, but you kept saying it in new words")
+    }
+    0
+}
+
+// ——— Subcommands: `memory export` & `memory import` ———
+
+priv fn run_memory_export(argv: [str]) -> u8 needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let out_path: Option<str> = .None
+    let i: u64 = 0
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "-h" || a == "--help" { print_memory_help(); return 0 }
+        else if a == "--out" {
+            i += 1
+            if i >= argv.len() { std.sys.Stdio.eprintln("error: --out requires a path"); return 1 }
+            out_path = .Some(argv[i].clone())
+        } else { std.sys.Stdio.eprintln("error: unknown option: $a"); return 1 }
+        i += 1
+    }
+    let (all, _) = load_all_memory_records(memory_db_path())
+    let items: Vec<PortableMemory> = []
+    for r in all {
+        if r.state != "approved" { continue }
+        let sk = if r.scope.kind == "group" { r.scope.key.clone() } else { "" }
+        items.push(PortableMemory {
+            v: MEMORY_SCHEMA_VERSION,
+            id: r.id.clone(),
+            text: r.text.clone(),
+            kind: r.kind.clone(),
+            scope: MemoryScopeOut { kind: r.scope.kind.clone(), key: move sk },
+            author: r.author.clone(),
+            evidence: PortableEvidence {
+                distinct_phrasings: r.evidence.distinct_phrasings,
+                first_seen: r.evidence.first_seen.clone(),
+                last_seen: r.evidence.last_seen.clone(),
+            },
+        })
+    }
+    items.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    let bundle = MemoryBundleOut {
+        v: MEMORY_SCHEMA_VERSION,
+        exported_at: today_iso_date(),
+        memories: move items,
+    }
+    let pretty = std.json.format_pretty(std.json.encode(bundle)) ?? std.json.encode(bundle)
+    if out_path is .Some(op) {
+        std.sys.write_text(op, "$pretty\n") catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: could not write $op"); return 1 }
+        }
+        std.sys.Stdio.eprintln("wrote $op")
+    } else {
+        write_stdout("$pretty\n")
+    }
+    let n = bundle.memories.len()
+    let lbl = if n == 1 { "memory" } else { "memories" }
+    std.sys.Stdio.eprintln("  $n approved $lbl exported")
+    0
+}
+
+priv fn split_text_to_band(raw: str) -> (Vec<str>, u64, u64) {
+    let pieces: Vec<str> = []
+    let skipped_long: u64 = 0
+    let skipped_short: u64 = 0
+    for chunk in raw.split(". ") {
+        let t = normalize_memory_text(chunk)
+        if t.len() < MINE_MIN_TEXT_LEN { skipped_short += 1 }
+        else if t.len() > MINE_MAX_TEXT_LEN { skipped_long += 1 }
+        else { pieces.push(move t) }
+    }
+    (move pieces, skipped_long, skipped_short)
+}
+
+priv fn run_memory_import(argv: [str]) -> u8 needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let path_opt: Option<str> = .None
+    let from_opt: Option<str> = .None
+    let repo_opt: Option<str> = .None
+    let i: u64 = 0
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "-h" || a == "--help" { print_memory_help(); return 0 }
+        else if a == "--from" {
+            i += 1
+            if i >= argv.len() { std.sys.Stdio.eprintln("error: --from requires a source (pi-hermes, claude, codex, all)"); return 1 }
+            let src = argv[i]
+            if src != "pi-hermes" && src != "claude" && src != "codex" && src != "all" {
+                std.sys.Stdio.eprintln("error: --from only accepts pi-hermes, claude, codex, all, got: $src")
+                return 1
+            }
+            from_opt = .Some(src.clone())
+        } else if a == "--repo" {
+            i += 1
+            if i >= argv.len() { std.sys.Stdio.eprintln("error: --repo requires a path"); return 1 }
+            repo_opt = .Some(argv[i].clone())
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("error: unknown option: $a")
+            return 1
+        } else if path_opt.is_some() {
+            std.sys.Stdio.eprintln("error: unexpected argument: $a")
+            return 1
+        } else {
+            path_opt = .Some(a.clone())
+        }
+        i += 1
+    }
+    if path_opt.is_some() && from_opt.is_some() {
+        std.sys.Stdio.eprintln("error: import takes a bundle path OR --from <source>, not both")
+        return 1
+    }
+    if repo_opt.is_some() && from_opt.is_none() {
+        std.sys.Stdio.eprintln("error: --repo only applies to --from")
+        return 1
+    }
+
+    if from_opt is .Some(src) {
+        if src == "codex" {
+            std.sys.Stdio.eprintln("  codex stores hold command permissions and thread goals, not durable facts - nothing to import")
+            return 0
+        }
+        let cwd = match repo_opt {
+            .Some(r) => if r.starts_with("/") { move r } else { std.path.normalize(std.path.join(process_cwd(), r)) }
+            .None => process_cwd()
+        }
+        let (_, entries) = collect_agent_memory(cwd)
+        let target_agent = if src == "pi-hermes" { "pi" } else if src == "claude" { "claude" } else { "" }
+        let (existing, _) = load_all_memory_records(memory_db_path())
+        let known_ids: Set<str> = Set.new()
+        for ex in existing { let _ = known_ids.insert(ex.id.clone()) }
+
+        let author = git_author_email()
+        let records: Vec<MemoryRecordOut> = []
+        let flagged: u64 = 0
+        let skipped_long: u64 = 0
+        let skipped_short: u64 = 0
+        for e in entries {
+            if !e.durable { continue }
+            if !target_agent.is_empty() && e.agent != target_agent { continue }
+            let texts: Vec<str> = if e.text.len() >= MINE_MIN_TEXT_LEN && e.text.len() <= MINE_MAX_TEXT_LEN {
+                [e.text.clone()]
+            } else {
+                let (ps, sl, ss) = split_text_to_band(e.text)
+                skipped_long += sl
+                skipped_short += ss
+                move ps
+            }
+            for txt in texts {
+                if !is_scan_clean(txt) {
+                    flagged += 1
+                    continue
+                }
+                let day = match e.last_updated { .Some(d) => d.clone(), .None => "" }
+                records.push(MemoryRecordOut {
+                    v: MEMORY_SCHEMA_VERSION,
+                    id: fingerprint_text(txt),
+                    text: txt.clone(),
+                    kind: e.kind.clone(),
+                    scope: MemoryScopeOut { kind: e.scope.kind.clone(), key: e.scope.key.clone() },
+                    author: author.clone(),
+                    evidence: MemoryEvidenceOut { distinct_phrasings: 1, sessions: [], first_seen: day.clone(), last_seen: move day },
+                    state: "candidate",
+                    snoozed_until: .None,
+                    always_on: false,
+                    merged_into: .None,
+                })
+            }
+        }
+        upsert_memory_candidates(records.view_of()) catch {
+            e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+        }
+        let known: u64 = 0
+        let unbound: u64 = 0
+        for r in records {
+            if known_ids.contains(r.id) { known += 1 }
+            if r.scope.kind == "repo" && r.scope.key.is_empty() { unbound += 1 }
+        }
+        let added = if records.len() >= known { records.len() - known } else { 0 }
+        let kn_s = if known > 0 { ", $known already known" } else { "" }
+        std.sys.Stdio.eprintln("  $added imported from $src$kn_s")
+        if flagged > 0 { std.sys.Stdio.eprintln("  ! $flagged entries withheld - text matches secret or prompt-injection patterns") }
+        if skipped_long + skipped_short > 0 {
+            std.sys.Stdio.eprintln("  ${skipped_long + skipped_short} fragments skipped outside 25-240 char band ($skipped_long over, $skipped_short under)")
+        }
+        if unbound > 0 {
+            std.sys.Stdio.eprintln("  $unbound repo-scoped memories arrived unbound - bind on approve with --scope repo:.")
+        }
+        return 0
+    }
+
+    let .Some(bpath) = path_opt else {
+        std.sys.Stdio.eprintln("error: import requires a bundle path or --from <source>")
+        return 1
+    }
+    let raw = std.sys.Fs.read_text(bpath) catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: cannot read $bpath"); return 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("error: $bpath is not valid UTF-8"); return 1 }
+    }
+    let bundle = std.json.decode<MemoryBundleOut>(raw) catch {
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("error: $bpath is not a valid memory bundle (expected v1)"); return 1 }
+    }
+    if bundle.v != MEMORY_SCHEMA_VERSION {
+        std.sys.Stdio.eprintln("error: unsupported bundle version: ${bundle.v}")
+        return 1
+    }
+
+    let (existing, _) = load_all_memory_records(memory_db_path())
+    let known_ids: Set<str> = Set.new()
+    for ex in existing { let _ = known_ids.insert(ex.id.clone()) }
+
+    let records: Vec<MemoryRecordOut> = []
+    let flagged: u64 = 0
+    for m in bundle.memories {
+        let tlen = utf16_len(m.text)
+        if tlen < MINE_MIN_TEXT_LEN || tlen > MINE_MAX_TEXT_LEN { continue }
+        let expected_id = fingerprint_text(m.text)
+        if m.id != expected_id { continue }
+        if !is_scan_clean(m.text) {
+            flagged += 1
+            continue
+        }
+        records.push(MemoryRecordOut {
+            v: MEMORY_SCHEMA_VERSION,
+            id: move expected_id,
+            text: m.text.clone(),
+            kind: m.kind.clone(),
+            scope: MemoryScopeOut { kind: m.scope.kind.clone(), key: m.scope.key.clone() },
+            author: m.author.clone(),
+            evidence: MemoryEvidenceOut {
+                distinct_phrasings: m.evidence.distinct_phrasings,
+                sessions: [],
+                first_seen: m.evidence.first_seen.clone(),
+                last_seen: m.evidence.last_seen.clone(),
+            },
+            state: "candidate",
+            snoozed_until: .None,
+            always_on: false,
+            merged_into: .None,
+        })
+    }
+    upsert_memory_candidates(records.view_of()) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+    }
+    let known: u64 = 0
+    let unbound: u64 = 0
+    for r in records {
+        if known_ids.contains(r.id) { known += 1 }
+        if r.scope.kind == "repo" && r.scope.key.is_empty() { unbound += 1 }
+    }
+    let added = if records.len() >= known { records.len() - known } else { 0 }
+    std.sys.Stdio.eprintln("  $added imported, $known already known")
+    if flagged > 0 { std.sys.Stdio.eprintln("  ! $flagged memories withheld - text matches secret or prompt-injection patterns") }
+    if unbound > 0 { std.sys.Stdio.eprintln("  $unbound repo-scoped memories arrived with no repo key - bind with --scope repo:.") }
+    0
+}
+
+priv fn print_memory_help() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("""
+sessions memory - mine durable facts out of past sessions
+
+Usage:
+  sessions memory mine [--repo <path>|--all] [--since-last] [--json]
+  sessions memory pending [--json]
+  sessions memory report [--repo <path>|--all] [--since YYYY-MM-DD] [--json] [--no-snapshot]
+  sessions memory documented [--repo <path>] [--json]
+  sessions memory approve <id> [--as "<text>"] [--always-on|--no-always-on] [--scope group:<name>|repo:<path>]
+  sessions memory reject <id>
+  sessions memory snooze <id>
+  sessions memory merge <canonical-id> <member-id>...
+  sessions memory export [--out <path>]
+  sessions memory import <path> | --from pi-hermes|claude|codex|all [--repo <path>]
+""")
+}
+
+pub fn run_memory_cli(
+    argv: [str],
+    mut index_db: IndexHandle,
+) -> u8 needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if argv.len() == 0 || argv[0] == "-h" || argv[0] == "--help" {
+        print_memory_help()
+        return 0
+    }
+    let sub = argv[0]
+    let rest = argv[1..argv.len()]
+    if sub == "mine" { return run_memory_mine(rest, mut index_db) }
+    if sub == "pending" { return run_memory_pending(rest) }
+    if sub == "report" { return run_memory_report(rest, mut index_db) }
+    if sub == "documented" { return run_memory_documented(rest) }
+    if sub == "approve" || sub == "reject" || sub == "snooze" { return run_memory_triage(sub, rest) }
+    if sub == "merge" { return run_memory_merge(rest) }
+    if sub == "export" { return run_memory_export(rest) }
+    if sub == "import" { return run_memory_import(rest) }
+    std.sys.Stdio.eprintln("error: unknown subcommand: $sub")
+    1
+}
+
+/// Count UTF-16 code units matching JS/TS `string.length` (BMP = 1, supplementary = 2).
+pub fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        let cp = char_as_u32(c)
+        n += if cp > 0xFFFFu32 { 2 } else { 1 }
+    }
+    n
+}

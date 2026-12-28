@@ -1,0 +1,18 @@
+namespace sessions_blood
+
+pub fn render_wrapped_html(d: WrappedDataOut, stealth_default: bool, full_mode: bool) -> str {
+    let payload = std.json.encode(d).replace("<", "\\u003c")
+    let st_s = if stealth_default { "true" } else { "false" }
+    let fu_s = if full_mode { "true" } else { "false" }
+    let out = std.bytes.Bytes.with_capacity(EMBEDDED_WRAPPED_RENDERER_JS.len() + payload.len() + 512)
+    out.push_str("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Sessions Wrapped</title></head><body>\n<script>")
+    out.push_str(EMBEDDED_WRAPPED_RENDERER_JS)
+    out.push_str("</script>\n<script>(function(){var d=")
+    out.push_str(payload)
+    out.push_str(";var h=globalThis.__sessionsRenderWrapped(d,{stealth:")
+    out.push_str(st_s)
+    out.push_str(",full:")
+    out.push_str(fu_s)
+    out.push_str("});document.open();document.write(h);document.close();})();</script>\n</body></html>\n")
+    out.to_str() ?? ""
+}

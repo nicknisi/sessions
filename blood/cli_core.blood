@@ -1,0 +1,1176 @@
+namespace sessions_blood
+
+// ——— ANSI palette (matches src/colors.ts) ———
+
+pub struct AnsiColors {
+    pub bold: str
+    pub dim: str
+    pub cyan: str
+    pub green: str
+    pub yellow: str
+    pub magenta: str
+    pub blue: str
+    pub red: str
+    pub reset: str
+}
+
+pub fn make_colors(enabled: bool) -> AnsiColors {
+    if !enabled {
+        return AnsiColors {
+            bold: "", dim: "", cyan: "", green: "", yellow: "",
+            magenta: "", blue: "", red: "", reset: "",
+        }
+    }
+    AnsiColors {
+        bold: "\x1b[1m",
+        dim: "\x1b[2m",
+        cyan: "\x1b[36m",
+        green: "\x1b[32m",
+        yellow: "\x1b[33m",
+        magenta: "\x1b[35m",
+        blue: "\x1b[34m",
+        red: "\x1b[31m",
+        reset: "\x1b[0m",
+    }
+}
+
+pub fn default_colors(no_color_flag: bool) -> AnsiColors needs { Sqlite, std.sys.Env } {
+    if no_color_flag { return make_colors(false) }
+    if std.sys.Env.var("NO_COLOR") is .Some(_) { return make_colors(false) }
+    make_colors(fd_is_tty(1) || fd_is_tty(2))
+}
+
+pub fn tool_ansi(c: AnsiColors, tool: str) -> str {
+    if tool == "claude" { c.magenta.clone() }
+    else if tool == "codex" { c.green.clone() }
+    else if tool == "pi" { c.cyan.clone() }
+    else if tool == "opencode" { c.blue.clone() }
+    else { c.yellow.clone() }
+}
+
+pub fn write_stdout(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())
+}
+
+pub fn write_stderr(s: str) needs { std.sys.Stdio } {
+    // Stdio.eprintln appends a newline; strip trailing newline if present for clean lines,
+    // or print chunk-by-chunk.
+    let trimmed = if s.ends_with("\n") { s[0..(s.len() - 1)].clone() } else { s.clone() }
+    std.sys.Stdio.eprintln(trimmed)
+}
+
+priv fn is_valid_builtin_tool(t: str) -> bool {
+    t == "claude" || t == "codex" || t == "pi" || t == "opencode"
+}
+
+// ——— --clear-cache ———
+
+pub fn run_clear_cache() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cdir = std.path.parent(index_db_path()) ?? ""
+    let files: Vec<str> = [
+        "index.db",
+        "index.db-wal",
+        "index.db-shm",
+        "report-events.db",
+        "report-events.db-wal",
+        "report-events.db-shm",
+    ]
+    for f in files {
+        let p = std.path.join(cdir, f)
+        if std.sys.Fs.exists(p) ?? false {
+            let _ = try std.sys.Fs.remove(p)
+        }
+    }
+    0
+}
+
+// ——— Clipboard (src/clipboard.ts) ———
+
+pub fn copy_to_clipboard(text: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let prog = ""
+    let extra: Vec<str> = []
+    if std.sys.which("pbcopy", std.sys.WhichMode.AllowScripts) is .Some(p) {
+        prog = move p
+    } else if std.sys.which("wl-copy", std.sys.WhichMode.AllowScripts) is .Some(p) {
+        prog = move p
+    } else if std.sys.which("xclip", std.sys.WhichMode.AllowScripts) is .Some(p) {
+        prog = move p
+        extra = ["-selection", "clipboard"]
+    } else if std.sys.which("xsel", std.sys.WhichMode.AllowScripts) is .Some(p) {
+        prog = move p
+        extra = ["--clipboard", "--input"]
+    } else if std.sys.which("clip", std.sys.WhichMode.AllowScripts) is .Some(p) {
+        prog = move p
+    } else {
+        return false
+    }
+    let cmd = std.sys.command(prog)
+    for a in extra { std.sys.arg(mut cmd, a) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { .. } => return false
+    }
+    let _ = try child.write_all(std.bytes.of_str(text).view_of())
+    child.close_stdin()
+    let exit = child.close_exit() catch {
+        std.sys.IoError { .. } => return false
+    }
+    match exit {
+        .Code { code } => code == 0
+        _ => false
+    }
+}
+
+// ——— Open file/URL in default browser ———
+
+pub fn open_in_browser(target: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.which("open", std.sys.WhichMode.AllowScripts) is .Some(p) {
+        let cmd = std.sys.command(p)
+        std.sys.arg(mut cmd, target)
+        let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        return
+    }
+    if std.sys.which("xdg-open", std.sys.WhichMode.AllowScripts) is .Some(p) {
+        let cmd = std.sys.command(p)
+        std.sys.arg(mut cmd, target)
+        let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        return
+    }
+    if std.sys.which("cmd", std.sys.WhichMode.AllowScripts) is .Some(p) {
+        let cmd = std.sys.command(p)
+        std.sys.arg(mut cmd, "/c")
+        std.sys.arg(mut cmd, "start")
+        std.sys.arg(mut cmd, "")
+        std.sys.arg(mut cmd, target)
+        let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    }
+}
+
+// ——— Background index spawn after report / wrapped ———
+
+pub fn spawn_background_index() needs { Sqlite, std.sys.Env, std.sys.Process } {
+    if (std.sys.Env.var("SESSIONS_REFRESH") ?? "") == "external" { return }
+    let exe = self_executable_path()
+    let cmd = std.sys.command(exe)
+    std.sys.arg(mut cmd, "index")
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => return }
+    let res = std.sys.IoChild.detach(move child)
+    match move res {
+        .Ok(_) => ()
+        .Err(e) => {
+            let std.sys.IoDetachError { child: ch, .. } = move e
+            std.sys.IoChild.abort(move ch)
+        }
+    }
+}
+
+// ——— --preview <filePath> (src/preview.ts) ———
+
+priv fn infer_tool_from_path(file_path: str, plugins: [InstalledPlugin]) -> str needs { std.sys.Env } {
+    if is_opencode_path(file_path) { return "opencode" }
+    if find_plugin_for_path(plugins, file_path) is .Some((_, tid)) { return move tid }
+    let cdir = claude_dir()
+    let xdir = codex_dir()
+    let pdir = pi_dir()
+    if !cdir.is_empty() && file_path.starts_with(cdir) { return "claude" }
+    if !xdir.is_empty() && file_path.starts_with(xdir) { return "codex" }
+    if !pdir.is_empty() && file_path.starts_with(pdir) { return "pi" }
+    let extra = std.sys.Env.var("SESSIONS_PI_EXTRA_DIRS") ?? ""
+    if !extra.is_empty() {
+        for raw_d in extra.split(",") {
+            let d = raw_d.trim()
+            if !d.is_empty() && file_path.starts_with(d) { return "pi" }
+        }
+    }
+    ""
+}
+
+priv fn wrap_lines(text: str, width: u64) -> Vec<str> {
+    if width == 0 { return [text.clone()] }
+    let out: Vec<str> = []
+    for para in text.lines() {
+        let trimmed = para.trim()
+        if trimmed.is_empty() {
+            out.push("")
+            continue
+        }
+        let line = ""
+        for word in trimmed.split(" ") {
+            let w = word.trim()
+            if w.is_empty() { continue }
+            if line.is_empty() {
+                line = move w
+            } else if line.len() + 1 + w.len() <= width {
+                line.push(" ")
+                line.push(w)
+            } else {
+                out.push(move line)
+                line = move w
+            }
+        }
+        if !line.is_empty() { out.push(move line) }
+    }
+    move out
+}
+
+pub fn render_preview_text(
+    file_path: str,
+    plugins: [InstalledPlugin],
+    mut index_db: IndexHandle,
+) -> str needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let c = make_colors(std.sys.Env.var("NO_COLOR").is_none())
+    let tool = infer_tool_from_path(file_path, plugins)
+    let .Some(raw) = read_session_any(file_path, plugins, mut index_db) else {
+        if tool.is_empty() { return "${c.dim}(unrecognized session path)${c.reset}" }
+        return "${c.dim}(empty or unreadable session)${c.reset}"
+    }
+    if tool.is_empty() { tool = "session" }
+    let messages = extract_messages(raw.view_of())
+    if messages.is_empty() {
+        return "${c.dim}(no messages parsed)${c.reset}"
+    }
+    let total = messages.len()
+    let start: u64 = if total > 40 { total - 40 } else { 0 }
+    let shown = total - start
+    let tc = tool_ansi(c, tool)
+    let plural = if total == 1 { "" } else { "s" }
+    let tail_note = if start > 0 { " ${c.dim}(showing last $shown)${c.reset}" } else { "" }
+    let out: Vec<str> = []
+    out.push("${c.bold}$tc$tool${c.reset} ${c.dim}· $total message$plural${c.reset}$tail_note")
+    out.push("${c.dim}$file_path${c.reset}")
+    out.push("")
+
+    let body_width: u64 = 72
+    let i = start
+    while i < total {
+        let m = messages[i]
+        let label = if m.role == "user" { "${c.bold}you ${c.reset}" } else { "${c.cyan}ai  ${c.reset}" }
+        let prefix = match m.branch {
+            .Some(b) if b == "abandoned" => "${c.dim}⑂${c.reset} "
+            _ => " "
+        }
+        let body = if m.text.len() > 600 {
+            let cut = m.text.floor_char_boundary(599)
+            "${m.text[0..cut]}…"
+        } else {
+            m.text.clone()
+        }
+        let rows = wrap_lines(body, body_width)
+        let ri: u64 = 0
+        while ri < rows.len() && ri < 12 {
+            out.push("$prefix$label${rows[ri]}")
+            ri += 1
+        }
+        if rows.len() > 12 { out.push("$prefix${c.dim}…${c.reset}") }
+        i += 1
+    }
+    std.text.join(out, "\n")
+}
+
+// ——— Display line & interactive picker (src/display.ts + src/select.ts + index.ts) ———
+
+priv fn relative_date_label(iso_date: str) -> str needs { Sqlite } {
+    let today = today_iso_date()
+    if iso_date == today { return "today" }
+    let .Some(t_ms) = parse_iso_ms("${today}T00:00:00.000Z") else { return iso_date.clone() }
+    let .Some(d_ms) = parse_iso_ms("${iso_date}T00:00:00.000Z") else { return iso_date.clone() }
+    let delta = (t_ms - d_ms) / 86_400_000
+    if delta <= 0 { return "today" }
+    if delta == 1 { return "yesterday" }
+    if delta < 7 { return "${delta}d" }
+    if delta < 30 { return "${delta / 7}w" }
+    iso_date.clone()
+}
+
+pub fn format_picker_line(r: FormattedSessionResult, cols: u64, c: AnsiColors) -> str needs { Sqlite, std.sys.Fs } {
+    let dir_name = basename_of(r.project)
+    if dir_name.is_empty() { dir_name = "(root)" }
+    let prompt_raw = if !r.snippet.is_empty() {
+        r.snippet.clone()
+    } else if r.title is .Some(tl) && !tl.is_empty() {
+        tl.clone()
+    } else {
+        "(no prompt)"
+    }
+    let prompt = collapse_ws(prompt_raw).replace("\t", " ")
+    let exists = std.sys.Fs.exists(r.project) ?? false
+    let dot = if exists { "${c.green}●${c.reset}" } else { "${c.red}○${c.reset}" }
+    let tc = tool_ansi(c, r.tool)
+    let tool_badge = "$tc${r.tool}${c.reset}"
+    let rel = relative_date_label(r.date)
+    let msgs = if r.message_count > 0 { "${c.dim}${r.message_count}msg${c.reset}  " } else { "" }
+    let max_prompt: u64 = if cols > 70 { cols - 50 } else { 20 }
+    let truncated = if prompt.len() > max_prompt {
+        let cut = prompt.floor_char_boundary(max_prompt - 1)
+        "${prompt[0..cut]}…"
+    } else {
+        prompt.clone()
+    }
+    let warn = if r.errored { "${c.red}⚠${c.reset} " } else { "" }
+    let hit_badge = if r.message_hits.len() > 0 { "${c.dim}msg#${r.message_hits[0].index}${c.reset} " } else { "" }
+    let fork_badge = if r.branches > 0 { "${c.dim}⑂${r.branches}${c.reset} " } else { "" }
+    let display = "$dot ${c.bold}$dir_name${c.reset}  $tool_badge  ${c.dim}$rel${c.reset}  $msgs$warn$hit_badge$fork_badge$truncated"
+    let ex_str = if exists { "exists" } else { "deleted" }
+    "${r.file_path}\t${r.project}\t${r.tool}\t${r.session_id}\t$ex_str\t$prompt\t$display"
+}
+
+pub fn format_lineage_text(r: FormattedSessionResult) -> str {
+    let parts: Vec<str> = []
+    if !r.forked_from.is_empty() {
+        parts.push("Forked from ${basename_of(r.forked_from)}")
+    }
+    if r.branches > 0 {
+        let pl = if r.branches == 1 { "" } else { "s" }
+        parts.push("${r.branches} in-file fork$pl")
+    }
+    std.text.join(parts, " · ")
+}
+
+priv fn select_with_fzf(lines: [str]) -> Option<str> needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(fzf_bin) = std.sys.which("fzf", std.sys.WhichMode.AllowScripts) else { return .None }
+    let exe = self_executable_path()
+    let preview_cmd = "${shell_quote(exe)} --preview {1}"
+    let cmd = std.sys.command(fzf_bin)
+    for a in [
+        "--exact",
+        "--ansi",
+        "--header=Select a session  ● exists  ○ deleted  · ctrl-p preview",
+        "--with-nth=7..",
+        "--delimiter=\t",
+        "--reverse",
+        "--height=~60%",
+        "--no-info",
+        "--preview-window=hidden:wrap",
+        "--bind=ctrl-p:toggle-preview",
+        "--preview=$preview_cmd",
+    ] {
+        std.sys.arg(mut cmd, a)
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => return .None }
+    let payload = std.bytes.Bytes.with_capacity(lines.len() * 120)
+    for ln in lines {
+        payload.push_str(ln)
+        payload.push_byte('\n')
+    }
+    let _ = try child.write_all(payload.view_of())
+    child.close_stdin()
+    let out_buf = std.bytes.Bytes.new()
+    while true {
+        let n = child.read_stdout_some(mut out_buf) catch { std.sys.IoError { .. } => break }
+        if n == 0 { break }
+    }
+    let exit = child.close_exit() catch { std.sys.IoError { .. } => return .None }
+    match exit {
+        .Code { code } if code == 0 => {
+            let s = (out_buf.to_str() ?? "").trim()
+            if s.is_empty() { .None } else { .Some(move s) }
+        }
+        _ => .None
+    }
+}
+
+priv fn select_builtin(
+    lines: [str],
+    c: AnsiColors,
+    plugins: [InstalledPlugin],
+    mut index_db: IndexHandle,
+) -> Option<str> needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let max_d: u64 = if lines.len() < 20 { lines.len() } else { 20 }
+    while true {
+        std.sys.Stdio.eprintln("${c.bold}Select a session${c.reset}  ● exists  ○ deleted\n")
+        let i: u64 = 0
+        while i < max_d {
+            let cols = lines[i].split("\t")
+            let disp = if cols.len() >= 7 { cols[6].clone() } else { lines[i].clone() }
+            let num = i + 1
+            let pad = if num < 10 { " $num" } else { "$num" }
+            std.sys.Stdio.eprintln("  ${c.dim}$pad${c.reset}  $disp")
+            i += 1
+        }
+        if lines.len() > max_d {
+            std.sys.Stdio.eprintln("  ${c.dim}... and ${lines.len() - max_d} more (install fzf for full search)${c.reset}")
+        }
+        std.sys.Stdio.eprintln("\n${c.bold}Enter number (1-$max_d)${c.reset}, or ${c.cyan}<num>p${c.reset} to preview:")
+        let in_buf = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in(mut in_buf) catch { std.sys.IoError { .. } => return .None }
+        if n == 0 { return .None }
+        let input = (in_buf.to_str() ?? "").trim()
+        if input.is_empty() { return .None }
+        let lower = ascii_lower(input)
+        if lower.ends_with("p") && lower.len() >= 2 {
+            let num_s = lower[0..(lower.len() - 1)]
+            let pnum: Option<u64> = try std.num.parse_u64(num_s)
+            if pnum is .Some(k) && k >= 1 && k <= max_d {
+                let cols = lines[k - 1].split("\t")
+                let fp = if cols.len() > 0 { cols[0].clone() } else { "" }
+                std.sys.Stdio.eprintln("")
+                std.sys.Stdio.eprintln(render_preview_text(fp, plugins, mut index_db))
+                std.sys.Stdio.eprintln("${c.dim}──────────${c.reset}\n")
+                continue
+            }
+            return .None
+        }
+        let chosen: Option<u64> = try std.num.parse_u64(input)
+        if chosen is .Some(k) && k >= 1 && k <= max_d {
+            return .Some(lines[k - 1].clone())
+        }
+        return .None
+    }
+    .None
+}
+
+pub fn print_main_help(c: AnsiColors) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(
+"""
+${c.bold}sessions${c.reset} - find and resume AI coding sessions (native Blood $VERSION)
+
+Browse sessions from Claude Code, Codex, Pi, OpenCode, and plugins with fuzzy search.
+
+${c.bold}Usage:${c.reset}
+  sessions                    Browse all sessions with fzf
+  sessions <query>            Search session content for a phrase
+  sessions --here             Scope to current repo only
+
+${c.bold}Options:${c.reset}
+  --here           Scope to current git repo (default: all projects)
+  --tool <name>    Filter: claude, codex, pi, opencode
+  --errored        Only sessions that hit an error
+  --file <path>    Only sessions that touched or read this path (repeatable)
+  --fork           Copy a command that forks the picked session instead of resuming
+  --mcp            Start as an MCP server (stdio transport)
+  --clear-cache    Remove the search index (rebuilds on next use)
+  --no-color       Disable ANSI color
+  -v, --version    Print the CLI version
+  -h, --help       Show this help
+
+${c.bold}Commands:${c.reset}
+  index            Incrementally refresh the SQLite v14 search index
+  context          Print a context primer for the current repo (markdown)
+  why <target>     Correlate a file, file:line, commit-ish, or topic to AI sessions
+  digest <session> Print the arc of one session as compact markdown (~8k chars)
+  continue [id]    Pick a past session back up in any agent with a drift brief
+  report           Generate a usage report (HTML dashboard / JSON)
+  wrapped          Your year with AI agents, Spotify-Wrapped style
+  memory <cmd>     Mine, triage, inspect, import/export, and report durable memories
+  vault <cmd>      Durable transcript archive (status, inspect, sync, enable, disable)
+  plugin <cmd>     Manage O1 JSON-RPC plugins (list, add, remove)
+  setup            Install plugin and configure MCP for detected tools (--hooks)
+  uninstall        Remove plugin, MCP config, and SessionStart hook
+  cleanup          Uninstall plugin + clear search index (full reset)
+"""
+)
+}
+
+pub fn run_interactive_picker(
+    argv: [str],
+    plugins: [InstalledPlugin],
+    mut index_db: IndexHandle,
+) -> u8 needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let tool_filter = ""
+    let search_query = ""
+    let scope_here = false
+    let errored = false
+    let fork = false
+    let no_color = false
+    let files: Vec<str> = []
+
+    let i: u64 = 0
+    while i < argv.len() {
+        let arg = argv[i]
+        if arg == "-h" || arg == "--help" {
+            print_main_help(default_colors(no_color))
+            return 0
+        } else if arg == "--tool" {
+            i += 1
+            if i >= argv.len() || !is_valid_builtin_tool(argv[i]) {
+                std.sys.Stdio.eprintln("error: --tool requires one of: claude, codex, pi, opencode")
+                return 1
+            }
+            tool_filter = argv[i].clone()
+        } else if arg == "--here" {
+            scope_here = true
+        } else if arg == "--errored" {
+            errored = true
+        } else if arg == "--fork" {
+            fork = true
+        } else if arg == "--file" {
+            i += 1
+            if i >= argv.len() {
+                std.sys.Stdio.eprintln("error: --file requires a path")
+                return 1
+            }
+            files.push(argv[i].clone())
+        } else if arg == "--no-color" {
+            no_color = true
+        } else if arg.starts_with("-") {
+            std.sys.Stdio.eprintln("error: unknown option: $arg")
+            return 1
+        } else {
+            search_query = arg.clone()
+        }
+        i += 1
+    }
+
+    let c = default_colors(no_color)
+    let project_opt: Option<str> = if scope_here {
+        let cwd = process_cwd()
+        match resolve_repo(cwd) {
+            .Some(ri) => .Some(move ri.container)
+            .None => .Some(move cwd)
+        }
+    } else {
+        .None
+    }
+
+    let db = match ensure_index_db(mut index_db) {
+        .Ok(d) => d
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: index unavailable: ${e.message}")
+            return 1
+        }
+    }
+
+    let sr = search_sessions(db, SearchSessionsArgs {
+        query: if search_query.is_empty() { .None } else { .Some(search_query.clone()) },
+        tool: if tool_filter.is_empty() { .None } else { .Some(tool_filter.clone()) },
+        project: project_opt,
+        errored: if errored { .Some(true) } else { .None },
+        files: if files.is_empty() { .None } else { .Some(move files) },
+        limit: .Some(1000),
+    }) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: search failed: ${e.message}")
+            return 1
+        }
+    }
+
+    if sr.results.is_empty() {
+        std.sys.Stdio.eprintln("${c.dim}No sessions found.${c.reset}")
+        return 0
+    }
+
+    let cols_s = std.sys.Env.var("COLUMNS") ?? "80"
+    let cols_opt: Option<u64> = try std.num.parse_u64(cols_s)
+    let cols: u64 = cols_opt ?? 80
+    let lines: Vec<str> = Vec.with_capacity(sr.results.len())
+    for r in sr.results {
+        lines.push(format_picker_line(r, cols, c))
+    }
+
+    let selected_line: Option<str> = if std.sys.which("fzf", std.sys.WhichMode.AllowScripts).is_some() {
+        select_with_fzf(lines.view_of())
+    } else {
+        select_builtin(lines.view_of(), c, plugins, mut index_db)
+    }
+    let .Some(sel) = selected_line else { return 0 }
+
+    let parts = sel.split("\t")
+    if parts.len() < 6 { return 0 }
+    let fp = parts[0].clone()
+    let full_path = parts[1].clone()
+    let tool = parts[2].clone()
+    let sid = parts[3].clone()
+    let ex_flag = parts[4].clone()
+    let prompt = parts[5].clone()
+    let dir_name = basename_of(full_path)
+
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("  ${c.bold}$dir_name${c.reset} ${c.dim}($tool)${c.reset}")
+    if !prompt.is_empty() {
+        std.sys.Stdio.eprintln("  ${c.dim}$prompt${c.reset}")
+    }
+    for r in sr.results {
+        if r.session_id == sid && r.tool == tool {
+            let lin = format_lineage_text(r)
+            if !lin.is_empty() { std.sys.Stdio.eprintln("  ${c.dim}$lin${c.reset}") }
+            break
+        }
+    }
+    std.sys.Stdio.eprintln("")
+
+    let resume_cmd = if !is_valid_builtin_tool(tool) {
+        resolve_plugin_resume_command(plugins, tool, full_path, sid, fp, fork)
+            ?? build_resume_command_fork(tool, full_path, sid, fp, fork)
+    } else {
+        build_resume_command_fork(tool, full_path, sid, fp, fork)
+    }
+
+    if ex_flag == "deleted" {
+        std.sys.Stdio.eprintln("  ${c.red}○${c.reset} ${c.bold}$full_path${c.reset} no longer exists")
+        std.sys.Stdio.eprintln("  ${c.dim}Recreate the directory first, then resume:${c.reset}\n")
+    }
+    std.sys.Stdio.eprintln("  ${c.cyan}$resume_cmd${c.reset}")
+    if copy_to_clipboard(resume_cmd) {
+        std.sys.Stdio.eprintln("  ${c.dim}(copied to clipboard)${c.reset}")
+    }
+    std.sys.Stdio.eprintln("")
+    0
+}
+
+// ——— `sessions context` (src/context.ts) ———
+
+pub fn render_context_markdown(primer: ContextPrimerPayload, full: bool) -> str {
+    if primer.is_empty {
+        return "# Context primer: ${primer.repo_label}\n\nNo past sessions found for this repo.\n"
+    }
+    let out: Vec<str> = []
+    out.push("# Context primer: ${primer.repo_label}")
+    if !primer.tool_filter.is_empty() {
+        out.push("\n_Filtered to ${primer.tool_filter} sessions._")
+    }
+    if !primer.memory.is_empty() {
+        out.push("\n## Memory\n")
+        for m in primer.memory {
+            let marks: Vec<str> = []
+            if m.always_on { marks.push("standing") }
+            if m.scope != "repo" && !m.scope.is_empty() { marks.push(m.scope.clone()) }
+            let suffix = if marks.is_empty() { "" } else { " _(${std.text.join(marks, " · ")})_" }
+            out.push("- ${m.text}$suffix")
+        }
+        if primer.memory_total > primer.memory.len() {
+            let omitted = primer.memory_total - primer.memory.len()
+            out.push("- _+$omitted more - call `get_memory` with a topic for the ones relevant to your task_")
+        }
+    }
+    out.push("\n## Recent\n")
+    for s in primer.recent {
+        out.push("### ${s.date} · ${s.tool} · ${s.branch}")
+        let intent = if s.intent.is_empty() { "(none)" } else { s.intent.clone() }
+        out.push("- **Intent:** $intent")
+        if !s.files.is_empty() {
+            let cap: u64 = if full { s.files.len() } else if s.files.len() > 5 { 5 } else { s.files.len() }
+            let shown = s.files.slice(0, cap)
+            let hidden = if s.file_count > shown.len() { s.file_count - shown.len() } else { 0 }
+            let more = if hidden > 0 { " (+$hidden more)" } else { "" }
+            out.push("- **Files:** ${std.text.join(shown, ", ")}$more")
+        }
+        if full && !s.opening.is_empty() && s.opening != s.intent {
+            out.push("- **Opening:** ${s.opening}")
+        }
+        if !s.closing.user.is_empty() {
+            out.push("- **Closing (user):** ${s.closing.user}")
+        }
+        if !s.closing.assistant.is_empty() {
+            out.push("- **Closing (assistant):** ${s.closing.assistant}")
+        }
+        out.push("")
+    }
+    if !primer.headlines.is_empty() {
+        out.push("## Earlier\n")
+        for h in primer.headlines {
+            let intent = if h.intent.is_empty() { "(none)" } else { h.intent.clone() }
+            out.push("- **${h.date}** (${h.tool} · ${h.branch}) - $intent")
+        }
+        out.push("")
+    }
+    "${std.text.join(out, "\n")}\n"
+}
+
+pub fn run_context_cli(
+    argv: [str],
+    mut index_db: IndexHandle,
+) -> u8 needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let limit: u64 = 10
+    let limit_explicit = false
+    let days: Option<u64> = .None
+    let tool = ""
+    let full = false
+    let worktree_only = false
+    let out_path: Option<str> = .None
+    let hook = false
+
+    let i: u64 = 0
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "-h" || a == "--help" {
+            std.sys.Stdio.eprintln(
+"""
+sessions context - load a context primer for the current repo
+
+Usage:
+  sessions context                 Primer for the current repo
+  sessions context --full          Wider per-session detail
+  sessions context --out p.md      Write to a file instead of stdout
+
+Options:
+  --limit N        Recent-tier size (default 10)
+  --days N         Only include sessions from the last N days
+  --tool <name>    Filter: claude, codex, pi, opencode
+  --full           Widen per-session detail
+  --worktree       Restrict to the current worktree (default: all worktrees)
+  --out <path>     Write the primer to a file instead of stdout
+  --hook           SessionStart-hook mode: tiny primer, exit 0 on anything
+  -h, --help       Show this help
+"""
+)
+            return 0
+        } else if a == "--limit" {
+            i += 1
+            let v: Option<u64> = if i < argv.len() { try std.num.parse_u64(argv[i]) } else { .None }
+            let .Some(n) = v else { std.sys.Stdio.eprintln("error: --limit must be a positive integer"); return 1 }
+            if n == 0 { std.sys.Stdio.eprintln("error: --limit must be a positive integer"); return 1 }
+            limit = n
+            limit_explicit = true
+        } else if a == "--days" {
+            i += 1
+            let v: Option<u64> = if i < argv.len() { try std.num.parse_u64(argv[i]) } else { .None }
+            let .Some(n) = v else { std.sys.Stdio.eprintln("error: --days must be a positive integer"); return 1 }
+            if n == 0 { std.sys.Stdio.eprintln("error: --days must be a positive integer"); return 1 }
+            days = .Some(n)
+        } else if a == "--tool" {
+            i += 1
+            if i >= argv.len() || !is_valid_builtin_tool(argv[i]) {
+                std.sys.Stdio.eprintln("error: --tool must be claude|codex|pi|opencode")
+                return 1
+            }
+            tool = argv[i].clone()
+        } else if a == "--here" {
+            // No-op: context is inherently repo-scoped.
+        } else if a == "--full" {
+            full = true
+        } else if a == "--worktree" {
+            worktree_only = true
+        } else if a == "--out" {
+            i += 1
+            if i >= argv.len() { std.sys.Stdio.eprintln("error: --out requires a path"); return 1 }
+            out_path = .Some(argv[i].clone())
+        } else if a == "--hook" {
+            hook = true
+        } else {
+            std.sys.Stdio.eprintln("error: unknown option: $a")
+            return 1
+        }
+        i += 1
+    }
+
+    if hook && !limit_explicit { limit = 3 }
+    let cwd = process_cwd()
+
+    if hook {
+        let db = match ensure_index_db(mut index_db) {
+            .Ok(d) => d
+            .Err(_) => return 0
+        }
+        let res = try run_context_primer(db, ContextPrimerArgs {
+            cwd: .Some(move cwd),
+            limit: .Some(limit),
+            days,
+            tool: if tool.is_empty() { .None } else { .Some(move tool) },
+            worktree: .Some(worktree_only),
+        }, process_cwd())
+        if res is .Ok((primer, _)) && !primer.is_empty {
+            write_stdout(render_context_markdown(primer, false))
+            write_stdout("\n> This is a snapshot of recent sessions on this repo. Full history across all past sessions is searchable - use the sessions MCP tools (search_sessions, get_session_digest, get_context_primer) when prior work, decisions, or dead ends are referenced.\n")
+        }
+        return 0
+    }
+
+    if resolve_repo(cwd).is_none() {
+        std.sys.Stdio.eprintln("Not inside a git repository.")
+        return 0
+    }
+    let db = match ensure_index_db(mut index_db) {
+        .Ok(d) => d
+        .Err(e) => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+    }
+    let (primer, _) = run_context_primer(db, ContextPrimerArgs {
+        cwd: .Some(cwd.clone()),
+        limit: .Some(limit),
+        days,
+        tool: if tool.is_empty() { .None } else { .Some(move tool) },
+        worktree: .Some(worktree_only),
+    }, cwd) catch {
+        e => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+    }
+
+    let md = render_context_markdown(primer, full)
+    if out_path is .Some(op) {
+        std.sys.write_text(op, md) catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: could not write $op"); return 1 }
+        }
+        std.sys.Stdio.eprintln("wrote $op")
+    } else {
+        write_stdout(md)
+    }
+    0
+}
+
+// ——— `sessions digest` (src/digest.ts) ———
+
+pub fn run_digest_cli(
+    argv: [str],
+    plugins: [InstalledPlugin],
+    mut index_db: IndexHandle,
+) -> u8 needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let target = ""
+    for a in argv {
+        if a == "-h" || a == "--help" {
+            std.sys.Stdio.eprintln(
+"""
+sessions digest - the arc of one session as compact markdown
+
+Usage:
+  sessions digest <file-path>      Digest a session JSONL file
+  sessions digest <session-id>     Resolve an indexed session id (newest match)
+
+Options:
+  -h, --help       Show this help
+"""
+)
+            return 0
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("error: unknown option: $a")
+            return 1
+        } else if !target.is_empty() {
+            std.sys.Stdio.eprintln("error: expected exactly one <session> argument")
+            return 1
+        } else {
+            target = a.clone()
+        }
+    }
+    if target.is_empty() {
+        std.sys.Stdio.eprintln("error: usage: sessions digest <file-path | session-id>")
+        return 1
+    }
+
+    let fp = target.clone()
+    let raw_opt = read_session_any(fp, plugins, mut index_db)
+    if raw_opt.is_none() {
+        if std.sys.Fs.exists(fp) ?? false {
+            std.sys.Stdio.eprintln("error: could not read $fp")
+            return 1
+        }
+        if ensure_index_db(mut index_db) is .Ok(db) {
+            if (resolve_session_file(db, target) ?? .None) is .Some(resolved) {
+                fp = move resolved
+                raw_opt = read_session_any(fp, plugins, mut index_db)
+            }
+        }
+    }
+    let .Some(raw) = raw_opt else {
+        std.sys.Stdio.eprintln("error: no session matching $target - try `sessions <query>` to find it")
+        return 1
+    }
+    let md = render_digest_markdown(build_session_digest(raw.view_of()), basename_of(fp))
+    write_stdout(md)
+    0
+}
+
+// ——— `sessions continue` (src/continue.ts) ———
+
+priv fn launch_argv_for_tool(tool: str, prompt: str) -> Vec<str> {
+    if tool == "claude" { return ["claude", prompt.clone()] }
+    if tool == "codex" { return ["codex", prompt.clone()] }
+    if tool == "pi" { return ["pi", "--", prompt.clone()] }
+    if tool == "opencode" { return ["opencode", "--prompt", prompt.clone()] }
+    [tool.clone(), prompt.clone()]
+}
+
+priv fn resolve_continue_target(
+    db: Db,
+    target: str,
+    cwd: str,
+) -> Option<str> needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !target.is_empty() {
+        let pwd = std.sys.Env.var("PWD") ?? cwd.clone()
+        let cands: Vec<str> = [target.clone()]
+        if !target.starts_with("/") {
+            cands.push(std.path.normalize(std.path.join(pwd, target)))
+            cands.push(std.path.normalize(std.path.join(cwd, target)))
+        }
+        for cp in cands {
+            if (try db.prepare("SELECT file_path FROM sessions WHERE file_path = ? LIMIT 1")) is .Ok(st) {
+                defer st.finalize()
+                if (try st.bind_text(1, cp)) is .Ok(_) && (st.step() ?? false) {
+                    return .Some(st.col_str(0))
+                }
+            }
+        }
+        return resolve_session_file(db, target) ?? .None
+    }
+
+    // Default: newest substantive non-own session in the current repo.
+    let pi_self = std.sys.Env.var("PI_SESSION_FILE") ?? ""
+    let claude_self = std.sys.Env.var("CLAUDE_CODE_SESSION_ID") ?? ""
+    let sql = ""
+    let binds: Vec<str> = []
+    if resolve_repo(cwd) is .Some(repo) {
+        let (sc, bs) = repo_scope_sql(repo, false)
+        sql = "SELECT file_path, session_id, first_prompt, message_count, files_touched FROM sessions WHERE $sc ORDER BY CASE WHEN ended_at != '' THEN ended_at ELSE created_at END DESC, date DESC LIMIT 40"
+        binds = move bs
+    } else {
+        let clean = trim_trailing_slashes(cwd)
+        let esc = escape_like(clean)
+        sql = "SELECT file_path, session_id, first_prompt, message_count, files_touched FROM sessions WHERE cwd = ? OR cwd LIKE ? || '/%' ESCAPE '\\' ORDER BY CASE WHEN ended_at != '' THEN ended_at ELSE created_at END DESC, date DESC LIMIT 40"
+        binds = [move clean, move esc]
+    }
+    let st = db.prepare(sql) catch { SqlError { .. } => return .None }
+    defer st.finalize()
+    let bi: i32 = 1
+    for b in binds {
+        if (try st.bind_text(bi, b)) is .Err(_) { return .None }
+        bi += 1
+    }
+    while st.step() ?? false {
+        let fp = st.col_str(0)
+        let sid = st.col_str(1)
+        let first_p = st.col_str(2)
+        let mc = st.col_i64(3)
+        let ft = parse_json_str_array(st.col_str(4))
+        if (!pi_self.is_empty() && fp == pi_self) || (!claude_self.is_empty() && sid == claude_self) {
+            continue
+        }
+        if first_p.is_empty() { continue }
+        if mc >= 4 || !ft.is_empty() {
+            return .Some(move fp)
+        }
+    }
+    .None
+}
+
+pub fn run_continue_cli(
+    argv: [str],
+    plugins: [InstalledPlugin],
+    mut index_db: IndexHandle,
+) -> u8 needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let target = ""
+    let into = ""
+    let print_only = false
+    let no_color = false
+
+    let i: u64 = 0
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "-h" || a == "--help" {
+            let c = default_colors(no_color)
+            std.sys.Stdio.eprintln(
+"""
+${c.bold}sessions continue${c.reset} - pick a past session back up, in any agent
+
+Usage:
+  sessions continue                The newest session in the current repo
+  sessions continue <session>      A session file path or indexed session id
+
+Options:
+  --in <tool>      Continue in claude, codex, pi, or opencode
+  --print          Print the brief instead of launching
+  --no-color       Disable ANSI color
+  -h, --help       Show this help
+"""
+)
+            return 0
+        } else if a == "--print" {
+            print_only = true
+        } else if a == "--no-color" {
+            no_color = true
+        } else if a == "--in" {
+            i += 1
+            if i >= argv.len() || !is_valid_builtin_tool(argv[i]) {
+                std.sys.Stdio.eprintln("error: --in requires one of: claude, codex, pi, opencode")
+                return 1
+            }
+            into = argv[i].clone()
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("error: unknown option: $a")
+            return 1
+        } else if !target.is_empty() {
+            std.sys.Stdio.eprintln("error: expected at most one <session> argument")
+            return 1
+        } else {
+            target = a.clone()
+        }
+        i += 1
+    }
+
+    let c = default_colors(no_color)
+    let cwd = process_cwd()
+    let db = match ensure_index_db(mut index_db) {
+        .Ok(d) => d
+        .Err(e) => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+    }
+    let .Some(fp) = resolve_continue_target(db, target, cwd) else {
+        if target.is_empty() {
+            std.sys.Stdio.eprintln("error: no sessions found for this repo - pass a session")
+        } else {
+            std.sys.Stdio.eprintln("error: no session matching $target")
+        }
+        return 1
+    }
+    let raw = read_session_any(fp, plugins, mut index_db)
+    let .Some(brief) = run_get_handoff_brief(db, GetHandoffBriefArgs { file_path: fp.clone(), cwd: .Some(cwd) }, process_cwd(), raw) else {
+        std.sys.Stdio.eprintln("error: $fp is not indexed or could not be read")
+        return 1
+    }
+
+    if print_only || !fd_is_tty(0) || !fd_is_tty(1) {
+        write_stdout(brief.markdown)
+        return 0
+    }
+
+    let target_tool = if !into.is_empty() { move into } else { brief.tool.clone() }
+    let launch_args = launch_argv_for_tool(target_tool, brief.markdown)
+    if std.sys.which(launch_args[0], std.sys.WhichMode.AllowScripts).is_none() {
+        std.sys.Stdio.eprintln("error: ${launch_args[0]} is not on your PATH - install it, or use --print")
+        return 1
+    }
+
+    let summary = match brief.drift {
+        .Some(d) => {
+            let moved: u64 = 0
+            for f in d.edited {
+                if !f.commits_since.is_empty() || f.dirty || f.deleted { moved += 1 }
+            }
+            let pl = if moved == 1 { "" } else { "s" }
+            "$moved edited file$pl moved, ${d.commits_since} commits since"
+        }
+        .None => "no git"
+    }
+    let approx_tokens = (brief.markdown.len() + 2) / 4
+    std.sys.Stdio.eprintln("${c.dim}continuing ${brief.tool} session in $target_tool · ${brief.launch_dir} · $summary · ~$approx_tokens tokens${c.reset}")
+
+    if !process_chdir(brief.launch_dir) {
+        std.sys.Stdio.eprintln("error: could not change directory to ${brief.launch_dir}")
+        return 1
+    }
+    let raw_argv: Vec<std.bytes.Bytes> = []
+    for tok in launch_args {
+        let b = std.bytes.Bytes.new()
+        b.push_str(tok)
+        raw_argv.push(move b)
+    }
+    let raw_cmd = std.sys.RawCommand.new(move raw_argv)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let exit = std.sys.run_raw_inherit(raw_cmd, opts) catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: failed to launch $target_tool"); return 1 }
+    }
+    match exit {
+        .Code { code } => code
+        _ => 1
+    }
+}
+
+// ——— `sessions why` (src/why/cli.ts) ———
+
+priv fn render_why_session_cli(s: WhySessionEvidenceOut, c: AnsiColors) needs { std.sys.Stdio } {
+    let tag = if s.confidence == "files+time" { "${c.green}files+time${c.reset}" } else { "${c.yellow}time-only${c.reset}" }
+    let title = if s.headline.is_empty() { "(no title)" } else { s.headline.clone() }
+    let start_s = if s.started_at.is_empty() { "?" } else { s.started_at.clone() }
+    let end_s = match s.ended_at { .Some(e) if !e.is_empty() => e.clone(), _ => "?" }
+    write_stdout("${c.bold}$title${c.reset} ${c.dim}(${s.tool})${c.reset} [$tag]\n")
+    write_stdout("  ${c.dim}$start_s -> $end_s${c.reset}\n")
+    if !s.overlapping_files.is_empty() {
+        write_stdout("  ${c.dim}files: ${std.text.join(s.overlapping_files, ", ")}${c.reset}\n")
+    }
+    for e in s.excerpts {
+        write_stdout("  ${c.dim}${e.role}:${c.reset} ${e.text}\n")
+    }
+    write_stdout("  ${c.cyan}${s.resume}${c.reset}\n\n")
+}
+
+pub fn run_why_cli(
+    argv: [str],
+    mut index_db: IndexHandle,
+) -> u8 needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let json = false
+    let no_color = false
+    let target = ""
+
+    for a in argv {
+        if a == "-h" || a == "--help" {
+            let c = default_colors(no_color)
+            std.sys.Stdio.eprintln(
+"""
+${c.bold}sessions why${c.reset} - why does this code exist?
+
+Usage:
+  sessions why <path>              Commits that last touched a file, and their sessions
+  sessions why <path>:<line>       The commit that last changed one line (git blame)
+  sessions why <commit-ish>        One commit and the sessions that produced it
+  sessions why "<free text>"       Sessions in this repo matching a topic (no git)
+
+Options:
+  --json           Emit the structured evidence as JSON
+  --no-color       Disable ANSI color
+  -h, --help       Show this help
+"""
+)
+            return 0
+        } else if a == "--json" {
+            json = true
+        } else if a == "--no-color" {
+            no_color = true
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("error: unknown option: $a")
+            return 1
+        } else if target.is_empty() {
+            target = a.clone()
+        }
+    }
+
+    if target.is_empty() {
+        std.sys.Stdio.eprintln("error: a target is required - a path, path:line, commit-ish, or \"free text\"")
+        return 1
+    }
+
+    let c = default_colors(no_color)
+    let db = match ensure_index_db(mut index_db) {
+        .Ok(d) => d
+        .Err(e) => { std.sys.Stdio.eprintln("error: ${e.message}"); return 1 }
+    }
+    let cwd = process_cwd()
+    let (ev, _) = match run_why(db, WhyArgs { target: move target, cwd: .Some(cwd.clone()) }, cwd) {
+        .Ok(pair) => move pair
+        .Err(msg) => { std.sys.Stdio.eprintln("error: $msg"); return 1 }
+    }
+
+    if json {
+        let pretty = std.json.format_pretty(std.json.encode(ev)) ?? std.json.encode(ev)
+        write_stdout("$pretty\n")
+        return 0
+    }
+
+    if ev.commit is .Some(cm) {
+        let short_sha = if cm.sha.len() > 12 { cm.sha[0..12].clone() } else { cm.sha.clone() }
+        write_stdout("${c.bold}$short_sha${c.reset} ${cm.subject}\n")
+        write_stdout("${c.dim}${cm.authored_at}${c.reset}\n")
+        if cm.merge {
+            write_stdout("${c.dim}merge - the merge that landed this; the change itself is in its parents${c.reset}\n")
+        }
+        if !cm.trailers.is_empty() {
+            write_stdout("${c.dim}${std.text.join(cm.trailers, "; ")}${c.reset}\n")
+        }
+        write_stdout("\n")
+    }
+
+    if ev.sessions.is_empty() && ev.unlanded_attempts.is_empty() {
+        write_stdout("${c.dim}No sessions correlate to this.${c.reset}\n")
+        return 0
+    }
+    for s in ev.sessions { render_why_session_cli(s, c) }
+    if !ev.unlanded_attempts.is_empty() {
+        let n = ev.unlanded_attempts.len()
+        let pl = if n == 1 { "" } else { "s" }
+        write_stdout("${c.yellow}$n session$pl touched this file with no commit in its history - possible abandoned attempt${c.reset}\n\n")
+        for s in ev.unlanded_attempts { render_why_session_cli(s, c) }
+    }
+    0
+}

@@ -1,0 +1,697 @@
+namespace sessions_blood
+
+priv const WRAPPED_CARD_INNER: u64 = 56
+priv const DEFAULT_ROAST_TIMEOUT_MS: u64 = 25_000
+
+// ——— Extras validation & JSON array extraction (src/wrapped/extras.ts & roast.ts) ———
+
+priv fn cap_opt_str(s: Option<str>, max_len: u64) -> Option<str> {
+    let .Some(v) = s else { return .None }
+    let t = v.trim()
+    if t.is_empty() { return .None }
+    .Some(cap_str(t, max_len))
+}
+
+pub fn coerce_wrapped_extras(raw_json: str) -> Vec<WrappedExtraOut> {
+    let stripped = raw_json.replace("```json", "").replace("```JSON", "").replace("```", "")
+    let start = stripped.find("[") catch { NotFound { .. } => return [] }
+    let end = stripped.rfind("]") catch { NotFound { .. } => return [] }
+    if end <= start { return [] }
+    let slice = stripped[start..(end + 1)]
+    let vals = std.json.decode<Vec<std.json.Value>>(slice) catch { std.json.Bad { .. } => return [] }
+    let out: Vec<WrappedExtraOut> = []
+    for item in vals {
+        if out.len() >= 6 { break }
+        if !item.is_object() { continue }
+        let hl_opt: Option<str> = match item.get_view("headline") { .Some(v) => v.as_str(), .None => .None }
+        let .Some(hl) = cap_opt_str(hl_opt, 120) else { continue }
+        let t_opt: Option<str> = match item.get_view("title") { .Some(v) => v.as_str(), .None => .None }
+        let s_opt: Option<str> = match item.get_view("subline") { .Some(v) => v.as_str(), .None => .None }
+        let f_opt: Option<str> = match item.get_view("footnote") { .Some(v) => v.as_str(), .None => .None }
+        out.push(WrappedExtraOut {
+            title: cap_opt_str(t_opt, 60),
+            headline: move hl,
+            subline: cap_opt_str(s_opt, 200),
+            footnote: cap_opt_str(f_opt, 160),
+        })
+    }
+    move out
+}
+
+// ——— Stats-only AI roast runner (src/wrapped/roast.ts) ———
+
+priv fn build_roast_digest_json(d: WrappedDataOut, redact_names: bool) -> str {
+    let proj_s: Vec<str> = []
+    let pi: u64 = 0
+    while pi < d.projects.len() {
+        let p = d.projects[pi]
+        let nm = if redact_names { "repo-${pi + 1}" } else { p.name.clone() }
+        let pct = (p.share * 100.0 + 0.5).to_i64()
+        proj_s.push("{\"name\":${std.json.encode(nm)},\"sharePct\":$pct}")
+        pi += 1
+    }
+    let mod_s: Vec<str> = []
+    for m in d.models { mod_s.push(std.json.encode(m.label)) }
+    let ln = match d.rhythm.latest_night {
+        .Some(l) => std.json.encode(l.clock)
+        .None => "null"
+    }
+    let sit_min = match d.longest_session {
+        .Some(ls) => "${ls.duration_ms / 60_000}"
+        .None => "null"
+    }
+    let pers = match d.persona {
+        .Some(p) => std.json.encode(p.name)
+        .None => "null"
+    }
+    let cost_i = (d.totals.cost_usd + 0.5).to_i64()
+    let streak_d = match d.totals.longest_streak { .Some(st) => st.days, .None => 0 }
+    let cache_pct = match d.cache_hit_rate { .Some(ch) => "${(ch * 100.0 + 0.5).to_i64()}", .None => "null" }
+    let gossip = match d.content {
+        .Some(c) => match c.thinking { .Some(th) => th.gossip_user, .None => 0 }
+        .None => 0
+    }
+    let ugly = match d.content {
+        .Some(c) => match c.thinking { .Some(th) => th.called_ugly, .None => 0 }
+        .None => 0
+    }
+    let one_w = match d.content {
+        .Some(c) => match c.prompts { .Some(pr) => pr.one_word, .None => 0 }
+        .None => 0
+    }
+    let rages = match d.content {
+        .Some(c) => match c.prompts { .Some(pr) => pr.all_caps_rage, .None => 0 }
+        .None => 0
+    }
+    let ghosted = match d.content {
+        .Some(c) => match c.manners { .Some(mn) => mn.ghosted_edits, .None => 0 }
+        .None => 0
+    }
+    let rebounds = match d.content {
+        .Some(c) => match c.rebounds { .Some(rb) => rb.within15m, .None => 0 }
+        .None => 0
+    }
+    let subs = match d.subagents { .Some(sa) => sa.dispatches, .None => 0 }
+    let fast_ev = match d.fast_mode { .Some(fm) => fm.events, .None => 0 }
+    "{\"year\":${d.year},\"tokens\":${d.totals.tokens},\"costUSD\":$cost_i,\"sessions\":${d.totals.sessions},\"activeDays\":${d.totals.active_days},\"longestStreakDays\":$streak_d,\"peakHour\":${d.rhythm.peak_hour},\"nightsPastMidnight\":${d.rhythm.nights_past_midnight},\"latestNight\":$ln,\"topProjects\":[${std.text.join(proj_s, ",")}],\"topModels\":[${std.text.join(mod_s, ",")}],\"modelsTried\":${d.models_tried},\"longestSittingMinutes\":$sit_min,\"cacheHitPct\":$cache_pct,\"persona\":$pers,\"gossipedAboutUser\":$gossip,\"calledOwnCodeUgly\":$ugly,\"oneWordCommands\":$one_w,\"allCapsRages\":$rages,\"ghostedEdits\":$ghosted,\"agentRebounds15m\":$rebounds,\"subagentDispatches\":$subs,\"fastModeEvents\":$fast_ev}"
+}
+
+priv fn build_roast_prompt(d: WrappedDataOut, redact_names: bool) -> str {
+    let digest = build_roast_digest_json(d, redact_names)
+    """
+You are roasting the developer who generated these stats. You are the funniest, slightly mean coworker who has read every transcript and every thinking block. Voice: sharp, playful, absurdly specific, and fun. Only roast the habits and numbers.
+Hard rules:
+- ZERO invented percentiles or rankings. Never say "top X%" or compare them to other developers.
+- ZERO private repo or file names (never say "repo-1" literally).
+- Output ONLY a raw JSON array of exactly 4 objects: [{"title":"...","headline":"...","subline":"..."}]. No markdown fences or extra prose.
+- Slide 1 title: absurd fake corporate promotion title (<=5 words).
+- Slide 2 title: "Your Year As A Movie", headline: ALL-CAPS funny film title (<=50 chars), subline: witty A24 critic blurb (<=150 chars).
+- Slides 3 & 4: two bespoke yearbook superlative awards ("title" <=5 words).
+- headline <=80 chars, subline <=150 chars.
+
+USER STATS:
+$digest
+"""
+}
+
+priv fn run_roast_cmd(bin: str, argv: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    cmd.timeout_ns = DEFAULT_ROAST_TIMEOUT_MS * 1_000_000u64
+    for a in argv { cmd.args.push(a.clone()) }
+    let out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match out {
+        .Some(o) => if o.status is .Code(0) { .Some(move o.stdout) } else { .None }
+        .None => .None
+    }
+}
+
+pub fn run_wrapped_roast(
+    d: WrappedDataOut,
+    preferred: Option<str>,
+    redact_names: bool,
+    quiet_missing: bool,
+) -> Vec<WrappedExtraOut> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let candidates: Vec<(str, str)> = match preferred {
+        .Some(p) if p == "claude" => [("claude", "Claude")]
+        .Some(p) if p == "codex" => [("codex", "Codex")]
+        .Some(p) if p == "pi" => [("pi", "Pi")]
+        _ => [("claude", "Claude"), ("codex", "Codex"), ("pi", "Pi")]
+    }
+    let chosen_bin = ""
+    let chosen_lbl = ""
+    for cand in candidates {
+        let w = std.sys.which(cand.0, .BinaryOnly)
+        if w.is_some() {
+            chosen_bin = cand.0.clone()
+            chosen_lbl = cand.1.clone()
+            break
+        }
+    }
+    if chosen_bin.is_empty() {
+        if !quiet_missing || preferred.is_some() {
+            match preferred {
+                .Some(p) => std.sys.Stdio.eprintln("warning: --roast-with $p: '$p' not found on PATH; skipping roast")
+                .None => std.sys.Stdio.eprintln("warning: --roast: no agent CLI (claude, codex, pi) found on PATH; skipping roast")
+            }
+        }
+        return []
+    }
+
+    std.sys.Stdio.eprintln("roasting your year with $chosen_lbl (<= 25s, stats only, --no-roast to skip)...")
+    let prompt = build_roast_prompt(d, redact_names)
+    let raw_out: Option<str> = if chosen_bin == "claude" {
+        run_roast_cmd("claude", ["-p", "--model", "haiku", "--effort", "low", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--setting-sources", "", prompt])
+    } else if chosen_bin == "codex" {
+        run_roast_cmd("codex", ["exec", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "-s", "read-only", "-c", "model_reasoning_effort=\"low\"", prompt])
+    } else {
+        run_roast_cmd("pi", ["-p", "--no-session", "--no-tools", "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files", "--thinking", "off", prompt])
+    }
+
+    let .Some(txt) = raw_out else {
+        std.sys.Stdio.eprintln("warning: roast: $chosen_lbl failed to run; opening deterministic wrapped")
+        return []
+    }
+    let slides = coerce_wrapped_extras(txt)
+    if slides.is_empty() {
+        std.sys.Stdio.eprintln("warning: roast: $chosen_lbl returned nothing usable; opening deterministic wrapped")
+        return []
+    }
+    let stamped: Vec<WrappedExtraOut> = []
+    for s in slides {
+        stamped.push(WrappedExtraOut {
+            title: s.title.clone(),
+            headline: s.headline.clone(),
+            subline: s.subline.clone(),
+            footnote: .Some("improvised by $chosen_lbl from your stats"),
+        })
+    }
+    move stamped
+}
+
+// ——— Terminal card renderer (matches src/wrapped/terminal.ts) ———
+
+priv fn wrap_card_lines(text: str, max_w: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    for w in text.split(" ") {
+        if w.is_empty() { continue }
+        let cand = if cur.is_empty() { w.clone() } else { "$cur $w" }
+        if !cur.is_empty() && cand.len() > max_w {
+            out.push(clip(cur, max_w))
+            cur = w.clone()
+        } else {
+            cur = move cand
+        }
+    }
+    if !cur.is_empty() { out.push(clip(cur, max_w)) }
+    move out
+}
+
+pub fn year_sparkline(daily: [WrappedDayOut], max_cols: u64) -> str needs { Sqlite } {
+    if daily.len() == 0 { return "" }
+    let by_tokens = false
+    for d in daily { if d.tokens > 0 { by_tokens = true; break } }
+    let .Some(start_ms) = parse_iso_ms("${daily[0].date}T00:00:00.000Z") else { return "" }
+    let weeks: Vec<u64> = []
+    for d in daily {
+        let .Some(ms) = parse_iso_ms("${d.date}T00:00:00.000Z") else { continue }
+        let w_i = (ms - start_ms) / 604_800_000i64
+        let wi: u64 = if w_i > 0 { w_i.to_u64() } else { 0 }
+        while weeks.len() <= wi { weeks.push(0u64) }
+        weeks[wi] = weeks[wi] + (if by_tokens { d.tokens } else { d.messages })
+    }
+    let start_idx: u64 = if weeks.len() > max_cols { weeks.len() - max_cols } else { 0 }
+    let peak: u64 = 1
+    let i = start_idx
+    while i < weeks.len() { if weeks[i] > peak { peak = weeks[i] }; i += 1 }
+    let sparks = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    let out = ""
+    let j = start_idx
+    while j < weeks.len() {
+        let v = weeks[j]
+        if v == 0 {
+            out.push(" ")
+        } else {
+            let idx_i = ((v.to_f64() / peak.to_f64()) * 7.999).to_i64()
+            let idx: u64 = if idx_i < 0 { 0 } else if idx_i > 7 { 7 } else { idx_i.to_u64() }
+            out.push(sparks[idx])
+        }
+        j += 1
+    }
+    move out
+}
+
+pub fn render_wrapped_terminal_card(d: WrappedDataOut) -> str needs { Sqlite, std.sys.Env } {
+    let use_color = fd_is_tty(2) && std.sys.Env.var("NO_COLOR").is_none()
+    let ANSI_PURPLE = if use_color { "\x1b[38;5;141m" } else { "" }
+    let ANSI_GRAY = if use_color { "\x1b[90m" } else { "" }
+    let ANSI_BOLD = if use_color { "\x1b[1m" } else { "" }
+    let ANSI_RESET = if use_color { "\x1b[0m" } else { "" }
+    let rows: Vec<(u64, str)> = [] // (plain_width_chars, styled_str)
+    let yr = "${d.year}"
+    let brand = "SESSIONS WRAPPED"
+    let gap = if WRAPPED_CARD_INNER > brand.len() + yr.len() { WRAPPED_CARD_INNER - brand.len() - yr.len() } else { 1 }
+    rows.push((WRAPPED_CARD_INNER, "${ANSI_PURPLE}${ANSI_BOLD}$brand${ANSI_RESET}${std.text.repeat(" ", gap)}${ANSI_GRAY}$yr${ANSI_RESET}"))
+    rows.push((0, ""))
+
+    if d.persona is .Some(p) {
+        rows.push((18, "${ANSI_GRAY}this year you were${ANSI_RESET}"))
+        for l in wrap_card_lines(p.name, WRAPPED_CARD_INNER) {
+            rows.push((l.len(), "${ANSI_PURPLE}${ANSI_BOLD}$l${ANSI_RESET}"))
+        }
+        for l in wrap_card_lines(p.tagline, WRAPPED_CARD_INNER) {
+            rows.push((l.len(), l.clone()))
+        }
+        rows.push((0, ""))
+    }
+
+    let stats: Vec<(str, str)> = [(fmt_commas_u64(d.totals.sessions), "sessions")]
+    if d.totals.tokens > 0 { stats.push((fmt_tokens_short(d.totals.tokens), "tokens")) }
+    if d.totals.cost_usd > 0.0 { stats.push((fmt_usd_whole(d.totals.cost_usd), "at list prices")) }
+    else { stats.push((fmt_commas_u64(d.totals.messages), "replies")) }
+    match d.totals.longest_streak {
+        .Some(st) => stats.push(("${st.days}-day", "streak"))
+        .None => stats.push((fmt_commas_u64(d.totals.active_days), "active days"))
+    }
+    let si: u64 = 0
+    while si < stats.len() {
+        let left_v = stats[si].0
+        let left_l = stats[si].1
+        let left_plain_len = left_v.len() + 1 + left_l.len()
+        let line_styled = "${ANSI_PURPLE}${ANSI_BOLD}$left_v${ANSI_RESET} ${ANSI_GRAY}$left_l${ANSI_RESET}"
+        let line_len = left_plain_len
+        if si + 1 < stats.len() {
+            let pad: u64 = if left_plain_len < 27 { 27 - left_plain_len } else { 2 }
+            let rv = stats[si + 1].0
+            let rl = stats[si + 1].1
+            line_styled.push("${std.text.repeat(" ", pad)}${ANSI_PURPLE}${ANSI_BOLD}$rv${ANSI_RESET} ${ANSI_GRAY}$rl${ANSI_RESET}")
+            line_len = left_plain_len + pad + rv.len() + 1 + rl.len()
+        }
+        rows.push((line_len, move line_styled))
+        si += 2
+    }
+
+    let spark = year_sparkline(d.daily.view_of(), WRAPPED_CARD_INNER)
+    if !spark.is_empty() {
+        rows.push((0, ""))
+        // Count Unicode blocks (1 char per week column)
+        let spark_w: u64 = 0
+        for _ in spark.chars() { spark_w += 1 }
+        rows.push((spark_w, "${ANSI_PURPLE}$spark${ANSI_RESET}"))
+    }
+
+    let top_stat_text: Option<str> = .None
+    let best_sc: f64 = -1.0
+    for fc in d.fun {
+        if fc.score > best_sc && !fc.stats.is_empty() {
+            best_sc = fc.score
+            top_stat_text = .Some("${fc.stats[0].big} ${fc.stats[0].label}")
+        }
+    }
+    if top_stat_text.is_some() || d.word_of_year.is_some() { rows.push((0, "")) }
+    if top_stat_text is .Some(ts) {
+        for l in wrap_card_lines(ts, WRAPPED_CARD_INNER) {
+            rows.push((l.len(), l.clone()))
+        }
+    }
+    if d.word_of_year is .Some(w) {
+        let plain_len = 18 + w.word.len()
+        if plain_len <= WRAPPED_CARD_INNER {
+            rows.push((plain_len, "${ANSI_GRAY}word of the year:${ANSI_RESET} ${ANSI_BOLD}${w.word}${ANSI_RESET}"))
+        }
+    }
+
+    let bar = std.text.repeat("─", WRAPPED_CARD_INNER + 2)
+    let out = "${ANSI_GRAY}╭$bar╮${ANSI_RESET}\n"
+    for r in rows {
+        let pad: u64 = if r.0 < WRAPPED_CARD_INNER { WRAPPED_CARD_INNER - r.0 } else { 0 }
+        out.push("${ANSI_GRAY}│${ANSI_RESET} ${r.1}${std.text.repeat(" ", pad)} ${ANSI_GRAY}│${ANSI_RESET}\n")
+    }
+    out.push("${ANSI_GRAY}╰$bar╯${ANSI_RESET}\n")
+    out.push("  ${ANSI_GRAY}make yours:${ANSI_RESET} sessions wrapped\n")
+    move out
+}
+
+// ——— `sessions wrapped` CLI entry point (src/wrapped/index.ts) ———
+
+pub fn run_wrapped_cli(argv: [str]) -> u8 needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let year_opt: Option<i32> = .None
+    let tool_opt: Option<str> = .None
+    let tz = std.sys.Env.var("TIMEZONE") ?? "America/Chicago"
+    let out_opt: Option<str> = .None
+    let to_stdout = false
+    let offline = false
+    let refresh_pricing = false
+    let extras_path: Option<str> = .None
+    let roast_mode: Option<bool> = .None // .Some(true)=--roast, .Some(false)=--no-roast, .None=auto
+    let roast_with: Option<str> = .None
+    let stealth = true
+    let full_mode = true
+    let no_content = false
+
+    let i: u64 = 0
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "-h" || a == "--help" {
+            std.sys.Stdio.eprintln("""
+sessions wrapped - your year with AI agents, Spotify-Wrapped style
+
+Usage:
+  sessions wrapped                  This year, opened in your browser
+  sessions wrapped --year 2025      A past calendar year
+  sessions wrapped --reel           Open on the condensed highlight reel
+  sessions wrapped --out w.html     Write the page to a file instead of opening
+  sessions wrapped --stdout         Print the underlying JSON (no HTML)
+
+Options:
+  --year <YYYY>         Calendar year to wrap (default: current year)
+  --full / --reel       Open on all slides (default) or condensed highlight reel
+  --tool <name>         Only one tool: claude, codex, pi, or opencode
+  --tz <zone>           Timezone (default: TIMEZONE env or America/Chicago)
+  --extras <path>       JSON file of extra slides (<= 256KB)
+  --roast / --no-roast  Enable/skip fast AI roast (stats only, 25s cap)
+  --roast-with <tool>   Force roast CLI: claude, codex, or pi
+  --stealth / --no-stealth  Redact private repo/file names (default: on)
+  --out <path>          Write HTML here instead of a temp file
+  --stdout              Print wrapped JSON to stdout
+  --offline             Skip pricing refresh and default AI roast
+  --refresh-pricing     Force a pricing refresh
+""")
+            return 0
+        } else if a == "--year" {
+            i += 1
+            let y: Option<i64> = if i < argv.len() { try std.num.parse_i64(argv[i]) } else { .None }
+            let .Some(yv) = y else { std.sys.Stdio.eprintln("error: --year must be a 4-digit year"); return 1 }
+            if yv < 2000 || yv > 2100 { std.sys.Stdio.eprintln("error: --year must be a 4-digit year"); return 1 }
+            year_opt = .Some(yv.to_i32())
+        } else if a == "--tool" {
+            i += 1
+            if i >= argv.len() { std.sys.Stdio.eprintln("error: --tool must be claude|codex|pi|opencode"); return 1 }
+            let t = argv[i]
+            if t == "claude" { tool_opt = .Some("claude-code") }
+            else if t == "codex" || t == "pi" || t == "opencode" { tool_opt = .Some(t.clone()) }
+            else { std.sys.Stdio.eprintln("error: --tool must be claude|codex|pi|opencode"); return 1 }
+        } else if a == "--tz" {
+            i += 1
+            if i < argv.len() { tz = argv[i].clone() }
+        } else if a == "--out" {
+            i += 1
+            if i >= argv.len() { std.sys.Stdio.eprintln("error: --out requires a path"); return 1 }
+            out_opt = .Some(argv[i].clone())
+        } else if a == "--extras" {
+            i += 1
+            if i >= argv.len() { std.sys.Stdio.eprintln("error: --extras requires a path"); return 1 }
+            extras_path = .Some(argv[i].clone())
+        } else if a == "--roast-with" {
+            i += 1
+            if i >= argv.len() { std.sys.Stdio.eprintln("error: --roast-with must be claude|codex|pi"); return 1 }
+            let rw = argv[i]
+            if rw != "claude" && rw != "codex" && rw != "pi" { std.sys.Stdio.eprintln("error: --roast-with must be claude|codex|pi"); return 1 }
+            roast_with = .Some(rw.clone())
+            roast_mode = .Some(true)
+        } else if a == "--stdout" { to_stdout = true }
+        else if a == "--offline" { offline = true }
+        else if a == "--refresh-pricing" { refresh_pricing = true }
+        else if a == "--roast" { roast_mode = .Some(true) }
+        else if a == "--no-roast" { roast_mode = .Some(false) }
+        else if a == "--stealth" { stealth = true }
+        else if a == "--no-stealth" { stealth = false }
+        else if a == "--full" { full_mode = true }
+        else if a == "--reel" { full_mode = false }
+        else if a == "--no-content" { no_content = true }
+        else {
+            std.sys.Stdio.eprintln("error: unknown option: $a")
+            return 1
+        }
+        i += 1
+    }
+
+    let now_iso = epoch_ms_to_iso(now_epoch_ms())
+    let today_local = local_ymd_for_iso(now_iso, tz)
+    let cur_year: i32 = if today_local.len() >= 4 {
+        let yo: Option<i64> = try std.num.parse_i64(today_local[0..4])
+        (yo ?? 2026).to_i32()
+    } else { 2026 }
+    let year = year_opt ?? cur_year
+    let from = "$year-01-01"
+    let year_end = "$year-12-31"
+    let to = if today_local < year_end && today_local >= from { today_local.clone() } else { year_end.clone() }
+
+    let gathered = gather_all_usage(tool_opt, .Some(from.clone()), false)
+    let in_range: Vec<UsageEvent> = []
+    for e in gathered.events {
+        if parse_iso_ms(e.timestamp).is_none() { continue }
+        let d = local_ymd_for_iso(e.timestamp, tz)
+        if d >= from && d <= to { in_range.push(clone_usage_event(e)) }
+    }
+    if in_range.is_empty() {
+        std.sys.Stdio.eprintln("warning: no usage events found for $year; the page will be a quiet one")
+    }
+
+    let pe = PricingEngine.new()
+    if !offline { pe.load_runtime_cache(refresh_pricing) }
+    let agg = build_usage_report(in_range.view_of(), .None, .Some(from.clone()), .Some(to.clone()), .None, tz, now_iso, mut pe)
+    if !agg.warnings.is_empty() {
+        std.sys.Stdio.eprintln("warning: ${agg.warnings.len()} model(s) had incomplete pricing")
+    }
+
+    let ev = compute_wrapped_event_stats(in_range.view_of(), tz)
+    let loops: Option<WrappedLoopsOut> = if tool_opt.is_none() || tool_opt == .Some("claude-code") {
+        compute_wrapped_loops(in_range.view_of(), gathered.user_turns.view_of(), tz)
+    } else { .None }
+
+    let extras: Vec<WrappedExtraOut> = []
+    if extras_path is .Some(ep) {
+        let st_opt = try std.sys.Fs.stat(ep)
+        let .Ok(st) = st_opt else { std.sys.Stdio.eprintln("error: --extras: cannot read $ep"); return 1 }
+        if st.len > 262_144 { std.sys.Stdio.eprintln("error: --extras: file too large (${st.len} bytes; max 256KB)"); return 1 }
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(ep)
+        let .Some(raw) = raw_opt else { std.sys.Stdio.eprintln("error: --extras: cannot read $ep"); return 1 }
+        extras = coerce_wrapped_extras(raw)
+    }
+
+    let content_opt: Option<WrappedContentOut> = .None
+    let soy_opt: Option<WrappedSessionOfYearOut> = .None
+    if !no_content && !in_range.is_empty() {
+        if compute_wrapped_content(from, to, tool_opt, tz) is .Some((c, soy)) {
+            content_opt = .Some(move c)
+            soy_opt = move soy
+        }
+    }
+
+    // Projects (top 5 by tokens or distinct sessions)
+    let total_tokens = agg.summary.total_tokens
+    let projects_all: Vec<WrappedProjectOut> = []
+    for p in agg.by_project {
+        let sess = ev.sessions_by_project.lookup(p.label) ?? p.sessions
+        let sh = if total_tokens > 0 { p.tokens.to_f64() / total_tokens.to_f64() } else { 0.0 }
+        projects_all.push(WrappedProjectOut { name: p.label.clone(), tokens: p.tokens, cost_usd: p.cost_usd, sessions: sess, share: sh })
+    }
+    projects_all.sort_by { a, b =>
+        if total_tokens > 0 {
+            if a.tokens > b.tokens { .Less } else if a.tokens < b.tokens { .Greater } else { std.text.cmp(a.name, b.name) }
+        } else {
+            if a.sessions > b.sessions { .Less } else if a.sessions < b.sessions { .Greater } else { std.text.cmp(a.name, b.name) }
+        }
+    }
+    let projects: Vec<WrappedProjectOut> = []
+    let pri: u64 = 0
+    while pri < projects_all.len() && pri < 5 {
+        let p = projects_all[pri]
+        projects.push(WrappedProjectOut { name: p.name.clone(), tokens: p.tokens, cost_usd: p.cost_usd, sessions: p.sessions, share: p.share })
+        pri += 1
+    }
+
+    // Models (canonicalized, top 5 by messages)
+    let total_msgs = agg.summary.messages
+    let mod_canon: Map<str, (str, u64, u64)> = Map.new() // label -> (raw_id, msgs, tokens)
+    for m in agg.by_model {
+        if !is_real_model(m.id) { continue }
+        let canon = pretty_model(m.id)
+        match mod_canon.remove(canon) {
+            .Some((rid, ms, tk)) => mod_canon.insert(move canon, (move rid, ms + m.messages, tk + m.tokens))
+            .None => mod_canon.insert(move canon, (m.id.clone(), m.messages, m.tokens))
+        }
+    }
+    let models_all: Vec<WrappedModelOut> = []
+    for lbl in mod_canon.keys_view() {
+        let .Some(me) = mod_canon.get_view(lbl) else { continue }
+        let (fs, ftd) = match ev.model_firsts.get_view(lbl) {
+            .Some(mf) => (mf.first_seen.clone(), mf.first_top_day.clone())
+            .None => (agg.period.from.clone(), Option<str>.None)
+        }
+        models_all.push(WrappedModelOut {
+            id: me.0.clone(), label: lbl.clone(), messages: me.1, tokens: me.2,
+            share: if total_msgs > 0 { me.1.to_f64() / total_msgs.to_f64() } else { 0.0 },
+            first_seen: move fs, first_top_day: move ftd,
+        })
+    }
+    models_all.sort_by { a, b => if a.messages > b.messages { .Less } else if a.messages < b.messages { .Greater } else { std.text.cmp(a.label, b.label) } }
+    let models: Vec<WrappedModelOut> = []
+    let mdi: u64 = 0
+    while mdi < models_all.len() && mdi < 5 {
+        let m = models_all[mdi]
+        models.push(WrappedModelOut {
+            id: m.id.clone(), label: m.label.clone(), messages: m.messages, tokens: m.tokens,
+            share: m.share, first_seen: m.first_seen.clone(), first_top_day: m.first_top_day.clone(),
+        })
+        mdi += 1
+    }
+
+    // Tools
+    let tool_tok_sum: u64 = 0
+    let tool_sess_sum: u64 = 0
+    for t in agg.by_tool {
+        tool_tok_sum += t.tokens
+        tool_sess_sum += ev.sessions_by_tool.lookup(t.id) ?? t.sessions
+    }
+    let tools_out: Vec<WrappedToolOut> = []
+    for t in agg.by_tool {
+        let sess = ev.sessions_by_tool.lookup(t.id) ?? t.sessions
+        let sh = if tool_tok_sum > 0 { t.tokens.to_f64() / tool_tok_sum.to_f64() }
+            else if tool_sess_sum > 0 { sess.to_f64() / tool_sess_sum.to_f64() }
+            else { 0.0 }
+        tools_out.push(WrappedToolOut { id: t.id.clone(), label: t.label.clone(), sessions: sess, tokens: t.tokens, share: sh })
+    }
+
+    // Daily + biggest day + streaks/gaps
+    let daily: Vec<WrappedDayOut> = []
+    let active_dates: Vec<str> = []
+    let active_toks: Vec<u64> = []
+    let active_msgs: Vec<u64> = []
+    let peak_idx: Option<u64> = .None
+    for d in agg.daily {
+        daily.push(WrappedDayOut { date: d.date.clone(), tokens: d.tokens, messages: d.messages })
+        if d.messages > 0 {
+            active_dates.push(d.date.clone())
+            active_toks.push(d.tokens)
+            active_msgs.push(d.messages)
+            let cur_i = daily.len() - 1
+            let better = match peak_idx {
+                .None => true
+                .Some(pi) => if total_tokens > 0 { d.tokens > daily[pi].tokens } else { d.messages > daily[pi].messages }
+            }
+            if better { peak_idx = .Some(cur_i) }
+        }
+    }
+    active_toks.sort()
+    active_msgs.sort()
+    let biggest_day: Option<WrappedBiggestDayOut> = match peak_idx {
+        .Some(pi) => .Some(WrappedBiggestDayOut {
+            date: daily[pi].date.clone(),
+            tokens: daily[pi].tokens,
+            messages: daily[pi].messages,
+            median_tokens: median_u64(active_toks.view_of()),
+            median_messages: median_u64(active_msgs.view_of()),
+        })
+        .None => .None
+    }
+    let streak = longest_streak_range(active_dates.view_of())
+    let longest_gap = longest_gap_range(active_dates.view_of())
+    let data_begins: Option<str> = if active_dates.is_empty() { .None } else { .Some(active_dates[0].clone()) }
+
+    let fun = select_fun_cards(
+        content_opt, ev.rhythm, agg.summary.total_cost_usd, agg.summary.active_days,
+        ev.model_firsts.len(), ev.cache_hit_rate, ev.fast_mode, ev.subagents, ev.parallel,
+    )
+    let word_of_year = select_word_of_year(content_opt)
+    let top_sess_share: f64 = 0.0
+    if ev.distinct_sessions > 0 {
+        let max_ps: u64 = 0
+        for p in ev.sessions_by_project.keys_view() {
+            let c = ev.sessions_by_project.lookup(p) ?? 0u64
+            if c > max_ps { max_ps = c }
+        }
+        top_sess_share = max_ps.to_f64() / ev.distinct_sessions.to_f64()
+    }
+    let focus_share = if total_tokens > 0 && !projects.is_empty() { projects[0].share } else { top_sess_share }
+    let persona = select_persona(ev, focus_share, content_opt)
+    let eras = compute_coding_eras(in_range.view_of(), tz)
+
+    let data = WrappedDataOut {
+        generator: "sessions",
+        version: 1,
+        generated_at: move now_iso,
+        year,
+        period: PeriodBoundsOut { from: move from, to: move to },
+        data_begins: move data_begins,
+        tz: tz.clone(),
+        warnings: move agg.warnings,
+        totals: WrappedTotalsOut {
+            tokens: total_tokens,
+            cache_read_tokens: ev.cache_read_tokens,
+            cost_usd: agg.summary.total_cost_usd,
+            sessions: ev.distinct_sessions,
+            messages: total_msgs,
+            active_days: agg.summary.active_days,
+            longest_streak: move streak,
+        },
+        rhythm: move ev.rhythm,
+        daily: move daily,
+        biggest_day: move biggest_day,
+        longest_gap: move longest_gap,
+        projects: move projects,
+        models: move models,
+        models_tried: ev.model_firsts.len(),
+        tools: move tools_out,
+        cache_hit_rate: ev.cache_hit_rate,
+        longest_session: move ev.longest_session,
+        loops: move loops,
+        fast_mode: move ev.fast_mode,
+        subagents: move ev.subagents,
+        parallel: move ev.parallel,
+        session_of_year: move soy_opt,
+        content: move content_opt,
+        fun: move fun,
+        word_of_year: move word_of_year,
+        eras: move eras,
+        persona: move persona,
+        extras: move extras,
+    }
+
+    if !to_stdout {
+        let card_txt = render_wrapped_terminal_card(data)
+        let _ = try std.sys.Stdio.write_err_bytes(card_txt)
+    }
+
+    let should_roast = data.extras.len() < 6 && match roast_mode {
+        .Some(true) => true
+        .Some(false) => false
+        .None => fd_is_tty(2) && !offline && !to_stdout && data.totals.sessions > 0
+    }
+    if should_roast {
+        let roasted = run_wrapped_roast(data, roast_with, stealth, roast_mode != .Some(true))
+        for rs in roasted {
+            if data.extras.len() >= 6 { break }
+            data.extras.push(WrappedExtraOut {
+                title: rs.title.clone(), headline: rs.headline.clone(),
+                subline: rs.subline.clone(), footnote: rs.footnote.clone(),
+            })
+        }
+    }
+
+    if to_stdout {
+        let json = std.json.format_pretty(std.json.encode(data)) ?? std.json.encode(data)
+        write_stdout("$json\n")
+        return 0
+    }
+
+    let html = render_wrapped_html(data, full_mode, stealth)
+    let target = match out_opt {
+        .Some(o) => o.clone()
+        .None => {
+            let tmp_root = std.sys.Env.var("TMPDIR") ?? "/tmp"
+            let d_dir = std.path.join(tmp_root, "sessions-wrapped-${now_epoch_ms()}")
+            let _ = try std.sys.Fs.make_dir_all(d_dir)
+            std.path.join(d_dir, "wrapped.html")
+        }
+    }
+    if (try std.sys.write_text(target, html)) is .Ok(_) {
+        std.sys.Stdio.eprintln("wrote $target")
+        if out_opt.is_none() { open_in_browser(target) }
+    } else {
+        std.sys.Stdio.eprintln("error: could not write $target")
+        return 1
+    }
+    0
+}

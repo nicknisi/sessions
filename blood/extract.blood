@@ -1,0 +1,610 @@
+namespace sessions_blood
+
+pub const MAX_INDEX_FILES: u64 = 50
+pub const MAX_INDEX_COMMANDS: u64 = 100
+pub const MAX_ERROR_MESSAGES: u64 = 20
+pub const MAX_ERROR_LEN: u64 = 300
+pub const MAX_THINKING_BYTES: u64 = 12_000
+pub const CLOSING_MAX: u64 = 500
+
+pub struct ExtractedSession {
+    pub cwd: str
+    pub custom_title: str
+    pub date: str
+    pub created_at: str
+    pub started_at: str
+    pub ended_at: str
+    pub message_count: u64
+    pub branch: str
+    pub forked_from: str
+    pub first_prompt: str
+    pub closing_user: str
+    pub closing_assistant: str
+    pub files_touched: Vec<str>
+    pub files_read: Vec<str>
+    pub commands: Vec<str>
+    pub errored: bool
+    pub error_count: u64
+    pub error_messages: Vec<str>
+    pub thinking: str
+    pub custom_context: str
+    pub messages: Vec<ExtractedMessage>
+}
+
+priv fn push_unique_capped(mut dst: Vec<str>, mut seen: Set<str>, val: str, cap: u64) {
+    let trimmed = val.trim()
+    if trimmed.is_empty() || dst.len() >= cap { return }
+    if seen.insert(trimmed.clone()) {
+        dst.push(move trimmed)
+    }
+}
+
+priv fn parse_patch_paths(patch_text: str, mut files: Vec<str>, mut seen: Set<str>) {
+    for line in patch_text.lines() {
+        let t = line.trim()
+        if t.starts_with("*** Add File: ") {
+            push_unique_capped(mut files, mut seen, t[14..t.len()], MAX_INDEX_FILES)
+        } else if t.starts_with("*** Update File: ") {
+            push_unique_capped(mut files, mut seen, t[17..t.len()], MAX_INDEX_FILES)
+        } else if t.starts_with("*** Delete File: ") {
+            push_unique_capped(mut files, mut seen, t[17..t.len()], MAX_INDEX_FILES)
+        }
+    }
+}
+
+priv fn cursor_text_any(c: std.json.Cursor) -> str {
+    let k = c.kind() ?? .Null
+    if k is .Str { return c.as_str() ?? "" }
+    if k is .Array {
+        let out = std.bytes.Bytes.new()
+        let cur = c
+        let n: u64 = 0
+        while (cur.next_elem() ?? .None) is .Some(el) {
+            if (el.opt_str("text") ?? .None) is .Some(t) {
+                if n > 0 { out.push_byte(' ') }
+                out.push_str(t)
+                n += 1
+            }
+        }
+        return (out.to_str() ?? "").trim()
+    }
+    ""
+}
+
+priv fn strip_xml_tags_clean(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let v = bytes.view_of()
+    let out = std.bytes.Bytes.with_capacity(v.len())
+    let in_tag = false
+    let i: u64 = 0
+    while i < v.len() {
+        let b = v[i]
+        if b == '<' {
+            in_tag = true
+        } else if b == '>' {
+            in_tag = false
+        } else if !in_tag {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    let clean = collapse_ws(out.to_str() ?? "")
+    if clean.len() <= 100 { return move clean }
+    let cut = clean.floor_char_boundary(100)
+    clean[0..cut].clone()
+}
+
+priv fn cap_str(s: str, max_bytes: u64) -> str {
+    let t = s.trim()
+    if t.len() <= max_bytes { return move t }
+    let cut = t.floor_char_boundary(max_bytes)
+    t[0..cut].clone()
+}
+
+priv fn record_error(mut count: u64, mut msgs: Vec<str>, msg: str) {
+    count += 1
+    if msgs.len() < MAX_ERROR_MESSAGES {
+        msgs.push(cap_str(msg, MAX_ERROR_LEN))
+    }
+}
+
+priv fn append_thinking(mut buf: std.bytes.Bytes, text: str) {
+    let t = text.trim()
+    if t.is_empty() || buf.len() >= MAX_THINKING_BYTES { return }
+    if buf.len() > 0 { buf.push_byte('\n') }
+    let rem = MAX_THINKING_BYTES - buf.len()
+    if t.len() <= rem {
+        buf.push_str(t)
+    } else {
+        let cut = t.floor_char_boundary(rem)
+        buf.push_str(t[0..cut])
+    }
+}
+
+priv fn push_cursor_str_array(c: std.json.Cursor, mut dst: Vec<str>, mut seen: Set<str>, cap: u64) {
+    if !((c.kind() ?? .Null) is .Array) { return }
+    let cur = c
+    while (cur.next_elem() ?? .None) is .Some(el) {
+        let s = el.as_str() ?? ""
+        if !s.is_empty() { push_unique_capped(mut dst, mut seen, s, cap) }
+    }
+}
+
+/// Extract all session-level metadata, files, commands, errors, thinking, and messages
+/// for indexing in minimal passes with zero DOM allocation.
+pub fn extract_session(raw: [u8], tool: str) -> ExtractedSession {
+    let cwd = ""
+    let custom_title = ""
+    let first_date = "?"
+    let first_ts = ""
+    let last_ts = ""
+    let last_date = "?"
+    let msg_count: u64 = 0
+    let branch = ""
+    let forked_from = ""
+
+    let files_touched: Vec<str> = []
+    let seen_touched: Set<str> = Set.new()
+    let files_read: Vec<str> = []
+    let seen_read: Set<str> = Set.new()
+    let commands: Vec<str> = []
+    let seen_cmds: Set<str> = Set.new()
+    let error_count: u64 = 0
+    let error_messages: Vec<str> = []
+    let thinking_buf = std.bytes.Bytes.new()
+    let custom_buf = std.bytes.Bytes.new()
+
+    let is_claude = tool == "claude"
+    let is_codex = tool == "codex"
+    let is_pi = tool == "pi"
+    let is_opencode = tool == "opencode"
+
+    let pos: u64 = 0
+    let line_num: u64 = 0
+    while next_line_slice(raw, pos) is .Some((s, e, next)) {
+        pos = next
+        if e <= s { continue }
+        line_num += 1
+        let line = raw[s..e]
+        let c = std.json.Cursor.new(line)
+        let t = (c.opt_str("type") ?? .None) ?? ""
+
+        // Timestamps
+        if (c.opt_str("timestamp") ?? .None) is .Some(ts) {
+            if ts.len() >= 10 && ts.starts_with("2") {
+                let day = ts[0..10].clone()
+                if first_date == "?" {
+                    first_date = day.clone()
+                    first_ts = ts.clone()
+                }
+                last_ts = move ts
+                last_date = move day
+            }
+        }
+
+        // CWD + branch + parentSession
+        if is_claude {
+            if cwd.is_empty() {
+                if (c.opt_str("cwd") ?? .None) is .Some(v) && !v.is_empty() { cwd = move v }
+            }
+            if (c.opt_str("gitBranch") ?? .None) is .Some(b) && !b.is_empty() { branch = move b }
+        } else if is_codex {
+            if t == "session_meta" {
+                if (c.opt_field("payload") ?? .None) is .Some(p) {
+                    if cwd.is_empty() {
+                        if (p.opt_str("cwd") ?? .None) is .Some(v) && !v.is_empty() { cwd = move v }
+                    }
+                    if branch.is_empty() {
+                        if (p.opt_field("git") ?? .None) is .Some(g) {
+                            if (g.opt_str("branch") ?? .None) is .Some(b) && !b.is_empty() { branch = move b }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Pi, OpenCode, and normalized plugins share the `type: "session"` header.
+            if t == "session" {
+                if cwd.is_empty() {
+                    if (c.opt_str("cwd") ?? .None) is .Some(v) && !v.is_empty() { cwd = move v }
+                }
+                if branch.is_empty() {
+                    if (c.opt_str("branch") ?? .None) is .Some(b) && !b.is_empty() { branch = move b }
+                }
+                if is_pi && line_num <= 2 && forked_from.is_empty() {
+                    if (c.opt_str("parentSession") ?? .None) is .Some(ps) && !ps.is_empty() {
+                        forked_from = move ps
+                    }
+                }
+            }
+        }
+
+        // Titles
+        if t == "custom-title" {
+            custom_title = (c.opt_str("customTitle") ?? .None) ?? ""
+        } else if t == "session_info" {
+            let nm = (c.opt_str("name") ?? .None) ?? ""
+            if !nm.is_empty() { custom_title = move nm }
+        } else if is_pi && (t == "title" || t == "title_change") {
+            let tt = (c.opt_str("title") ?? .None) ?? ""
+            if !tt.is_empty() { custom_title = move tt }
+        }
+
+        // Message counting + per-tool extraction
+        if is_claude {
+            if (c.opt_bool("isApiErrorMessage") ?? .None) ?? false {
+                let msg_err = match c.opt_field("message") ?? .None {
+                    .Some(m) => match m.opt_field("content") ?? .None {
+                        .Some(cf) => cursor_text_any(cf)
+                        .None => "api error"
+                    }
+                    .None => "api error"
+                }
+                record_error(mut error_count, mut error_messages, if msg_err.is_empty() { "api error" } else { msg_err })
+            }
+            if t == "user" {
+                msg_count += 1
+                if (c.opt_field("message") ?? .None) is .Some(m) {
+                    if (m.opt_field("content") ?? .None) is .Some(cf) && ((cf.kind() ?? .Null) is .Array) {
+                        let cur = cf
+                        while (cur.next_elem() ?? .None) is .Some(b) {
+                            let bt = (b.opt_str("type") ?? .None) ?? ""
+                            if bt == "tool_result" && ((b.opt_bool("is_error") ?? .None) ?? false) {
+                                let em = match b.opt_field("content") ?? .None {
+                                    .Some(bc) => cursor_text_any(bc)
+                                    .None => "tool error"
+                                }
+                                record_error(mut error_count, mut error_messages, if em.is_empty() { "tool error" } else { em })
+                            }
+                        }
+                    }
+                }
+            } else if t == "assistant" {
+                msg_count += 1
+                if (c.opt_field("message") ?? .None) is .Some(m) {
+                    if (m.opt_field("content") ?? .None) is .Some(cf) && ((cf.kind() ?? .Null) is .Array) {
+                        let cur = cf
+                        while (cur.next_elem() ?? .None) is .Some(b) {
+                            let bt = (b.opt_str("type") ?? .None) ?? ""
+                            if bt == "thinking" {
+                                if (b.opt_str("thinking") ?? .None) is .Some(th) {
+                                    append_thinking(mut thinking_buf, th)
+                                }
+                            } else if bt == "tool_use" {
+                                let name = (b.opt_str("name") ?? .None) ?? ""
+                                if (b.opt_field("input") ?? .None) is .Some(inp) {
+                                    if name == "Edit" || name == "Write" || name == "MultiEdit" {
+                                        if (inp.opt_str("file_path") ?? .None) is .Some(fp) {
+                                            push_unique_capped(mut files_touched, mut seen_touched, fp, MAX_INDEX_FILES)
+                                        }
+                                    } else if name == "NotebookEdit" {
+                                        if (inp.opt_str("notebook_path") ?? .None) is .Some(fp) {
+                                            push_unique_capped(mut files_touched, mut seen_touched, fp, MAX_INDEX_FILES)
+                                        }
+                                    } else if name == "Read" || name == "Grep" || name == "Glob" {
+                                        let rp = (inp.opt_str("file_path") ?? .None)
+                                            ?? ((inp.opt_str("path") ?? .None) ?? ((inp.opt_str("pattern") ?? .None) ?? ""))
+                                        if !rp.is_empty() {
+                                            push_unique_capped(mut files_read, mut seen_read, rp, MAX_INDEX_FILES)
+                                        }
+                                    } else if name == "Bash" {
+                                        if (inp.opt_str("command") ?? .None) is .Some(cm) {
+                                            push_unique_capped(mut commands, mut seen_cmds, cm, MAX_INDEX_COMMANDS)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if is_codex {
+            if (c.opt_field("payload") ?? .None) is .Some(p) {
+                let pt = (p.opt_str("type") ?? .None) ?? ""
+                if t == "response_item" && pt == "message" {
+                    let role = (p.opt_str("role") ?? .None) ?? ""
+                    if role == "user" || role == "assistant" { msg_count += 1 }
+                } else if pt == "custom_tool_call" {
+                    let name = (p.opt_str("name") ?? .None) ?? ""
+                    if name == "apply_patch" {
+                        if (p.opt_str("input") ?? .None) is .Some(inp) {
+                            parse_patch_paths(inp, mut files_touched, mut seen_touched)
+                        }
+                    }
+                } else if pt == "exec_command_end" {
+                    if (p.opt_field("command") ?? .None) is .Some(cmf) {
+                        let ck = cmf.kind() ?? .Null
+                        if ck is .Str {
+                            push_unique_capped(mut commands, mut seen_cmds, cmf.as_str() ?? "", MAX_INDEX_COMMANDS)
+                        } else if ck is .Array {
+                            let parts: Vec<str> = []
+                            let cur = cmf
+                            while (cur.next_elem() ?? .None) is .Some(el) {
+                                let part = el.as_str() ?? ""
+                                if !part.is_empty() { parts.push(move part) }
+                            }
+                            if !parts.is_empty() {
+                                push_unique_capped(mut commands, mut seen_cmds, std.text.join(parts, " "), MAX_INDEX_COMMANDS)
+                            }
+                        }
+                    }
+                    if (p.opt_i64("exit_code") ?? .None) is .Some(ec) && ec != 0 {
+                        let em = (p.opt_str("stderr") ?? .None)
+                            ?? ((p.opt_str("formatted_output") ?? .None) ?? "exit $ec")
+                        record_error(mut error_count, mut error_messages, if em.is_empty() { "exit $ec" } else { em })
+                    }
+                } else if pt == "error" {
+                    let em = (p.opt_str("message") ?? .None) ?? "error"
+                    record_error(mut error_count, mut error_messages, em)
+                } else if pt == "reasoning" {
+                    if (p.opt_field("summary") ?? .None) is .Some(sf) {
+                        append_thinking(mut thinking_buf, cursor_text_any(sf))
+                    }
+                }
+            }
+        } else {
+            // Pi, OpenCode, or normalized plugin JSONL
+            if t == "message" {
+                if (c.opt_field("message") ?? .None) is .Some(m) {
+                    let role = (m.opt_str("role") ?? .None) ?? ""
+                    if role == "user" {
+                        msg_count += 1
+                    } else if role == "bashExecution" {
+                        if (m.opt_str("command") ?? .None) is .Some(cm) {
+                            push_unique_capped(mut commands, mut seen_cmds, cm, MAX_INDEX_COMMANDS)
+                        }
+                        if (m.opt_i64("exitCode") ?? .None) is .Some(ec) && ec != 0 {
+                            let em = (m.opt_str("output") ?? .None) ?? "exit $ec"
+                            record_error(mut error_count, mut error_messages, if em.is_empty() { "exit $ec" } else { em })
+                        }
+                    } else if role == "toolResult" {
+                        if (m.opt_bool("isError") ?? .None) ?? false {
+                            let em = match m.opt_field("content") ?? .None {
+                                .Some(cf) => cursor_text_any(cf)
+                                .None => "tool error"
+                            }
+                            record_error(mut error_count, mut error_messages, if em.is_empty() { "tool error" } else { em })
+                        }
+                    } else if role == "assistant" {
+                        msg_count += 1
+                        if (m.opt_str("errorMessage") ?? .None) is .Some(em) && !em.is_empty() {
+                            record_error(mut error_count, mut error_messages, em)
+                        }
+                        if (m.opt_field("content") ?? .None) is .Some(cf) && ((cf.kind() ?? .Null) is .Array) {
+                            let cur = cf
+                            while (cur.next_elem() ?? .None) is .Some(b) {
+                                let bt = (b.opt_str("type") ?? .None) ?? ""
+                                if bt == "thinking" {
+                                    if (b.opt_str("thinking") ?? .None) is .Some(th) {
+                                        append_thinking(mut thinking_buf, th)
+                                    }
+                                } else if is_pi && bt == "toolCall" {
+                                    let name = (b.opt_str("name") ?? .None) ?? ((b.opt_str("toolName") ?? .None) ?? "")
+                                    if (b.opt_field("arguments") ?? .None) is .Some(arg) {
+                                        if name == "edit" || name == "write" {
+                                            if (arg.opt_str("path") ?? .None) is .Some(fp) {
+                                                push_unique_capped(mut files_touched, mut seen_touched, fp, MAX_INDEX_FILES)
+                                            }
+                                        } else if name == "read" {
+                                            if (arg.opt_str("path") ?? .None) is .Some(fp) {
+                                                push_unique_capped(mut files_read, mut seen_read, fp, MAX_INDEX_FILES)
+                                            }
+                                        } else if name == "bash" {
+                                            if (arg.opt_str("command") ?? .None) is .Some(cm) {
+                                                push_unique_capped(mut commands, mut seen_cmds, cm, MAX_INDEX_COMMANDS)
+                                            }
+                                        }
+                                    }
+                                } else if is_opencode && bt == "patch" {
+                                    if (b.opt_field("files") ?? .None) is .Some(ff) {
+                                        push_cursor_str_array(ff, mut files_touched, mut seen_touched, MAX_INDEX_FILES)
+                                    }
+                                } else if is_opencode && bt == "tool" {
+                                    let tname = (b.opt_str("tool") ?? .None) ?? ""
+                                    if (b.opt_field("state") ?? .None) is .Some(st) {
+                                        let status = (st.opt_str("status") ?? .None) ?? ""
+                                        if status == "error" {
+                                            let em = match st.opt_field("error") ?? .None {
+                                                .Some(ef) => match ef.kind() ?? .Null {
+                                                    .Str => ef.as_str() ?? "$tname error"
+                                                    .Object => (ef.opt_str("message") ?? .None) ?? "$tname error"
+                                                    _ => "$tname error"
+                                                }
+                                                .None => "$tname error"
+                                            }
+                                            record_error(mut error_count, mut error_messages, em)
+                                        }
+                                        if (st.opt_field("input") ?? .None) is .Some(inp) {
+                                            let fp = (inp.opt_str("filePath") ?? .None) ?? ((inp.opt_str("path") ?? .None) ?? "")
+                                            if (tname == "edit" || tname == "write") && !fp.is_empty() {
+                                                push_unique_capped(mut files_touched, mut seen_touched, fp, MAX_INDEX_FILES)
+                                            } else if tname == "apply_patch" {
+                                                if (inp.opt_str("patchText") ?? .None) is .Some(pt) {
+                                                    parse_patch_paths(pt, mut files_touched, mut seen_touched)
+                                                }
+                                            } else if (tname == "read" || tname == "grep" || tname == "glob") && !fp.is_empty() {
+                                                push_unique_capped(mut files_read, mut seen_read, fp, MAX_INDEX_FILES)
+                                            } else if tname == "bash" {
+                                                if (inp.opt_str("command") ?? .None) is .Some(cm) {
+                                                    push_unique_capped(mut commands, mut seen_cmds, cm, MAX_INDEX_COMMANDS)
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if bt == "tool_use" {
+                                    // Normalized plugin `_sessions` metadata tag
+                                    if (b.opt_field("_sessions") ?? .None) is .Some(sm) {
+                                        let kind = (sm.opt_str("kind") ?? .None) ?? ""
+                                        if (kind == "edit" || kind == "write") {
+                                            if (sm.opt_field("paths") ?? .None) is .Some(pf) {
+                                                push_cursor_str_array(pf, mut files_touched, mut seen_touched, MAX_INDEX_FILES)
+                                            }
+                                        } else if (kind == "read" || kind == "search") {
+                                            if (sm.opt_field("paths") ?? .None) is .Some(pf) {
+                                                push_cursor_str_array(pf, mut files_read, mut seen_read, MAX_INDEX_FILES)
+                                            }
+                                        } else if kind == "exec" {
+                                            if (sm.opt_str("command") ?? .None) is .Some(cm) {
+                                                push_unique_capped(mut commands, mut seen_cmds, cm, MAX_INDEX_COMMANDS)
+                                            }
+                                        }
+                                        if (sm.opt_str("error") ?? .None) is .Some(em) && !em.is_empty() {
+                                            record_error(mut error_count, mut error_messages, em)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if is_pi && t == "custom" {
+                let ctype = (c.opt_str("customType") ?? .None) ?? ""
+                if (c.opt_field("data") ?? .None) is .Some(df) {
+                    if ctype == "recap" {
+                        if (df.opt_str("summary") ?? .None) is .Some(summary) && !summary.is_empty() && custom_buf.len() < 20000 {
+                            if custom_buf.len() > 0 { custom_buf.push_byte('\n') }
+                            let rem = 20000 - custom_buf.len()
+                            custom_buf.push_str(cap_str(summary, rem))
+                        }
+                    } else if ctype == "web-search-results" {
+                        if (df.opt_field("urls") ?? .None) is .Some(uf) && ((uf.kind() ?? .Null) is .Array) {
+                            let uc = uf
+                            while (uc.next_elem() ?? .None) is .Some(ue) {
+                                if custom_buf.len() >= 20000 { break }
+                                if (ue.opt_str("title") ?? .None) is .Some(ut) && !ut.is_empty() {
+                                    if custom_buf.len() > 0 { custom_buf.push_byte('\n') }
+                                    let rem = 20000 - custom_buf.len()
+                                    custom_buf.push_str(cap_str(ut, rem))
+                                }
+                                if custom_buf.len() < 20000 {
+                                    if (ue.opt_str("content") ?? .None) is .Some(uc_txt) && !uc_txt.is_empty() {
+                                        if custom_buf.len() > 0 { custom_buf.push_byte('\n') }
+                                        let capped = cap_str(uc_txt, 500)
+                                        let rem = 20000 - custom_buf.len()
+                                        custom_buf.push_str(cap_str(capped, rem))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if is_pi && t == "custom_message" {
+                if (c.opt_str("content") ?? .None) is .Some(ct) && !ct.is_empty() && custom_buf.len() < 20000 {
+                    if custom_buf.len() > 0 { custom_buf.push_byte('\n') }
+                    let rem = 20000 - custom_buf.len()
+                    custom_buf.push_str(cap_str(ct, rem))
+                }
+            }
+        }
+    }
+
+    let messages = extract_messages(raw)
+    let first_user = ""
+    let last_user = ""
+    let last_asst = ""
+    for m in messages {
+        if m.role == "user" && m.genuine {
+            if first_user.is_empty() { first_user = m.text.clone() }
+            last_user = m.text.clone()
+        } else if m.role == "assistant" {
+            last_asst = m.text.clone()
+        }
+    }
+
+    let first_prompt = if first_user.is_empty() { "" } else { strip_xml_tags_clean(first_user) }
+    let closing_user = cap_str(strip_injected(last_user), CLOSING_MAX)
+    let closing_assistant = cap_str(strip_injected(strip_insight_fences(last_asst)), CLOSING_MAX)
+
+    ExtractedSession {
+        cwd: move cwd,
+        custom_title: move custom_title,
+        date: move last_date,
+        created_at: move first_date,
+        started_at: move first_ts,
+        ended_at: move last_ts,
+        message_count: msg_count,
+        branch: move branch,
+        forked_from: move forked_from,
+        first_prompt: move first_prompt,
+        closing_user: move closing_user,
+        closing_assistant: move closing_assistant,
+        files_touched: move files_touched,
+        files_read: move files_read,
+        commands: move commands,
+        errored: error_count > 0,
+        error_count,
+        error_messages: move error_messages,
+        thinking: thinking_buf.to_str() ?? "",
+        custom_context: custom_buf.to_str() ?? "",
+        messages: move messages,
+    }
+}
+
+/// Pure filesystem worktree main-checkout resolver (zero `git` subprocess spawns).
+/// Returns "" when `cwd` is gone, not a linked worktree, or unreadable.
+pub fn main_checkout_of(cwd: str) -> str needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(cwd) ?? false) { return "" }
+    let dir = cwd.clone()
+    loop {
+        let dot_git = std.path.join(dir, ".git")
+        if (try std.sys.Fs.lstat(dot_git)) is .Ok(st) {
+            if st.kind is .Dir { return "" }
+            if st.kind is .File {
+                let txt = std.sys.Fs.read_text(dot_git) catch {
+                    std.sys.IoError { .. } => return ""
+                    std.Malformed { .. } => return ""
+                }
+                for line in txt.lines() {
+                    let t = line.trim()
+                    if t.starts_with("gitdir: ") {
+                        let raw_gd = t[8..t.len()].trim()
+                        let abs_gd = if raw_gd.starts_with("/") {
+                            move raw_gd
+                        } else {
+                            std.path.normalize(std.path.join(dir, raw_gd))
+                        }
+                        let common_file = std.path.join(abs_gd, "commondir")
+                        let rel_common = (std.sys.Fs.read_text(common_file) catch {
+                            std.sys.IoError { .. } => return ""
+                            std.Malformed { .. } => return ""
+                        }).trim()
+                        if rel_common.is_empty() { return "" }
+                        let common = if rel_common.starts_with("/") {
+                            move rel_common
+                        } else {
+                            std.path.normalize(std.path.join(abs_gd, rel_common))
+                        }
+                        let bn = basename_of(common)
+                        if bn == ".git" || bn == ".bare" {
+                            return std.path.parent(common) ?? ""
+                        }
+                        return move common
+                    }
+                }
+                return ""
+            }
+        }
+        let parent = std.path.parent(dir) ?? ""
+        if parent.is_empty() || parent == dir { return "" }
+        dir = move parent
+    }
+}
+
+/// Return the repository container root for `cwd`: for a linked worktree returns
+/// the main checkout (or bare container), and for an ordinary checkout returns the
+/// directory containing `.git`. Returns "" if not inside a git repo.
+pub fn git_repo_root_of(cwd: str) -> str needs { std.sys.Fs } {
+    let linked = main_checkout_of(cwd)
+    if !linked.is_empty() { return move linked }
+    if !(std.sys.Fs.exists(cwd) ?? false) { return "" }
+    let dir = trim_trailing_slashes(cwd)
+    loop {
+        let dot_git = std.path.join(dir, ".git")
+        if (try std.sys.Fs.lstat(dot_git)) is .Ok(st) {
+            if st.kind is .Dir { return move dir }
+            return ""
+        }
+        let parent = std.path.parent(dir) ?? ""
+        if parent.is_empty() || parent == dir { return "" }
+        dir = move parent
+    }
+}

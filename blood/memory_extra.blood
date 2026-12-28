@@ -1,0 +1,1442 @@
+namespace sessions_blood
+
+pub const MAX_REVIEW_ENTRIES: u64 = 50
+pub const SIMILARITY_ASSERT: f64 = 0.7
+pub const SIMILARITY_FUZZY: f64 = 0.45
+pub const MIN_SIMILARITY_TOKENS: u64 = 3
+pub const MINE_MIN_TEXT_LEN: u64 = 25
+pub const MINE_MAX_TEXT_LEN: u64 = 240
+priv const SNAPSHOT_FILENAME: str = "memory-recurrence-snapshots.jsonl"
+
+// ——— Normalization, SHA-256 fingerprint, Jaccard ———
+
+pub fn ascii_lower(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let v = b.view_of()
+    let out = std.bytes.Bytes.with_capacity(v.len())
+    let i: u64 = 0
+    while i < v.len() {
+        let ch = v[i]
+        out.push_byte(if ch >= 'A' && ch <= 'Z' { ch + 32u8 } else { ch })
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+/// Normalize text identically to TS `normalizeText`: collapse any Unicode whitespace
+/// sequence into a single ASCII space and trim leading/trailing whitespace.
+pub fn normalize_memory_text(raw: str) -> str {
+    let out = ""
+    let in_ws = true
+    let has_any = false
+    for c in raw.chars() {
+        if std.text.is_whitespace(c) {
+            in_ws = true
+        } else {
+            if in_ws && has_any { out.push(" ") }
+            std.text.push_char(mut out, c)
+            in_ws = false
+            has_any = true
+        }
+    }
+    move out
+}
+
+/// Unicode-aware lowercase conversion using Blood's std.text.lower_char.
+pub fn unicode_lower(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        std.text.push_char(mut out, std.text.lower_char(c))
+    }
+    move out
+}
+
+pub fn fingerprint_text(raw: str) -> str {
+    let norm = unicode_lower(normalize_memory_text(raw))
+    let bytes = std.bytes.of_str(norm)
+    let digest = std.crypto.sha256(bytes.view_of())
+    let out = std.bytes.Bytes.with_capacity(71)
+    out.push_str("sha256:")
+    let i: u64 = 0
+    while i < 32 {
+        let b = digest[i]
+        out.push_byte(hex_nibble(b >> 4u8))
+        out.push_byte(hex_nibble(b & 0x0fu8))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn jaccard_sets(a: Set<str>, b: Set<str>) -> f64 {
+    if a.len() == 0 || b.len() == 0 { return 0.0 }
+    let hits: u64 = 0
+    for tok in a.items_view() {
+        if b.contains(tok) { hits += 1 }
+    }
+    let union_sz = a.len() + b.len() - hits
+    if union_sz == 0 { 0.0 } else { hits.to_f64() / union_sz.to_f64() }
+}
+
+priv fn collapse_home_path(path: str) -> str needs { std.sys.Env } {
+    let h = home_dir()
+    if !h.is_empty() && path.starts_with(h) {
+        return "~${path[h.len()..path.len()]}"
+    }
+    path.clone()
+}
+
+priv fn mtime_iso_date(path: str) -> Option<str> needs { Sqlite, std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    let iso = epoch_ms_to_iso(st.modified.ns / 1_000_000)
+    if iso.len() >= 10 { .Some(iso[0..10].clone()) } else { .None }
+}
+
+priv fn is_iso_day(s: str) -> bool {
+    if s.len() < 10 { return false }
+    let b = std.bytes.of_str(s)
+    let v = b.view_of()
+    v[4] == '-' && v[7] == '-' &&
+    v[0] >= '0' && v[0] <= '9' && v[1] >= '0' && v[1] <= '9' &&
+    v[2] >= '0' && v[2] <= '9' && v[3] >= '0' && v[3] <= '9' &&
+    v[5] >= '0' && v[5] <= '9' && v[6] >= '0' && v[6] <= '9' &&
+    v[8] >= '0' && v[8] <= '9' && v[9] >= '0' && v[9] <= '9'
+}
+
+priv fn opt_iso_day(s: str) -> Option<str> {
+    if is_iso_day(s) { .Some(s[0..10].clone()) } else { .None }
+}
+
+priv fn pi_hermes_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("SESSIONS_PI_HERMES_DIR") is .Some(d) && !d.is_empty() { return move d }
+    let parent = std.path.parent(pi_dir()) ?? std.path.join(home_dir(), ".pi/agent")
+    std.path.join(parent, "pi-hermes-memory")
+}
+
+priv fn claude_home_dir() -> str needs { std.sys.Env } {
+    std.path.parent(claude_dir()) ?? std.path.join(home_dir(), ".claude")
+}
+
+priv fn codex_home_dir() -> str needs { std.sys.Env } {
+    std.path.parent(codex_dir()) ?? std.path.join(home_dir(), ".codex")
+}
+
+pub fn project_slug(cwd: str) -> str {
+    cwd.replace("/", "-")
+}
+
+pub fn container_for_cwd(cwd: str) -> str needs { std.sys.Process } {
+    match resolve_repo(cwd) {
+        .Some(r) => {
+            let base = basename_of(r.git_common_dir)
+            if base == ".git" || base == ".bare" {
+                if (try std.path.parent(r.git_common_dir)) is .Ok(par) && !par.is_empty() {
+                    return move par
+                }
+            }
+            move r.container
+        }
+        .None => cwd.clone()
+    }
+}
+
+// ——— Shared output types ———
+
+@derive(std.Json, Eq, Show)
+pub struct MemoryScopeOut {
+    @std.Json(rename: "type")
+    pub kind: str
+    pub key: str
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct AgentStoreOut {
+    pub id: str
+    pub agent: str
+    pub path: str
+    pub entries: u64
+    pub durable: u64
+    pub last_updated: Option<str>
+    pub description: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GetMemorySourcesArgs {
+    pub cwd: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GetMemorySourcesPayload {
+    pub sources: Vec<AgentStoreOut>
+    pub count: u64
+}
+
+@derive(std.Json)
+pub struct ReviewAgentMemoriesArgs {
+    pub cwd: Option<str> = .None
+    pub agent: Option<str> = .None
+    pub topic: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ReviewedMemoryOut {
+    pub id: str
+    pub agent: str
+    pub store: str
+    pub scope: MemoryScopeOut
+    pub kind: str
+    pub durable: bool
+    pub text: str
+    @std.Json(omit_empty: true)
+    pub similar_to: Option<Vec<str>> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReviewWithheldOut {
+    pub count: u64
+    pub note: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReviewAgentMemoriesPayload {
+    pub memories: Vec<ReviewedMemoryOut>
+    pub count: u64
+    pub total: u64
+    pub truncated: bool
+    @std.Json(omit_empty: true)
+    pub withheld: Option<ReviewWithheldOut> = .None
+}
+
+pub struct AgentEntry {
+    pub store: str
+    pub agent: str
+    pub scope: MemoryScopeOut
+    pub kind: str
+    pub text: str
+    pub durable: bool
+    pub last_updated: Option<str>
+}
+
+// ——— Markdown statement & rule extractors ———
+
+priv fn strip_list_prefix(line: str) -> str {
+    let b = std.bytes.of_str(line)
+    let v = b.view_of()
+    let n = v.len()
+    if n >= 2 && (v[0] == '-' || v[0] == '*' || v[0] == '+') && (v[1] == ' ' || v[1] == '\t') {
+        return line[2..n].trim()
+    }
+    let i: u64 = 0
+    while i < n && v[i] >= '0' && v[i] <= '9' { i += 1 }
+    if i > 0 && i + 1 < n && v[i] == '.' && (v[i + 1] == ' ' || v[i + 1] == '\t') {
+        return line[(i + 2)..n].trim()
+    }
+    line.clone()
+}
+
+pub fn statements_in_markdown(md: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let in_fence = false
+    for raw in md.lines() {
+        let line = raw.trim()
+        if line.starts_with("```") {
+            in_fence = !in_fence
+            continue
+        }
+        if in_fence || line.is_empty() || line.starts_with("#") || line.starts_with("|") || line.starts_with("---") {
+            continue
+        }
+        let s = collapse_ws(strip_list_prefix(line))
+        if s.len() >= 20 { out.push(move s) }
+    }
+    move out
+}
+
+pub fn read_md_statements(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return []
+        std.Malformed { .. } => return []
+    }
+    statements_in_markdown(raw)
+}
+
+priv fn parse_codex_rule_line(line: str) -> Option<str> {
+    let t = line.trim()
+    if !t.starts_with("prefix_rule(pattern=[") { return .None }
+    let dec = if t.ends_with("decision=\"allow\")") {
+        "allow"
+    } else if t.ends_with("decision=\"deny\")") {
+        "deny"
+    } else {
+        return .None
+    }
+    let lb = t.find("[") catch { NotFound { .. } => return .None }
+    let rb = t.find_from("]", lb) catch { NotFound { .. } => return .None }
+    let inner = t[(lb + 1)..rb]
+    // Extract double-quoted tokens
+    let bytes = std.bytes.of_str(inner)
+    let v = bytes.view_of()
+    let toks: Vec<str> = []
+    let i: u64 = 0
+    while i < v.len() {
+        if v[i] == '"' {
+            i += 1
+            let buf = std.bytes.Bytes.new()
+            while i < v.len() && v[i] != '"' {
+                if v[i] == '\\' && i + 1 < v.len() { i += 1 }
+                buf.push_byte(v[i])
+                i += 1
+            }
+            let tok = buf.to_str() ?? ""
+            if !tok.is_empty() { toks.push(move tok) }
+            if i < v.len() { i += 1 }
+        } else {
+            i += 1
+        }
+    }
+    if toks.is_empty() { return .None }
+    .Some("codex $dec: ${std.text.join(toks, " ")}")
+}
+
+priv struct HermesSection {
+    text: str
+    last_updated: Option<str>
+}
+
+/// Strip a trailing `<!-- created=YYYY-MM-DD(, last=YYYY-MM-DD)? -->` comment from a
+/// Hermes markdown section and return `(body_without_comment, last_updated)`.
+priv fn strip_hermes_meta(body: str) -> (str, Option<str>) {
+    let trimmed = body.trim()
+    if !trimmed.ends_with("-->") { return (trimmed, .None) }
+    let open_idx: Option<u64> = .None
+    let pos: u64 = 0
+    while pos < trimmed.len() {
+        let found = trimmed.find_from("<!--", pos) catch { NotFound { .. } => break }
+        open_idx = .Some(found)
+        pos = found + 4
+    }
+    let .Some(oi) = open_idx else { return (trimmed, .None) }
+    let comment = trimmed[oi..trimmed.len()]
+    if !comment.contains("created=") { return (trimmed, .None) }
+    let created: Option<str> = .None
+    if (try comment.find("created=")) is .Ok(ci) {
+        let d_start = ci + 8
+        if d_start + 10 <= comment.len() {
+            let cand = comment[d_start..(d_start + 10)]
+            if is_iso_day(cand) { created = .Some(cand.clone()) }
+        }
+    }
+    let last_upd: Option<str> = .None
+    if (try comment.find("last=")) is .Ok(li) {
+        let d_start = li + 5
+        if d_start + 10 <= comment.len() {
+            let cand = comment[d_start..(d_start + 10)]
+            if is_iso_day(cand) { last_upd = .Some(cand.clone()) }
+        }
+    }
+    if created.is_none() { return (trimmed, .None) }
+    let lu: Option<str> = match last_upd { .Some(d) => .Some(move d), .None => move created }
+    (trimmed[0..oi].trim(), move lu)
+}
+
+/// Parse pi-hermes markdown stores: split ONLY on separator lines whose trimmed text
+/// is `§` (never inline `§`), strip trailing HTML date comments, and normalize text.
+pub fn parse_hermes_sections(raw: str) -> Vec<HermesSection> {
+    let out: Vec<HermesSection> = []
+    let cur = ""
+    for line in raw.lines() {
+        if line.trim() == "§" {
+            let (body, lu) = strip_hermes_meta(cur)
+            let text = normalize_memory_text(body)
+            if !text.is_empty() {
+                out.push(HermesSection { text: move text, last_updated: move lu })
+            }
+            cur = ""
+        } else {
+            if !cur.is_empty() { cur.push("\n") }
+            cur.push(line)
+        }
+    }
+    let (body, lu) = strip_hermes_meta(cur)
+    let text = normalize_memory_text(body)
+    if !text.is_empty() {
+        out.push(HermesSection { text: move text, last_updated: move lu })
+    }
+    move out
+}
+
+priv fn collect_pi_hermes(
+    mut stores: Vec<AgentStoreOut>,
+    mut entries: Vec<AgentEntry>,
+) needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let hdir = pi_hermes_dir()
+    let db_path = std.path.join(hdir, "sessions.db")
+    let used_db = false
+    if std.sys.Fs.exists(db_path) ?? false {
+        if (try Db.open_ro(db_path)) is .Ok(db) {
+            defer db.close()
+            if (try db.prepare("SELECT project, category, content, created, last_referenced FROM memories ORDER BY id")) is .Ok(st) {
+                defer st.finalize()
+                let count: u64 = 0
+                let newest: Option<str> = .None
+                while st.step() ?? false {
+                    let proj = st.col_str(0)
+                    let cat = st.col_str(1)
+                    let text = normalize_memory_text(st.col_str(2))
+                    if text.is_empty() { continue }
+                    let created = opt_iso_day(st.col_str(3))
+                    let last_ref = opt_iso_day(st.col_str(4))
+                    let lu: Option<str> = match last_ref {
+                        .Some(d) => .Some(move d)
+                        .None => created
+                    }
+                    if lu is .Some(d) {
+                        let better = match newest {
+                            .Some(prev) => d > prev
+                            .None => true
+                        }
+                        if better { newest = .Some(d.clone()) }
+                    }
+                    let kind = if cat == "correction" || cat == "preference" || cat == "convention" {
+                        "instruction"
+                    } else {
+                        "information"
+                    }
+                    let scope = if proj.is_empty() {
+                        MemoryScopeOut { kind: "workflow", key: "" }
+                    } else if proj.starts_with("/") {
+                        MemoryScopeOut { kind: "repo", key: container_for_cwd(proj) }
+                    } else {
+                        MemoryScopeOut { kind: "repo", key: "" }
+                    }
+                    entries.push(AgentEntry {
+                        store: "pi-hermes:db",
+                        agent: "pi",
+                        scope: move scope,
+                        kind: move kind,
+                        text: move text,
+                        durable: true,
+                        last_updated: lu,
+                    })
+                    count += 1
+                }
+                // A readable SQLite DB is authoritative even when empty (do not fall back
+                // to stale markdown files).
+                used_db = true
+                stores.push(AgentStoreOut {
+                    id: "pi-hermes:db",
+                    agent: "pi",
+                    path: collapse_home_path(db_path),
+                    entries: count,
+                    durable: count,
+                    last_updated: match newest { .Some(d) => .Some(move d), .None => mtime_iso_date(db_path) },
+                    description: "pi-hermes-memory structured SQLite store - categorized facts, preferences, and corrections across Pi sessions.",
+                })
+            }
+        }
+    }
+    if used_db { return }
+    let md_files: Vec<str> = ["MEMORY.md", "USER.md", "failures.md"]
+    for fname in md_files {
+        let p = std.path.join(hdir, fname)
+        if !(std.sys.Fs.exists(p) ?? false) { continue }
+        let raw = std.sys.Fs.read_text(p) catch {
+            std.sys.IoError { .. } => continue
+            std.Malformed { .. } => continue
+        }
+        let kind = if fname == "failures.md" { "instruction" } else { "information" }
+        let id = "pi-hermes:${fname}"
+        let sections = parse_hermes_sections(raw)
+        let count: u64 = 0
+        let newest: Option<str> = .None
+        for sec in sections {
+            if sec.last_updated is .Some(d) {
+                let better = match newest { .Some(prev) => d > prev, .None => true }
+                if better { newest = .Some(d.clone()) }
+            }
+            entries.push(AgentEntry {
+                store: id.clone(),
+                agent: "pi",
+                scope: MemoryScopeOut { kind: "workflow", key: "" },
+                kind: kind.clone(),
+                text: sec.text.clone(),
+                durable: true,
+                last_updated: sec.last_updated.clone(),
+            })
+            count += 1
+        }
+        if count > 0 {
+            stores.push(AgentStoreOut {
+                id: move id,
+                agent: "pi",
+                path: collapse_home_path(p),
+                entries: count,
+                durable: count,
+                last_updated: match newest { .Some(d) => .Some(move d), .None => mtime_iso_date(p) },
+                description: "pi-hermes-memory markdown store ($fname).",
+            })
+        }
+    }
+}
+
+priv fn collect_claude_file_store(
+    id: str,
+    path: str,
+    desc: str,
+    scope: MemoryScopeOut,
+    durable: bool,
+    mut stores: Vec<AgentStoreOut>,
+    mut entries: Vec<AgentEntry>,
+) needs { Sqlite, std.sys.Env, std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    let stmts = read_md_statements(path)
+    if stmts.is_empty() { return }
+    let lu = mtime_iso_date(path)
+    let count = stmts.len()
+    stores.push(AgentStoreOut {
+        id: id.clone(),
+        agent: "claude",
+        path: collapse_home_path(path),
+        entries: count,
+        durable: if durable { count } else { 0 },
+        last_updated: lu.clone(),
+        description: desc.clone(),
+    })
+    for s in stmts {
+        entries.push(AgentEntry {
+            store: id.clone(),
+            agent: "claude",
+            scope: MemoryScopeOut { kind: scope.kind.clone(), key: scope.key.clone() },
+            kind: "instruction",
+            text: s.clone(),
+            durable,
+            last_updated: lu.clone(),
+        })
+    }
+}
+
+priv fn collect_claude_stores(
+    cwd: str,
+    mut stores: Vec<AgentStoreOut>,
+    mut entries: Vec<AgentEntry>,
+) needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let ch = claude_home_dir()
+    let container = container_for_cwd(cwd)
+    let wf = MemoryScopeOut { kind: "workflow", key: "" }
+    let repo_sc = MemoryScopeOut { kind: "repo", key: container.clone() }
+
+    collect_claude_file_store(
+        "claude:global",
+        std.path.join(ch, "CLAUDE.md"),
+        "Claude Code's global instruction file, injected into every Claude session on this machine.",
+        wf,
+        true,
+        mut stores,
+        mut entries,
+    )
+    collect_claude_file_store(
+        "claude:repo-claude-md",
+        std.path.join(container, "CLAUDE.md"),
+        "This repo's CLAUDE.md - version-controlled project conventions Claude Code injects (and other agents read).",
+        repo_sc,
+        true,
+        mut stores,
+        mut entries,
+    )
+    collect_claude_file_store(
+        "claude:repo-agents-md",
+        std.path.join(container, "AGENTS.md"),
+        "This repo's AGENTS.md - the cross-agent convention file.",
+        repo_sc,
+        true,
+        mut stores,
+        mut entries,
+    )
+
+    let mem_dir = std.path.join(std.path.join(claude_dir(), project_slug(container)), "memory")
+    if (try std.sys.Fs.list(mem_dir)) is .Ok(dir_entries) {
+        let count: u64 = 0
+        let newest: Option<str> = .None
+        for de in dir_entries {
+            if !(de.kind is .File) || !de.name.ends_with(".md") || de.name == "MEMORY.md" { continue }
+            let p = std.path.join(mem_dir, de.name)
+            let lu = mtime_iso_date(p)
+            for s in read_md_statements(p) {
+                entries.push(AgentEntry {
+                    store: "claude:project-memory",
+                    agent: "claude",
+                    scope: MemoryScopeOut { kind: "repo", key: container.clone() },
+                    kind: "instruction",
+                    text: s.clone(),
+                    durable: true,
+                    last_updated: lu.clone(),
+                })
+                count += 1
+            }
+            if lu is .Some(d) {
+                let better = match newest { .Some(prev) => d > prev, .None => true }
+                if better { newest = .Some(d.clone()) }
+            }
+        }
+        if count > 0 {
+            stores.push(AgentStoreOut {
+                id: "claude:project-memory",
+                agent: "claude",
+                path: collapse_home_path(mem_dir),
+                entries: count,
+                durable: count,
+                last_updated: newest,
+                description: "Claude Code's per-project memory store - facts captured from past Claude sessions in this repo.",
+            })
+        }
+    }
+
+    let agent_mem_dir = std.path.join(ch, "agent-memory")
+    if (try std.sys.Fs.list(agent_mem_dir)) is .Ok(subdirs) {
+        let count: u64 = 0
+        let newest: Option<str> = .None
+        for sd in subdirs {
+            if !(sd.kind is .Dir) { continue }
+            let p = std.path.join(std.path.join(agent_mem_dir, sd.name), "MEMORY.md")
+            if !(std.sys.Fs.exists(p) ?? false) { continue }
+            let lu = mtime_iso_date(p)
+            for s in read_md_statements(p) {
+                entries.push(AgentEntry {
+                    store: "claude:agent-memory",
+                    agent: "claude",
+                    scope: MemoryScopeOut { kind: "workflow", key: "" },
+                    kind: "information",
+                    text: s.clone(),
+                    durable: false,
+                    last_updated: lu.clone(),
+                })
+                count += 1
+            }
+            if lu is .Some(d) {
+                let better = match newest { .Some(prev) => d > prev, .None => true }
+                if better { newest = .Some(d.clone()) }
+            }
+        }
+        if count > 0 {
+            stores.push(AgentStoreOut {
+                id: "claude:agent-memory",
+                agent: "claude",
+                path: collapse_home_path(agent_mem_dir),
+                entries: count,
+                durable: 0,
+                last_updated: newest,
+                description: "Claude Code's agent research memory - agent-written knowledge bases, not standing instructions.",
+            })
+        }
+    }
+}
+
+priv fn collect_codex_stores(
+    mut stores: Vec<AgentStoreOut>,
+    mut entries: Vec<AgentEntry>,
+) needs { Sqlite, std.sys.Env, std.sys.Fs } {
+    let ch = codex_home_dir()
+    let rules_dir = std.path.join(ch, "rules")
+    if (try std.sys.Fs.list(rules_dir)) is .Ok(files) {
+        for f in files {
+            if !(f.kind is .File) || !f.name.ends_with(".rules") { continue }
+            let p = std.path.join(rules_dir, f.name)
+            let raw = std.sys.Fs.read_text(p) catch {
+                std.sys.IoError { .. } => continue
+                std.Malformed { .. } => continue
+            }
+            let id = "codex:rules:${f.name}"
+            let lu = mtime_iso_date(p)
+            let count: u64 = 0
+            for line in raw.lines() {
+                if parse_codex_rule_line(line) is .Some(txt) {
+                    entries.push(AgentEntry {
+                        store: id.clone(),
+                        agent: "codex",
+                        scope: MemoryScopeOut { kind: "workflow", key: "" },
+                        kind: "information",
+                        text: move txt,
+                        durable: false,
+                        last_updated: lu.clone(),
+                    })
+                    count += 1
+                }
+            }
+            if count > 0 {
+                stores.push(AgentStoreOut {
+                    id: move id,
+                    agent: "codex",
+                    path: collapse_home_path(p),
+                    entries: count,
+                    durable: 0,
+                    last_updated: lu,
+                    description: "Codex command permissions (${f.name}) - allow/deny decisions recorded from past approvals.",
+                })
+            }
+        }
+    }
+
+    let goals_db = std.path.join(ch, "goals_1.sqlite")
+    if std.sys.Fs.exists(goals_db) ?? false {
+        let count: u64 = 0
+        if (try Db.open_ro(goals_db)) is .Ok(db) {
+            defer db.close()
+            if (try db.prepare("SELECT COUNT(*) FROM thread_goals")) is .Ok(st) {
+                defer st.finalize()
+                if st.step() ?? false {
+                    let n = st.col_i64(0)
+                    if n > 0 { count = n.to_u64() }
+                }
+            }
+        }
+        stores.push(AgentStoreOut {
+            id: "codex:goals",
+            agent: "codex",
+            path: collapse_home_path(goals_db),
+            entries: count,
+            durable: 0,
+            last_updated: mtime_iso_date(goals_db),
+            description: "Codex's thread objectives - ephemeral per-thread goals, not durable memory.",
+        })
+    }
+}
+
+pub fn collect_agent_memory(cwd: str) -> (Vec<AgentStoreOut>, Vec<AgentEntry>) needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let stores: Vec<AgentStoreOut> = []
+    let entries: Vec<AgentEntry> = []
+    collect_pi_hermes(mut stores, mut entries)
+    collect_claude_stores(cwd, mut stores, mut entries)
+    collect_codex_stores(mut stores, mut entries)
+    (move stores, move entries)
+}
+
+pub fn run_get_memory_sources(args: GetMemorySourcesArgs, default_cwd: str) -> (GetMemorySourcesPayload, Option<str>) needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cwd = match args.cwd {
+        .Some(c) if !c.is_empty() => c.clone()
+        _ => default_cwd.clone()
+    }
+    let (stores, _) = collect_agent_memory(cwd)
+    let count = stores.len()
+    let payload = GetMemorySourcesPayload { sources: move stores, count }
+    let sent: Option<str> = if count == 0 { .Some("No agent memory stores found for this repo.") } else { .None }
+    (move payload, move sent)
+}
+
+priv struct StoredMemShort {
+    id: str
+    tokens: Set<str>
+}
+
+priv fn load_stored_active_and_candidate(db_path: str) -> Vec<StoredMemShort> needs { Sqlite, std.sys.Fs } {
+    if !(std.sys.Fs.exists(db_path) ?? false) { return [] }
+    let db = Db.open_ro(db_path) catch { SqlError { .. } => return [] }
+    defer db.close()
+    let st = db.prepare(
+        "SELECT id, text FROM memory WHERE state IN ('approved', 'candidate') ORDER BY id",
+    ) catch { SqlError { .. } => return [] }
+    defer st.finalize()
+    let out: Vec<StoredMemShort> = []
+    while st.step() ?? false {
+        let id = st.col_str(0)
+        let txt = st.col_str(1)
+        out.push(StoredMemShort { id: move id, tokens: tokenize_topic(txt) })
+    }
+    move out
+}
+
+pub fn run_review_agent_memories(args: ReviewAgentMemoriesArgs, default_cwd: str) -> (ReviewAgentMemoriesPayload, Option<str>) needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cwd = match args.cwd {
+        .Some(c) if !c.is_empty() => c.clone()
+        _ => default_cwd.clone()
+    }
+    let (_, all_entries) = collect_agent_memory(cwd)
+    let agent_filter = (args.agent ?? "").clone()
+    let topic = (args.topic ?? "").trim()
+
+    let clean: Vec<AgentEntry> = []
+    let flagged_count: u64 = 0
+    for e in all_entries {
+        if !agent_filter.is_empty() && e.agent != agent_filter { continue }
+        if !is_scan_clean(e.text) {
+            flagged_count += 1
+            continue
+        }
+        if !topic.is_empty() && match_topic(e.text, topic) < TOPIC_THRESHOLD { continue }
+        clean.push(AgentEntry {
+            store: e.store.clone(),
+            agent: e.agent.clone(),
+            scope: MemoryScopeOut { kind: e.scope.kind.clone(), key: e.scope.key.clone() },
+            kind: e.kind.clone(),
+            text: e.text.clone(),
+            durable: e.durable,
+            last_updated: e.last_updated.clone(),
+        })
+    }
+
+    let stored = load_stored_active_and_candidate(memory_db_path())
+    let total = clean.len()
+    let memories: Vec<ReviewedMemoryOut> = []
+    let i: u64 = 0
+    while i < total && memories.len() < MAX_REVIEW_ENTRIES {
+        let e = clean[i]
+        let id = fingerprint_text(e.text)
+        let e_toks = tokenize_topic(e.text)
+        let sim_ids: Vec<str> = []
+        let sim_seen: Set<str> = Set.new()
+        for s in stored {
+            let exact = s.id == id
+            let fuzzy = !exact && e_toks.len() >= MIN_SIMILARITY_TOKENS && s.tokens.len() >= MIN_SIMILARITY_TOKENS && jaccard_sets(e_toks, s.tokens) >= SIMILARITY_FUZZY
+            if (exact || fuzzy) && sim_seen.insert(s.id.clone()) {
+                sim_ids.push(s.id.clone())
+            }
+        }
+        sim_ids.sort()
+        let sim_opt: Option<Vec<str>> = if sim_ids.is_empty() { .None } else { .Some(move sim_ids) }
+        memories.push(ReviewedMemoryOut {
+            id: move id,
+            agent: e.agent.clone(),
+            store: e.store.clone(),
+            scope: MemoryScopeOut { kind: e.scope.kind.clone(), key: e.scope.key.clone() },
+            kind: e.kind.clone(),
+            durable: e.durable,
+            text: e.text.clone(),
+            similar_to: sim_opt,
+        })
+        i += 1
+    }
+
+    let withheld: Option<ReviewWithheldOut> = if flagged_count > 0 {
+        .Some(ReviewWithheldOut {
+            count: flagged_count,
+            note: "These agent-store entries were withheld: their text matches secret or prompt-injection patterns. They are not in the sessions store - tell the user, and review the source store directly before importing anything from it.",
+        })
+    } else {
+        .None
+    }
+    let count = memories.len()
+    let payload = ReviewAgentMemoriesPayload {
+        memories: move memories,
+        count,
+        total,
+        truncated: total > count,
+        withheld,
+    }
+    let sent: Option<str> = if count == 0 {
+        if !topic.is_empty() {
+            .Some("No agent memory matched this topic. Call again without `topic` to see everything stored.")
+        } else {
+            .Some("No agent memories found for this repo.")
+        }
+    } else {
+        .None
+    }
+    (move payload, move sent)
+}
+
+// ——— get_memory_recurrence (src/memory/report.ts + recurrence.ts) ———
+
+@derive(std.Json)
+pub struct GetMemoryRecurrenceArgs {
+    pub repo: Option<str> = .None
+    pub all: Option<bool> = .None
+    pub since: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct MemoryEvidenceOut {
+    pub distinct_phrasings: u64
+    pub sessions: Vec<str>
+    pub first_seen: str
+    pub last_seen: str
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct MemoryRecordOut {
+    pub v: i64
+    pub id: str
+    pub text: str
+    pub kind: str
+    pub scope: MemoryScopeOut
+    pub author: str
+    pub evidence: MemoryEvidenceOut
+    pub state: str
+    pub snoozed_until: Option<str>
+    pub always_on: bool
+    pub merged_into: Option<str>
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct RecurrenceMatchOut {
+    pub memory: MemoryRecordOut
+    pub cluster: MemoryRecordOut
+    pub similarity: f64
+    pub sessions: Vec<str>
+    pub latest_date: str
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct RecurrenceRepeatOut {
+    pub cluster: MemoryRecordOut
+    pub sessions: Vec<str>
+    pub first_date: str
+    pub latest_date: str
+    @std.Json(omit_empty: true)
+    pub candidate_id: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RecurrenceTrendOut {
+    pub id: str
+    pub violations: u64
+    pub previous: Option<u64>
+    pub delta: Option<i64>
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct GetMemoryRecurrencePayload {
+    pub generated_at: str
+    pub last_mined_at: Option<str>
+    pub violations: Vec<RecurrenceMatchOut>
+    pub repeats: Vec<RecurrenceRepeatOut>
+    pub fuzzy: Vec<RecurrenceMatchOut>
+    pub trend: Vec<RecurrenceTrendOut>
+    @std.Json(omit_empty: true)
+    pub trend_since: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub trend_note: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct SnapshotLine {
+    pub v: i64 = 0
+    pub date: str = ""
+    pub scope: str = ""
+    pub counts: Map<str, u64> = Map.new()
+}
+
+pub fn clone_mem_record(r: MemoryRecordOut) -> MemoryRecordOut {
+    MemoryRecordOut {
+        v: r.v,
+        id: r.id.clone(),
+        text: r.text.clone(),
+        kind: r.kind.clone(),
+        scope: MemoryScopeOut { kind: r.scope.kind.clone(), key: r.scope.key.clone() },
+        author: r.author.clone(),
+        evidence: MemoryEvidenceOut {
+            distinct_phrasings: r.evidence.distinct_phrasings,
+            sessions: r.evidence.sessions.clone(),
+            first_seen: r.evidence.first_seen.clone(),
+            last_seen: r.evidence.last_seen.clone(),
+        },
+        state: r.state.clone(),
+        snoozed_until: r.snoozed_until.clone(),
+        always_on: r.always_on,
+        merged_into: r.merged_into.clone(),
+    }
+}
+
+priv fn parse_evidence_json(raw: str) -> MemoryEvidenceOut {
+    std.json.decode<MemoryEvidenceOut>(raw) catch {
+        std.json.Bad { .. } => MemoryEvidenceOut {
+            distinct_phrasings: 1,
+            sessions: [],
+            first_seen: "",
+            last_seen: "",
+        }
+    }
+}
+
+pub fn load_all_memory_records(db_path: str) -> (Vec<MemoryRecordOut>, Option<str>) needs { Sqlite } {
+    let db = Db.open_ro(db_path) catch { SqlError { .. } => return ([], .None) }
+    defer db.close()
+    let (has_ao, has_mi) = memory_table_columns(db)
+    let ao_expr = if has_ao { "COALESCE(always_on, 0)" } else { "0" }
+    let mi_expr = if has_mi { "merged_into" } else { "NULL" }
+    let sql = "SELECT id, v, text, kind, scope_type, scope_key, author, evidence, state, snoozed_until, $ao_expr, $mi_expr FROM memory ORDER BY id"
+    let out: Vec<MemoryRecordOut> = []
+    if (try db.prepare(sql)) is .Ok(st) {
+        defer st.finalize()
+        while st.step() ?? false {
+            out.push(MemoryRecordOut {
+                id: st.col_str(0),
+                v: st.col_i64(1),
+                text: st.col_str(2),
+                kind: st.col_str(3),
+                scope: MemoryScopeOut { kind: st.col_str(4), key: st.col_str(5) },
+                author: st.col_str(6),
+                evidence: parse_evidence_json(st.col_str(7)),
+                state: st.col_str(8),
+                snoozed_until: st.col_opt_str(9),
+                always_on: st.col_i64(10) == 1,
+                merged_into: st.col_opt_str(11),
+            })
+        }
+    }
+    let last_mined: Option<str> = .None
+    if (try db.prepare("SELECT MAX(mined_at) FROM mine_watermark")) is .Ok(st2) {
+        defer st2.finalize()
+        if st2.step() ?? false {
+            last_mined = st2.col_opt_str(0)
+        }
+    }
+    (move out, move last_mined)
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn starts_with_word(lo: str, word: str) -> bool {
+    if !lo.starts_with(word) { return false }
+    if lo.len() == word.len() { return true }
+    let b = std.bytes.of_str(lo)
+    !is_word_byte(b[word.len()])
+}
+
+/// Matches TS `readsAsQuestion` (`src/memory/mine.ts:123-128`): trailing `?` or
+/// interrogative / output-request openers.
+pub fn is_question_text(norm: str) -> bool {
+    let t = norm.trim()
+    if t.ends_with("?") { return true }
+    let lo = ascii_lower(t)
+    starts_with_word(lo, "walk me through") ||
+    starts_with_word(lo, "why") || starts_with_word(lo, "should") ||
+    starts_with_word(lo, "shall") || starts_with_word(lo, "would") ||
+    starts_with_word(lo, "could") || starts_with_word(lo, "can") ||
+    starts_with_word(lo, "do") || starts_with_word(lo, "does") ||
+    starts_with_word(lo, "did") || starts_with_word(lo, "is") ||
+    starts_with_word(lo, "are") || starts_with_word(lo, "was") ||
+    starts_with_word(lo, "were") || starts_with_word(lo, "describe") ||
+    starts_with_word(lo, "explain")
+}
+
+priv struct MinedClusterAcc {
+    text: str
+    sessions: Vec<str>
+    sess_seen: Set<str>
+    containers: Map<str, u64>
+    dates_seen: Set<str>
+    first_seen: str
+    last_seen: str
+}
+
+/// Enumerate all worktree roots for a repo path via `git worktree list --porcelain`
+/// plus its canonical container so sibling worktrees are included in repo-scoped mining.
+pub fn worktree_roots_for_repo(repo_path: str) -> (str, Vec<str>) needs { std.sys.Fs, std.sys.Process } {
+    let mc = main_checkout_of(repo_path)
+    let container = if !mc.is_empty() { move mc } else { trim_trailing_slashes(repo_path) }
+    let seen: Set<str> = Set.new()
+    let roots: Vec<str> = []
+    if !container.is_empty() && seen.insert(container.clone()) {
+        roots.push(container.clone())
+    }
+    let clean_in = trim_trailing_slashes(repo_path)
+    if !clean_in.is_empty() && seen.insert(clean_in.clone()) {
+        roots.push(clean_in.clone())
+    }
+    if run_git(repo_path, ["worktree", "list", "--porcelain"]) is .Some(out) {
+        for line in out.lines() {
+            if line.starts_with("worktree ") {
+                let wt = trim_trailing_slashes(line[9..line.len()].trim())
+                if !wt.is_empty() && seen.insert(wt.clone()) {
+                    roots.push(move wt)
+                }
+            }
+        }
+    }
+    (move container, move roots)
+}
+
+priv fn memo_container_for(cwd: str, fallback_repo: str, mut memo: Map<str, str>) -> str needs { std.sys.Fs } {
+    if memo.lookup(cwd) is .Some(hit) { return move hit }
+    let mc = git_repo_root_of(cwd)
+    let resolved = if !mc.is_empty() {
+        move mc
+    } else if !fallback_repo.is_empty() {
+        trim_trailing_slashes(fallback_repo)
+    } else {
+        trim_trailing_slashes(cwd)
+    }
+    memo.insert(cwd.clone(), resolved.clone())
+    move resolved
+}
+
+priv fn build_roots_scope_sql(roots: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for _ in roots {
+        parts.push("s.cwd = ? OR s.cwd LIKE ? || '/%' ESCAPE '\\' OR s.repo = ? OR s.repo LIKE ? || '/%' ESCAPE '\\'")
+    }
+    "(${std.text.join(parts, " OR ")})"
+}
+
+priv fn bind_roots_scope(st: Stmt, roots: Vec<str>, start_idx: i32) -> i32 needs { Sqlite } fails { SqlError } {
+    let idx = start_idx
+    for r in roots {
+        let clean = trim_trailing_slashes(r)
+        let esc = escape_like(clean)
+        st.bind_text(idx, clean)?
+        st.bind_text(idx + 1, esc)?
+        st.bind_text(idx + 2, clean)?
+        st.bind_text(idx + 3, esc)?
+        idx += 4
+    }
+    idx
+}
+
+priv fn collect_mined_row(
+    fp: str,
+    raw_text: str,
+    r_cwd: str,
+    r_repo: str,
+    day: str,
+    target_container: Option<str>,
+    mut container_memo: Map<str, str>,
+    mut accs: Map<str, MinedClusterAcc>,
+    mut keys: Vec<str>,
+) needs { std.sys.Fs } {
+    if !is_iso_day(day) { return }
+    let container = memo_container_for(r_cwd, r_repo, mut container_memo)
+    if target_container is .Some(tc) && container != tc { return }
+    let norm = normalize_memory_text(raw_text)
+    if norm.len() < MINE_MIN_TEXT_LEN || norm.len() > MINE_MAX_TEXT_LEN { return }
+    if is_question_text(norm) || !is_scan_clean(norm) { return }
+    let fid = fingerprint_text(norm)
+    if accs.remove(fid) is .Some(a) {
+        if a.sess_seen.insert(fp.clone()) {
+            a.sessions.push(fp.clone())
+            let prev_c = a.containers.lookup(container) ?? 0u64
+            a.containers.insert(move container, prev_c + 1)
+        }
+        let _ = a.dates_seen.insert(day.clone())
+        if day < a.first_seen { a.first_seen = day.clone() }
+        if day > a.last_seen { a.last_seen = day.clone() }
+        accs.insert(move fid, move a)
+    } else {
+        let ss: Set<str> = Set.new()
+        let _ = ss.insert(fp.clone())
+        let ds: Set<str> = Set.new()
+        let _ = ds.insert(day.clone())
+        let cm: Map<str, u64> = Map.new()
+        cm.insert(move container, 1u64)
+        keys.push(fid.clone())
+        accs.insert(move fid, MinedClusterAcc {
+            text: move norm,
+            sessions: [fp.clone()],
+            sess_seen: move ss,
+            containers: move cm,
+            dates_seen: move ds,
+            first_seen: day.clone(),
+            last_seen: day.clone(),
+        })
+    }
+}
+
+priv fn derive_cluster_scope(containers: Map<str, u64>) -> MemoryScopeOut {
+    let ks = containers.keys_view()
+    if ks.len() >= 2 {
+        return MemoryScopeOut { kind: "workflow", key: "" }
+    }
+    if ks.len() == 1 {
+        return MemoryScopeOut { kind: "repo", key: ks[0].clone() }
+    }
+    MemoryScopeOut { kind: "workflow", key: "" }
+}
+
+pub fn mine_corrective_clusters(
+    index_db: Db,
+    repo_scope: Option<str>,
+) -> Vec<MemoryRecordOut> needs { Sqlite, std.sys.Fs, std.sys.Process } fails { SqlError } {
+    let fts_match = "always OR never OR instead OR remember OR dont OR \"don t\" OR stop OR wrong OR again OR told OR said OR revert OR undo"
+    let interruption_match = "no OR wait OR wrong OR stop"
+
+    let target_container: Option<str> = .None
+    let scope_roots: Vec<str> = []
+    if repo_scope is .Some(r) {
+        let (tc, roots) = worktree_roots_for_repo(r)
+        target_container = .Some(move tc)
+        scope_roots = move roots
+    }
+
+    let accs: Map<str, MinedClusterAcc> = Map.new()
+    let keys: Vec<str> = []
+    let container_memo: Map<str, str> = Map.new()
+
+    // Pass 1: corrective terms on any genuine user turn.
+    let sql1 = if !scope_roots.is_empty() {
+        let sc = build_roots_scope_sql(scope_roots)
+        "SELECT m.file_path, m.text, s.cwd, s.repo, s.date FROM message_fts m JOIN sessions s ON s.file_path = m.file_path WHERE m.role = 'user' AND m.msg_index >= 0 AND length(m.text) BETWEEN 25 AND 400 AND $sc AND message_fts MATCH ?"
+    } else {
+        "SELECT m.file_path, m.text, s.cwd, s.repo, s.date FROM message_fts m JOIN sessions s ON s.file_path = m.file_path WHERE m.role = 'user' AND m.msg_index >= 0 AND length(m.text) BETWEEN 25 AND 400 AND message_fts MATCH ?"
+    }
+    {
+        let st = index_db.prepare(sql1)?
+        defer st.finalize()
+        let next_i = if !scope_roots.is_empty() { bind_roots_scope(st, scope_roots, 1i32)? } else { 1i32 }
+        st.bind_text(next_i, fts_match)?
+        while st.step()? {
+            collect_mined_row(
+                st.col_str(0), st.col_str(1), st.col_str(2), st.col_str(3), st.col_str(4),
+                target_container, mut container_memo, mut accs, mut keys,
+            )
+        }
+    }
+
+    // Pass 2: interruption pass (consecutive user turns with relaxed terms).
+    let sql2 = if !scope_roots.is_empty() {
+        let sc = build_roots_scope_sql(scope_roots)
+        "SELECT b.file_path, b.text, s.cwd, s.repo, s.date FROM message_fts b JOIN message_fts a ON a.rowid = b.rowid - 1 AND a.file_path = b.file_path AND a.msg_index = b.msg_index - 1 JOIN sessions s ON s.file_path = b.file_path WHERE a.role = 'user' AND b.role = 'user' AND a.msg_index >= 0 AND b.msg_index >= 0 AND length(b.text) BETWEEN 25 AND 400 AND $sc AND b.text MATCH ?"
+    } else {
+        "SELECT b.file_path, b.text, s.cwd, s.repo, s.date FROM message_fts b JOIN message_fts a ON a.rowid = b.rowid - 1 AND a.file_path = b.file_path AND a.msg_index = b.msg_index - 1 JOIN sessions s ON s.file_path = b.file_path WHERE a.role = 'user' AND b.role = 'user' AND a.msg_index >= 0 AND b.msg_index >= 0 AND length(b.text) BETWEEN 25 AND 400 AND b.text MATCH ?"
+    }
+    {
+        let st2 = index_db.prepare(sql2)?
+        defer st2.finalize()
+        let next_i = if !scope_roots.is_empty() { bind_roots_scope(st2, scope_roots, 1i32)? } else { 1i32 }
+        st2.bind_text(next_i, interruption_match)?
+        while st2.step()? {
+            collect_mined_row(
+                st2.col_str(0), st2.col_str(1), st2.col_str(2), st2.col_str(3), st2.col_str(4),
+                target_container, mut container_memo, mut accs, mut keys,
+            )
+        }
+    }
+
+    let out: Vec<MemoryRecordOut> = []
+    for k in keys {
+        if accs.remove(k) is .Some(a) {
+            let id = fingerprint_text(a.text)
+            let scope = derive_cluster_scope(a.containers)
+            a.sessions.sort()
+            out.push(MemoryRecordOut {
+                v: 1,
+                id: move id,
+                text: move a.text,
+                kind: "instruction",
+                scope: move scope,
+                author: "unknown",
+                evidence: MemoryEvidenceOut {
+                    distinct_phrasings: 1,
+                    sessions: move a.sessions,
+                    first_seen: move a.first_seen,
+                    last_seen: move a.last_seen,
+                },
+                state: "candidate",
+                snoozed_until: .None,
+                always_on: false,
+                merged_into: .None,
+            })
+        }
+    }
+    move out
+}
+
+priv fn read_last_snapshot(dir: str) -> Option<SnapshotLine> needs { std.sys.Fs } {
+    let p = std.path.join(dir, SNAPSHOT_FILENAME)
+    let raw = std.sys.Fs.read_text(p) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let last: Option<SnapshotLine> = .None
+    for line in raw.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        if (try std.json.decode<SnapshotLine>(t)) is .Ok(sn) && sn.v == 1 {
+            last = .Some(move sn)
+        }
+    }
+    move last
+}
+
+pub fn run_get_memory_recurrence(
+    index_db: Db,
+    args: GetMemoryRecurrenceArgs,
+    default_cwd: str,
+) -> (GetMemoryRecurrencePayload, Option<str>) needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process } fails { SqlError } {
+    let today = today_iso_date()
+    let mem_path = memory_db_path()
+    if !(std.sys.Fs.exists(mem_path) ?? false) {
+        let empty = GetMemoryRecurrencePayload {
+            generated_at: move today,
+            last_mined_at: .None,
+            violations: [],
+            repeats: [],
+            fuzzy: [],
+            trend: [],
+        }
+        return (move empty, .Some("No memory store - run `sessions memory mine` first."))
+    }
+
+    let use_all = args.all ?? false
+    let repo_scope: Option<str> = if use_all {
+        .None
+    } else if args.repo is .Some(r) && !r.is_empty() {
+        .Some(container_for_cwd(r))
+    } else if resolve_repo(default_cwd) is .Some(ri) {
+        .Some(move ri.container)
+    } else {
+        .None
+    }
+    let scope_lbl = match repo_scope {
+        .Some(r) => r.clone()
+        .None => "all"
+    }
+
+    let (stored, last_mined) = load_all_memory_records(mem_path)
+    let suppressed_ids: Set<str> = Set.new()
+    let approved: Vec<MemoryRecordOut> = []
+    let candidates: Vec<MemoryRecordOut> = []
+    let snoozed_by_id: Map<str, MemoryRecordOut> = Map.new()
+    for m in stored {
+        if m.state == "rejected" || m.state == "merged" {
+            let _ = suppressed_ids.insert(m.id.clone())
+        } else if m.state == "snoozed" {
+            snoozed_by_id.insert(m.id.clone(), clone_mem_record(m))
+        } else if m.state == "approved" {
+            if is_scan_clean(m.text) {
+                approved.push(clone_mem_record(m))
+            }
+        } else if m.state == "candidate" {
+            candidates.push(clone_mem_record(m))
+        }
+    }
+
+    let clusters = mine_corrective_clusters(index_db, repo_scope)?
+    let violations: Vec<RecurrenceMatchOut> = []
+    let fuzzy: Vec<RecurrenceMatchOut> = []
+    let repeats: Vec<RecurrenceRepeatOut> = []
+
+    for cl in clusters {
+        if args.since is .Some(sday) && !sday.is_empty() && cl.evidence.last_seen < sday { continue }
+        if suppressed_ids.contains(cl.id) { continue }
+        if snoozed_by_id.lookup(cl.id) is .Some(sm) {
+            let resurface = match sm.snoozed_until {
+                .Some(until) => today >= until && cl.evidence.distinct_phrasings > sm.evidence.distinct_phrasings
+                .None => false
+            }
+            if !resurface { continue }
+        }
+        let cl_toks = tokenize_topic(cl.text)
+        let best_score: f64 = 0.0
+        let best_idx: Option<u64> = .None
+        let ai: u64 = 0
+        while ai < approved.len() {
+            let am = approved[ai]
+            let score = if am.id == cl.id {
+                1.0
+            } else {
+                let am_toks = tokenize_topic(am.text)
+                if cl_toks.len() >= MIN_SIMILARITY_TOKENS && am_toks.len() >= MIN_SIMILARITY_TOKENS {
+                    jaccard_sets(cl_toks, am_toks)
+                } else {
+                    0.0
+                }
+            }
+            if score > best_score {
+                best_score = score
+                best_idx = .Some(ai)
+            }
+            ai += 1
+        }
+
+        if best_idx is .Some(bi) && best_score >= SIMILARITY_ASSERT {
+            let am = approved[bi]
+            if cl.evidence.last_seen > am.evidence.last_seen {
+                violations.push(RecurrenceMatchOut {
+                    memory: clone_mem_record(am),
+                    cluster: clone_mem_record(cl),
+                    similarity: best_score,
+                    sessions: cl.evidence.sessions.clone(),
+                    latest_date: cl.evidence.last_seen.clone(),
+                })
+            }
+        } else if best_idx is .Some(bi) && best_score >= SIMILARITY_FUZZY {
+            let am = approved[bi]
+            fuzzy.push(RecurrenceMatchOut {
+                memory: clone_mem_record(am),
+                cluster: clone_mem_record(cl),
+                similarity: best_score,
+                sessions: cl.evidence.sessions.clone(),
+                latest_date: cl.evidence.last_seen.clone(),
+            })
+        } else if cl.evidence.sessions.len() >= 2 && cl.evidence.first_seen != cl.evidence.last_seen {
+            let cand_id: Option<str> = .None
+            for cm in candidates {
+                let cscore = if cm.id == cl.id {
+                    1.0
+                } else {
+                    let cm_toks = tokenize_topic(cm.text)
+                    if cl_toks.len() >= MIN_SIMILARITY_TOKENS && cm_toks.len() >= MIN_SIMILARITY_TOKENS {
+                        jaccard_sets(cl_toks, cm_toks)
+                    } else {
+                        0.0
+                    }
+                }
+                if cscore >= SIMILARITY_ASSERT {
+                    cand_id = .Some(cm.id.clone())
+                    break
+                }
+            }
+            repeats.push(RecurrenceRepeatOut {
+                cluster: clone_mem_record(cl),
+                sessions: cl.evidence.sessions.clone(),
+                first_date: cl.evidence.first_seen.clone(),
+                latest_date: cl.evidence.last_seen.clone(),
+                candidate_id: cand_id,
+            })
+        }
+    }
+
+    let prev_snap = read_last_snapshot(data_dir())
+    let trend: Vec<RecurrenceTrendOut> = []
+    for v in violations {
+        let cur = v.sessions.len()
+        let prev_opt: Option<u64> = match prev_snap {
+            .Some(ps) => ps.counts.lookup(v.memory.id)
+            .None => .None
+        }
+        let delta_opt: Option<i64> = match prev_opt {
+            .Some(pv) => .Some(cur.to_i64() - pv.to_i64())
+            .None => .None
+        }
+        trend.push(RecurrenceTrendOut {
+            id: v.memory.id.clone(),
+            violations: cur,
+            previous: prev_opt,
+            delta: delta_opt,
+        })
+    }
+
+    let trend_since: Option<str> = .None
+    let trend_note: Option<str> = .None
+    match prev_snap {
+        .None => { trend_note = .Some("first snapshot - no previous run") }
+        .Some(ps) => {
+            trend_since = .Some(ps.date.clone())
+            if ps.scope != scope_lbl {
+                trend_note = .Some("scopes differ between snapshots (${ps.scope} -> $scope_lbl) - deltas compare different populations")
+            }
+        }
+    }
+
+    let payload = GetMemoryRecurrencePayload {
+        generated_at: move today,
+        last_mined_at: last_mined,
+        violations: move violations,
+        repeats: move repeats,
+        fuzzy: move fuzzy,
+        trend: move trend,
+        trend_since,
+        trend_note,
+    }
+    (move payload, .None)
+}

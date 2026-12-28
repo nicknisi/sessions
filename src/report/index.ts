@@ -6,9 +6,10 @@ import { gatherEvents, defaultRoots, type ReportRoots } from './extract.ts';
 import { aggregate } from './aggregate.ts';
 import { renderHtml } from './html.ts';
 import { renderText } from './text.ts';
+import { renderReportTerminalCard } from './terminal.ts';
 import { computeFacets, computeBurn } from './facets.ts';
 import { lookupIntents } from './session-intent.ts';
-import { toUsageReport } from './schema.ts';
+import { toUsageReport, type UsageReport } from './schema.ts';
 import { drainPricingWarnings, resetPricingWarnings, mergeRuntimePricing } from './pricing.ts';
 import { loadRuntimePricing } from './pricing-cache.ts';
 import { resolvePeriod, periodRunsTo, type PeriodPreset } from './period.ts';
@@ -16,7 +17,7 @@ import { resolveProject } from './project.ts';
 import { localDate } from './parsers/util.ts';
 import { writeStdoutFully } from '../stdout.ts';
 
-export type ReportFormat = 'json' | 'html' | 'both' | 'text';
+export type ReportFormat = 'json' | 'html' | 'both' | 'text' | 'card';
 
 export interface ReportOptions {
   format: ReportFormat;
@@ -37,12 +38,14 @@ export interface ReportOptions {
   refreshPricing?: boolean;
   /** Bypass the incremental parse cache and read every transcript. */
   noCache?: boolean;
+  noOpen?: boolean;
 }
 
 export interface ReportResult {
   jsonPath?: string;
   htmlPath?: string;
   json: string;
+  report: UsageReport;
 }
 
 interface ToolIdByName {
@@ -67,7 +70,8 @@ export function parseReportArgs(argv: string[]): ReportOptions {
     switch (a) {
       case '--format': {
         const v = argv[++i];
-        if (v !== 'json' && v !== 'html' && v !== 'both' && v !== 'text') die('--format must be json|html|both|text');
+        if (v !== 'json' && v !== 'html' && v !== 'both' && v !== 'text' && v !== 'card')
+          die('--format must be json|html|both|text|card');
         opts.format = v;
         break;
       }
@@ -103,6 +107,9 @@ export function parseReportArgs(argv: string[]): ReportOptions {
         break;
       case '--no-cache':
         opts.noCache = true;
+        break;
+      case '--no-open':
+        opts.noOpen = true;
         break;
       case '--tool': {
         const v = argv[++i] ?? '';
@@ -249,12 +256,15 @@ export async function runReport(opts: ReportOptions): Promise<ReportResult> {
     }
   }
   const json = JSON.stringify(report, null, 2);
-  const result: ReportResult = { json };
+  const result: ReportResult = { json, report };
 
-  // `text` goes straight to stdout and writes nothing to disk — it's the quick
-  // "what did today cost" answer, not an artifact.
+  // `text` and `card` go straight to stdout and write nothing to disk.
   if (opts.format === 'text') {
     await writeStdoutFully(renderText(report));
+    return result;
+  }
+  if (opts.format === 'card') {
+    await writeStdoutFully(renderReportTerminalCard(report, Boolean(process.stdout.isTTY) && !process.env['NO_COLOR']));
     return result;
   }
 

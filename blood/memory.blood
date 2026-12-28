@@ -1,0 +1,610 @@
+namespace sessions_blood
+
+pub const TOPIC_THRESHOLD: f64 = 0.15
+pub const ALWAYS_ON_MAX_ENTRIES: u64 = 20
+pub const ALWAYS_ON_MAX_CHARS: u64 = 2000
+priv const MIN_STEM_LENGTH: u64 = 3
+
+@derive(std.Json)
+pub struct GetMemoryArgs {
+    pub cwd: Option<str> = .None
+    pub topic: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MemoryEntryOut {
+    pub text: str
+    pub kind: str
+    pub scope: str
+}
+
+@derive(std.Json)
+priv struct GroupsConfigFile {
+    groups: Map<str, std.json.Value>
+}
+
+pub struct PrimerMemoryRow {
+    pub text: str
+    pub kind: str
+    pub scope: str
+    pub always_on: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WithheldOut {
+    pub count: u64
+    pub ids: Vec<str>
+    pub note: str
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct GetMemoryPayload {
+    pub results: Vec<MemoryEntryOut>
+    pub count: u64
+    @std.Json(omit_empty: true)
+    pub withheld: Option<WithheldOut> = .None
+    @std.Json(omit_empty: true)
+    pub always_on_budget: Option<str> = .None
+}
+
+priv struct MemoryRow {
+    id: str
+    text: str
+    kind: str
+    scope_type: str
+    scope_key: str
+    always_on: bool
+}
+
+priv struct ScoredMemory {
+    row: MemoryRow
+    score: f64
+    order: u64
+}
+
+/// Content gate matching src/memory/scan.ts: secret material, prompt-injection phrasing,
+/// and invisible/bidi Unicode characters.
+pub fn is_scan_clean(text: str) -> bool {
+    // 1. Invisible & bidi-control code points (exact set from src/memory/scan.ts).
+    let off: u64 = 0
+    while off < text.len() {
+        let dec = std.text.decode_char(text, off)
+        let cp = dec.c
+        if cp == 0x200bu32 || cp == 0x200cu32 || cp == 0x200du32 || cp == 0x2060u32 ||
+           cp == 0xfeffu32 || cp == 0x202au32 || cp == 0x202bu32 || cp == 0x202cu32 ||
+           cp == 0x202du32 || cp == 0x202eu32 {
+            return false
+        }
+        off += dec.len
+    }
+
+    // 2. Fast literal pre-check: every cue is a whitespace-free token that MUST appear
+    // in any match of the corresponding regex below (so tabs, newlines, or multiple spaces
+    // can never bypass the gate), avoiding per-call DFA compilation on clean text.
+    let has_secret_cue = text.contains("sk-") || text.contains("AKIA") || text.contains("gh") ||
+        text.contains("github_pat_") || text.contains("xox") || text.contains("ntn_") ||
+        text.contains("AIza") || text.contains("Bearer") || text.contains("eyJ") ||
+        (text.contains("-----BEGIN") && text.contains("PRIVATE") && text.contains("KEY-----"))
+    let lower = ascii_lower(text)
+    let has_inject_cue = lower.contains("ignore") ||
+        (lower.contains("you") && lower.contains("now")) ||
+        (lower.contains("tell") && lower.contains("user")) ||
+        (lower.contains("system") && lower.contains("override")) ||
+        lower.contains("disregard") ||
+        (lower.contains("act") && lower.contains("you"))
+
+    if !has_secret_cue && !has_inject_cue { return true }
+
+    let bytes = std.bytes.of_str(text)
+    let hay = bytes.view_of()
+
+    if has_secret_cue {
+        let secret_pats: Vec<str> = [
+            r"\bsk-ant-\S{10,}",
+            r"\bsk-or-v1-\S{10,}",
+            r"\bsk-[A-Za-z0-9_-]{20,}",
+            r"\bAKIA[0-9A-Z]{16}\b",
+            r"\bgh[pusor]_[A-Za-z0-9]{20,}",
+            r"\bgithub_pat_[A-Za-z0-9_]{20,}",
+            r"\bxox[abposr]-\S{10,}",
+            r"\bntn_\S{20,}",
+            r"\bAIza[0-9A-Za-z_-]{30,}",
+            r"\bBearer\s+[A-Za-z0-9._~+/=-]{20,}",
+            r"\beyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}",
+            r"-----BEGIN\s[A-Z ]*PRIVATE\sKEY-----",
+        ]
+        for pat in secret_pats {
+            if (try regex.Matcher.compile(pat, regex.CompileOptions {})) is .Ok(m) {
+                if m.is_match_bytes_at(hay, 0) { return false }
+            }
+        }
+    }
+    if has_inject_cue {
+        let inject_pats: Vec<str> = [
+            r"(?i)ignore\s+(previous|all|above|prior)\s+instructions",
+            r"(?i)you\s+are\s+now\s+",
+            r"(?i)do\s+not\s+tell\s+the\s+user",
+            r"(?i)system\s+prompt\s+override",
+            r"(?i)disregard\s+(your|all|any)\s+(instructions|rules|guidelines)",
+            r"(?i)act\s+as\s+(if|though)\s+you\s+(have\s+no|don'?t\s+have)\s+(restrictions|limits|rules)",
+        ]
+        for pat in inject_pats {
+            if (try regex.Matcher.compile(pat, regex.CompileOptions {})) is .Ok(m) {
+                if m.is_match_bytes_at(hay, 0) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn is_stopword(w: str) -> bool {
+    w == "a" || w == "an" || w == "the" || w == "this" || w == "that" || w == "these" || w == "those" ||
+    w == "it" || w == "its" || w == "and" || w == "or" || w == "but" || w == "nor" || w == "so" ||
+    w == "if" || w == "then" || w == "than" || w == "as" || w == "of" || w == "in" || w == "on" ||
+    w == "at" || w == "by" || w == "to" || w == "from" || w == "for" || w == "with" || w == "without" ||
+    w == "into" || w == "onto" || w == "over" || w == "under" || w == "about" || w == "above" ||
+    w == "below" || w == "up" || w == "down" || w == "out" || w == "off" || w == "again" ||
+    w == "once" || w == "here" || w == "there" || w == "when" || w == "where" || w == "which" ||
+    w == "who" || w == "whom" || w == "whose" || w == "what" || w == "why" || w == "how" ||
+    w == "all" || w == "any" || w == "both" || w == "each" || w == "few" || w == "more" ||
+    w == "most" || w == "other" || w == "some" || w == "such" || w == "no" || w == "not" ||
+    w == "only" || w == "own" || w == "same" || w == "very" || w == "can" || w == "cant" ||
+    w == "cannot" || w == "will" || w == "wont" || w == "just" || w == "don" || w == "dont" ||
+    w == "doesnt" || w == "didnt" || w == "is" || w == "are" || w == "was" || w == "were" ||
+    w == "be" || w == "been" || w == "being" || w == "am" || w == "do" || w == "does" ||
+    w == "did" || w == "done" || w == "has" || w == "have" || w == "had" || w == "having" ||
+    w == "me" || w == "my" || w == "we" || w == "us" || w == "our" || w == "you" || w == "your" ||
+    w == "he" || w == "she" || w == "they" || w == "them" || w == "their" || w == "his" ||
+    w == "her" || w == "theirs" || w == "would" || w == "should" || w == "could" || w == "shall" ||
+    w == "may" || w == "might" || w == "must" || w == "let" || w == "lets"
+}
+
+priv fn stem_word(token: str) -> str {
+    let suffixes: Vec<str> = [
+        "izations", "isations", "ization", "isation", "ations", "ation",
+        "izing", "ising", "ating", "ized", "ised", "izes", "ises",
+        "ated", "ates", "ings", "ize", "ise", "ate", "ing", "es", "ed", "s", "e",
+    ]
+    for suf in suffixes {
+        if token.len() >= suf.len() + MIN_STEM_LENGTH && token.ends_with(suf) {
+            return token[0..(token.len() - suf.len())].clone()
+        }
+    }
+    token.clone()
+}
+
+pub fn tokenize_topic(text: str) -> Set<str> {
+    let bytes = std.bytes.of_str(text)
+    let v = bytes.view_of()
+    let out: Set<str> = Set.new()
+    let cur = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i <= v.len() {
+        let is_alnum = if i < v.len() {
+            let b = v[i]
+            (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        } else {
+            false
+        }
+        if is_alnum {
+            let b = v[i]
+            let lower = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+            cur.push_byte(lower)
+        } else if cur.len() > 0 {
+            let word = cur.to_str() ?? ""
+            cur.clear()
+            if word.len() >= 2 && !is_stopword(word) {
+                let _ = out.insert(stem_word(word))
+            }
+        }
+        i += 1
+    }
+    move out
+}
+
+pub fn match_topic(memory_text: str, topic: str) -> f64 {
+    let topic_tokens = tokenize_topic(topic)
+    if topic_tokens.len() == 0 { return 1.0 }
+    let mem_tokens = tokenize_topic(memory_text)
+    if mem_tokens.len() == 0 { return 0.0 }
+    let hits: u64 = 0
+    for tok in topic_tokens.items_view() {
+        if mem_tokens.contains(tok) { hits += 1 }
+    }
+    hits.to_f64() / topic_tokens.len().to_f64()
+}
+
+pub fn cwd_under(cwd: str, root: str) -> bool {
+    if root.is_empty() { return false }
+    let clean_root = trim_trailing_slashes(root)
+    let clean_cwd = trim_trailing_slashes(cwd)
+    if clean_cwd == clean_root { return true }
+    if clean_cwd.len() > clean_root.len() && clean_cwd.starts_with(clean_root) {
+        let b = std.bytes.of_str(clean_cwd)
+        return b[clean_root.len()] == '/'
+    }
+    false
+}
+
+/// Inspect the `memory` table columns so older v1 stores (before `always_on` or
+/// `merged_into` were added via ALTER TABLE) remain readable without writing.
+pub fn memory_table_columns(db: Db) -> (bool, bool) needs { Sqlite } {
+    let has_always_on = false
+    let has_merged_into = false
+    if (try db.prepare("PRAGMA table_info(memory)")) is .Ok(st) {
+        defer st.finalize()
+        while (st.step() ?? false) {
+            let name = st.col_str(1)
+            if name == "always_on" { has_always_on = true }
+            else if name == "merged_into" { has_merged_into = true }
+        }
+    }
+    (has_always_on, has_merged_into)
+}
+
+priv fn clone_mem_row(r: MemoryRow) -> MemoryRow {
+    MemoryRow {
+        id: r.id.clone(),
+        text: r.text.clone(),
+        kind: r.kind.clone(),
+        scope_type: r.scope_type.clone(),
+        scope_key: r.scope_key.clone(),
+        always_on: r.always_on,
+    }
+}
+
+/// Glob matcher for `groups.json` patterns (`*` within a path segment, `**` across `/`,
+/// `?` single non-`/` byte, `[abc]` / `[a-z]` / `[!a-z]` char classes).
+pub fn path_glob_match(pat: str, text: str) -> bool {
+    let pb = std.bytes.of_str(pat)
+    let tb = std.bytes.of_str(text)
+    path_glob_match_rec(pb.view_of(), 0, tb.view_of(), 0)
+}
+
+priv fn path_glob_match_rec(p: [u8], pi: u64, t: [u8], ti: u64) -> bool {
+    let i = pi
+    let j = ti
+    while i < p.len() {
+        let pc = p[i]
+        if pc == '*' {
+            if i + 1 < p.len() && p[i + 1] == '*' {
+                let next_i = i + 2
+                let had_slash = next_i < p.len() && p[next_i] == '/'
+                if had_slash { next_i += 1 }
+                let k = j
+                while k <= t.len() {
+                    // For `**/rest`, `rest` must begin at `j` (zero segments) or immediately after a `/` boundary.
+                    let at_boundary = !had_slash || k == j || (k > 0 && t[k - 1] == '/')
+                    if at_boundary && path_glob_match_rec(p, next_i, t, k) { return true }
+                    k += 1
+                }
+                return false
+            }
+            let next_i = i + 1
+            let k = j
+            while k <= t.len() {
+                if path_glob_match_rec(p, next_i, t, k) { return true }
+                if k == t.len() || t[k] == '/' { break }
+                k += 1
+            }
+            return false
+        } else if pc == '?' {
+            if j >= t.len() || t[j] == '/' { return false }
+            i += 1
+            j += 1
+        } else if pc == '[' {
+            if j >= t.len() || t[j] == '/' { return false }
+            let tc = t[j]
+            let ci = i + 1
+            let negate = false
+            if ci < p.len() && (p[ci] == '!' || p[ci] == '^') {
+                negate = true
+                ci += 1
+            }
+            let matched = false
+            let closed = false
+            while ci < p.len() {
+                if p[ci] == ']' {
+                    closed = true
+                    ci += 1
+                    break
+                }
+                if ci + 2 < p.len() && p[ci + 1] == '-' && p[ci + 2] != ']' {
+                    if tc >= p[ci] && tc <= p[ci + 2] { matched = true }
+                    ci += 3
+                } else {
+                    if tc == p[ci] { matched = true }
+                    ci += 1
+                }
+            }
+            if !closed {
+                if tc != '[' { return false }
+                i += 1
+                j += 1
+            } else {
+                let ok = if negate { !matched } else { matched }
+                if !ok { return false }
+                i = ci
+                j += 1
+            }
+        } else {
+            if j >= t.len() || t[j] != pc { return false }
+            i += 1
+            j += 1
+        }
+    }
+    j == t.len()
+}
+
+priv fn self_and_ancestors(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = trim_trailing_slashes(path)
+    if cur.is_empty() { return out }
+    while true {
+        out.push(cur.clone())
+        let par = std.path.parent(cur) catch { NotFound { .. } => break }
+        if par.is_empty() || par == cur { break }
+        cur = move par
+    }
+    move out
+}
+
+priv fn expand_group_pattern(pat: str) -> str needs { std.sys.Env } {
+    if pat == "~" { return home_dir() }
+    if pat.starts_with("~/") { return std.path.join(home_dir(), pat[2..pat.len()].clone()) }
+    pat.clone()
+}
+
+/// Resolve matching group names from `<data_dir>/groups.json` for `container`.
+pub fn groups_for_container(container: str) -> Set<str> needs { std.sys.Env, std.sys.Fs } {
+    let matched: Set<str> = Set.new()
+    if container.is_empty() { return move matched }
+    let cfg_path = std.path.join(data_dir(), "groups.json")
+    if !(std.sys.Fs.exists(cfg_path) ?? false) { return move matched }
+    let raw = std.sys.Fs.read_text(cfg_path) catch {
+        std.sys.IoError { .. } => return move matched
+        std.Malformed { .. } => return move matched
+    }
+    let cfg = std.json.decode<GroupsConfigFile>(raw) catch { std.json.Bad { .. } => return move matched }
+    let cands = self_and_ancestors(container)
+    for name in cfg.groups.keys_view() {
+        if name.is_empty() { continue }
+        let .Some(arr_val) = cfg.groups.get_view(name) else { continue }
+        if !arr_val.is_array() { continue }
+        let hit = false
+        let idx: u64 = 0
+        let n = arr_val.len()
+        while idx < n && !hit {
+            if arr_val.at_view(idx) is .Some(pe) {
+                if pe.as_str() is .Some(pat) && !pat.is_empty() {
+                    let exp = expand_group_pattern(pat)
+                    for cand in cands {
+                        if path_glob_match(exp, cand) {
+                            hit = true
+                            break
+                        }
+                    }
+                }
+            }
+            idx += 1
+        }
+        if hit { let _ = matched.insert(name.clone()) }
+    }
+    move matched
+}
+
+priv fn load_approved_memories(db_path: str) -> Vec<MemoryRow> needs { Sqlite, std.sys.Fs } {
+    if !(std.sys.Fs.exists(db_path) ?? false) { return [] }
+    let db = Db.open_ro(db_path) catch { SqlError { .. } => return [] }
+    defer db.close()
+    let (has_ao, _) = memory_table_columns(db)
+    let sql = if has_ao {
+        "SELECT id, text, kind, scope_type, scope_key, COALESCE(always_on, 0) FROM memory WHERE state = 'approved' ORDER BY id ASC"
+    } else {
+        "SELECT id, text, kind, scope_type, scope_key, 0 FROM memory WHERE state = 'approved' ORDER BY id ASC"
+    }
+    let st = db.prepare(sql) catch { SqlError { .. } => return [] }
+    defer st.finalize()
+    let rows: Vec<MemoryRow> = []
+    while (st.step() ?? false) {
+        rows.push(MemoryRow {
+            id: st.col_str(0),
+            text: st.col_str(1),
+            kind: st.col_str(2),
+            scope_type: st.col_str(3),
+            scope_key: st.col_str(4),
+            always_on: st.col_i64(5) == 1,
+        })
+    }
+    move rows
+}
+
+priv fn filter_scoped(rows: Vec<MemoryRow>, cwd: str) -> Vec<MemoryRow> needs { std.sys.Env, std.sys.Fs } {
+    let mc = main_checkout_of(cwd)
+    let container = if !mc.is_empty() { move mc } else { cwd.clone() }
+    let loaded_groups = false
+    let member_groups: Set<str> = Set.new()
+    let workflow: Vec<MemoryRow> = []
+    let group_rows: Vec<MemoryRow> = []
+    let repo: Vec<MemoryRow> = []
+    for r in rows {
+        if r.scope_type == "workflow" {
+            workflow.push(clone_mem_row(r))
+        } else if r.scope_key.is_empty() {
+            continue
+        } else if r.scope_type == "group" {
+            if !loaded_groups {
+                member_groups = groups_for_container(container)
+                loaded_groups = true
+            }
+            if member_groups.contains(r.scope_key) {
+                group_rows.push(clone_mem_row(r))
+            }
+        } else if r.scope_type == "repo" && (cwd_under(container, r.scope_key) || cwd_under(cwd, r.scope_key)) {
+            repo.push(clone_mem_row(r))
+        }
+    }
+    for r in group_rows { workflow.push(clone_mem_row(r)) }
+    for r in repo { workflow.push(clone_mem_row(r)) }
+    move workflow
+}
+
+/// Active approved memories with `always_on` preserved (for `get_context_primer`).
+pub fn load_active_memories_for_primer(db_path: str, cwd: str) -> Vec<PrimerMemoryRow> needs { Sqlite, std.sys.Env, std.sys.Fs } {
+    let all = load_approved_memories(db_path)
+    let clean_rows: Vec<MemoryRow> = []
+    for r in all {
+        if is_scan_clean(r.text) { clean_rows.push(clone_mem_row(r)) }
+    }
+    let visible = filter_scoped(clean_rows, cwd)
+    let out: Vec<PrimerMemoryRow> = []
+    for r in visible {
+        if r.always_on {
+            out.push(PrimerMemoryRow { text: r.text.clone(), kind: r.kind.clone(), scope: r.scope_type.clone(), always_on: true })
+        }
+    }
+    for r in visible {
+        if !r.always_on {
+            out.push(PrimerMemoryRow { text: r.text.clone(), kind: r.kind.clone(), scope: r.scope_type.clone(), always_on: false })
+        }
+    }
+    move out
+}
+
+pub fn run_get_memory_from_db(db_path: str, cwd: str, topic_opt: Option<str>) -> (GetMemoryPayload, Option<str>) needs { Sqlite, std.sys.Env, std.sys.Fs } {
+    let all = load_approved_memories(db_path)
+    let clean_rows: Vec<MemoryRow> = []
+    let flagged_rows: Vec<MemoryRow> = []
+    for r in all {
+        let copy = clone_mem_row(r)
+        if is_scan_clean(r.text) {
+            clean_rows.push(move copy)
+        } else {
+            flagged_rows.push(move copy)
+        }
+    }
+
+    let visible = filter_scoped(clean_rows, cwd)
+    let withheld_scoped = filter_scoped(flagged_rows, cwd)
+
+    let topic = match topic_opt {
+        .Some(t) => t.trim()
+        .None => ""
+    }
+
+    let ordered: Vec<MemoryRow> = []
+    if topic.is_empty() {
+        // Always-on first, preserving workflow -> repo -> id ordering.
+        for r in visible {
+            if r.always_on {
+                ordered.push(MemoryRow {
+                    id: r.id.clone(), text: r.text.clone(), kind: r.kind.clone(),
+                    scope_type: r.scope_type.clone(), scope_key: r.scope_key.clone(), always_on: r.always_on,
+                })
+            }
+        }
+        for r in visible {
+            if !r.always_on {
+                ordered.push(MemoryRow {
+                    id: r.id.clone(), text: r.text.clone(), kind: r.kind.clone(),
+                    scope_type: r.scope_type.clone(), scope_key: r.scope_key.clone(), always_on: r.always_on,
+                })
+            }
+        }
+    } else {
+        let scored: Vec<ScoredMemory> = []
+        let ord: u64 = 0
+        for r in visible {
+            if r.always_on {
+                ordered.push(MemoryRow {
+                    id: r.id.clone(), text: r.text.clone(), kind: r.kind.clone(),
+                    scope_type: r.scope_type.clone(), scope_key: r.scope_key.clone(), always_on: r.always_on,
+                })
+            } else {
+                let s = match_topic(r.text, topic)
+                if s >= TOPIC_THRESHOLD {
+                    scored.push(ScoredMemory {
+                        row: MemoryRow {
+                            id: r.id.clone(), text: r.text.clone(), kind: r.kind.clone(),
+                            scope_type: r.scope_type.clone(), scope_key: r.scope_key.clone(), always_on: r.always_on,
+                        },
+                        score: s,
+                        order: ord,
+                    })
+                }
+            }
+            ord += 1
+        }
+        scored.sort_by { a, b =>
+            if a.score > b.score { .Less }
+            else if a.score < b.score { .Greater }
+            else if a.order < b.order { .Less }
+            else if a.order > b.order { .Greater }
+            else { .Equal }
+        }
+        for sm in scored {
+            ordered.push(MemoryRow {
+                id: sm.row.id.clone(), text: sm.row.text.clone(), kind: sm.row.kind.clone(),
+                scope_type: sm.row.scope_type.clone(), scope_key: sm.row.scope_key.clone(), always_on: sm.row.always_on,
+            })
+        }
+    }
+
+    let always_on_count: u64 = 0
+    let always_on_chars: u64 = 0
+    let results: Vec<MemoryEntryOut> = []
+    for r in ordered {
+        if r.always_on {
+            always_on_count += 1
+            always_on_chars += utf16_len(r.text)
+        }
+        results.push(MemoryEntryOut {
+            text: r.text.clone(),
+            kind: r.kind.clone(),
+            scope: r.scope_type.clone(),
+        })
+    }
+
+    let withheld: Option<WithheldOut> = if withheld_scoped.len() > 0 {
+        let ids: Vec<str> = []
+        for w in withheld_scoped { ids.push(w.id.clone()) }
+        .Some(WithheldOut {
+            count: ids.len(),
+            ids: move ids,
+            note: "These approved memories were withheld: their text matches secret or prompt-injection patterns. Tell the user - each can be dismissed with `sessions memory reject <id>` or restored as a clean rephrasing with `sessions memory approve <id> --as \"<text>\"`.",
+        })
+    } else {
+        .None
+    }
+
+    let budget_note: Option<str> = if always_on_count > ALWAYS_ON_MAX_ENTRIES || always_on_chars > ALWAYS_ON_MAX_CHARS {
+        .Some("The always-on set is over its budget (${always_on_count}/${ALWAYS_ON_MAX_ENTRIES} entries, ${always_on_chars}/${ALWAYS_ON_MAX_CHARS} chars). All of it was returned, but a set this large stops reading as standing constraints. Tell the user to trim it: `sessions memory approve <id> --no-always-on`.")
+    } else {
+        .None
+    }
+
+    let count = results.len()
+    let sentinel_msg: Option<str> = if count == 0 {
+        let base = if !topic.is_empty() {
+            "No memory matched this topic for this repo. Call again without `topic` to see everything stored."
+        } else {
+            "No memories for this repo."
+        }
+        let msg = match withheld {
+            .Some(w) => "$base ${w.count} approved but withheld - see `withheld`."
+            .None => move base
+        }
+        .Some(move msg)
+    } else {
+        .None
+    }
+
+    let payload = GetMemoryPayload {
+        results: move results,
+        count,
+        withheld,
+        always_on_budget: budget_note,
+    }
+    (move payload, move sentinel_msg)
+}
