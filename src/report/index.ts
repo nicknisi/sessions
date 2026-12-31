@@ -16,6 +16,7 @@ import { resolvePeriod, periodRunsTo, type PeriodPreset } from './period.ts';
 import { resolveProject } from './project.ts';
 import { localDate } from './parsers/util.ts';
 import { writeStdoutFully } from '../stdout.ts';
+import { findPluginTool, validToolIds } from '../plugins/registry.ts';
 
 export type ReportFormat = 'json' | 'html' | 'both' | 'text' | 'card';
 
@@ -113,8 +114,8 @@ export function parseReportArgs(argv: string[]): ReportOptions {
         break;
       case '--tool': {
         const v = argv[++i] ?? '';
-        const mapped = TOOL_MAP[v];
-        if (!mapped) die('--tool must be claude|codex|pi|opencode');
+        const mapped = (Object.hasOwn(TOOL_MAP, v) ? TOOL_MAP[v] : undefined) ?? findPluginTool(v)?.id;
+        if (!mapped) die(`--tool must be ${validToolIds().join('|')}`);
         opts.tool = mapped;
         break;
       }
@@ -183,6 +184,7 @@ export async function runReport(opts: ReportOptions): Promise<ReportResult> {
   const events = await gatherEvents(opts.roots ?? defaultRoots(), tools, {
     since: priorFrom ?? from,
     noCache: opts.noCache,
+    offline: opts.offline,
   });
   // Project scoping matches by resolved name on both sides, so events whose
   // cwd lacks a known project ('unknown') drop out of a --here report.

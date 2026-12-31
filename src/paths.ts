@@ -47,6 +47,14 @@ export function getArchiveDir(): string {
 }
 
 /**
+ * Where user-installed plugins live (`<name>.{ts,js,mjs}` or `<name>/index.{ts,js,mjs}`).
+ * Honors `SESSIONS_PLUGINS_DIR` and is resolved lazily for test hermeticity.
+ */
+export function getPluginsDir(): string {
+  return process.env.SESSIONS_PLUGINS_DIR || join(getDataDir(), 'plugins');
+}
+
+/**
  * Where Pi keeps its session transcripts. Shared, with getPiExtraDirs below, by the
  * index (src/cache.ts), the no-index scanner (src/scanner.ts), the usage report
  * (src/report/extract.ts), and preview, so all of them look at the same trees.

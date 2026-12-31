@@ -8,6 +8,7 @@
 import { existsSync } from 'node:fs';
 import { getArchiveDir, loadManifest, vaultFileSize, type Manifest, type VaultEntry } from './archive';
 import { isOpencodePath, opencodeStat } from '../opencode';
+import { ensurePluginsLoaded, findPluginToolForPath, statPluginSession } from '../plugins/registry';
 
 /** A bad invocation. Thrown so parsing stays testable; `runVault` turns it into stderr + exit 1. */
 export class UsageError extends Error {}
@@ -37,6 +38,8 @@ An unknown target exits non-zero.
 /** Whether a session's live source still exists (not the vault copy). */
 function liveSourcePresent(originalPath: string): boolean {
   if (isOpencodePath(originalPath)) return opencodeStat(originalPath) !== null;
+  const pluginTool = findPluginToolForPath(originalPath);
+  if (pluginTool) return statPluginSession(pluginTool, originalPath) !== null;
   return existsSync(originalPath);
 }
 
@@ -129,6 +132,7 @@ function formatBytes(n: number): string {
 export async function runVault(argv: string[]): Promise<void> {
   const sub = argv[0];
   if (!sub || sub === '-h' || sub === '--help') help();
+  await ensurePluginsLoaded();
 
   if (sub === 'status') {
     process.stdout.write(statusReport(getArchiveDir()) + '\n');

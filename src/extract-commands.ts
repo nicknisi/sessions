@@ -1,5 +1,6 @@
 import type { Tool } from './types';
 import { tryParse, opencodeAssistantBlocks, toolInput, asJsonObject, asJsonString, jsonStrings } from './extract-util';
+import { extractNormalizedCommands } from './plugins/normalize';
 
 /** Upper bound on stored distinct commands per session (bounds the indexed column). */
 export const MAX_COMMANDS = 100;
@@ -89,5 +90,6 @@ export function extractCommands(lines: string[], tool: Tool): string[] {
   else if (tool === 'codex') extractCodex(lines, push);
   else if (tool === 'pi') extractPi(lines, push);
   else if (tool === 'opencode') extractOpencode(lines, push);
+  else extractNormalizedCommands(lines, push);
   return out;
 }

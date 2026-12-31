@@ -23,6 +23,7 @@ import { canonicalModel, isRealModel } from './model-name.ts';
 import { coerceExtras } from './extras.ts';
 import { runRoast, type RoastRunner, type RoastToolId } from './roast.ts';
 import type { WrappedData, WrappedExtra } from './types.ts';
+import { findPluginTool, validToolIds } from '../plugins/registry.ts';
 
 export interface WrappedOptions {
   year?: number;
@@ -131,8 +132,8 @@ export function parseWrappedArgs(argv: string[]): WrappedOptions {
       }
       case '--tool': {
         const v = argv[++i] ?? '';
-        const mapped = TOOL_MAP[v];
-        if (!mapped) die('--tool must be claude|codex|pi|opencode');
+        const mapped = (Object.hasOwn(TOOL_MAP, v) ? TOOL_MAP[v] : undefined) ?? findPluginTool(v)?.id;
+        if (!mapped) die(`--tool must be ${validToolIds().join('|')}`);
         opts.tool = mapped;
         break;
       }
@@ -232,6 +233,7 @@ export async function runWrapped(opts: WrappedOptions): Promise<WrappedResult> {
   // an in-range event — the same bound `sessions report` uses.
   const { events, userTurns } = await gatherUsage(roots, tools, {
     since: from,
+    offline: opts.offline,
     onProgress: progressLine('reading transcripts'),
   });
   // The spend/volume headline (tokens, cost, messages, sessions, rhythm, models,

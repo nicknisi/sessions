@@ -28,6 +28,7 @@ import { z } from 'zod';
 import { type Tool } from '../types';
 import { getArchiveDir } from '../paths';
 import { serializeOpencodeSession } from '../opencode';
+import { findPluginTool, isBuiltinTool, readPluginSessionResult } from '../plugins/registry';
 
 export { getArchiveDir };
 
@@ -66,7 +67,7 @@ function encodePath(originalPath: string): string {
  * untouched by the manifest being unreadable.
  */
 const vaultEntrySchema = z.object({
-  tool: z.enum(['claude', 'pi', 'codex', 'opencode']),
+  tool: z.string().min(1),
   cwd: z.string(),
   sessionId: z.string(),
   mtime: z.number(),
@@ -136,11 +137,19 @@ export function archiveFile(
 
   const toolDir = join(dir, entry.tool);
   const vaultPath = join(toolDir, encodePath(entry.path));
-  mkdirSync(toolDir, { recursive: true });
   if (entry.tool === 'opencode') {
+    mkdirSync(toolDir, { recursive: true });
     writeFileSync(vaultPath, serializeOpencodeSession(entry.path));
-  } else {
+  } else if (isBuiltinTool(entry.tool)) {
+    mkdirSync(toolDir, { recursive: true });
     copyFileSync(entry.path, vaultPath);
+  } else {
+    const pluginTool = findPluginTool(entry.tool);
+    if (!pluginTool) return false; // unavailable plugin: preserve existing normalized archive
+    const read = readPluginSessionResult(pluginTool, entry.path);
+    if (!read.ok || read.lines.length === 0) return false; // failed read: leave archive & manifest untouched
+    mkdirSync(toolDir, { recursive: true });
+    writeFileSync(vaultPath, read.lines.join('\n'));
   }
   if (entry.tool === 'claude') copySubagents(subagentsDir(entry.path), subagentsDir(vaultPath));
 

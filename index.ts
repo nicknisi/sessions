@@ -25,7 +25,7 @@ if (Bun.argv.includes('--clear-cache')) {
 // session file and prints a compact conversation rendering. Not for users directly.
 if (Bun.argv[2] === '--preview' && Bun.argv[3]) {
   const { renderPreview } = await import('./src/preview');
-  process.stdout.write(renderPreview(Bun.argv[3]) + '\n');
+  process.stdout.write((await renderPreview(Bun.argv[3])) + '\n');
   process.exit(0);
 }
 
@@ -34,7 +34,15 @@ if (Bun.argv[2] === '--preview' && Bun.argv[3]) {
 // --out cleanup` would have uninstalled the plugin and wiped the index.
 const command = Bun.argv[2];
 
+if (command === 'plugin') {
+  const { runPluginCli } = await import('./src/plugins/cli');
+  await runPluginCli(Bun.argv.slice(3));
+  process.exit(0);
+}
+
 if (command === 'cleanup') {
+  const { ensurePluginsLoaded } = await import('./src/plugins/registry');
+  await ensurePluginsLoaded();
   const { clearCache } = await import('./src/cache');
   const { runUninstall } = await import('./src/setup');
   runUninstall();
@@ -49,12 +57,16 @@ if (Bun.argv.includes('--mcp')) {
 }
 
 if (command === 'setup') {
+  const { ensurePluginsLoaded } = await import('./src/plugins/registry');
+  await ensurePluginsLoaded();
   const { runSetup } = await import('./src/setup');
   runSetup({ hooks: Bun.argv.includes('--hooks') });
   process.exit(0);
 }
 
 if (command === 'uninstall') {
+  const { ensurePluginsLoaded } = await import('./src/plugins/registry');
+  await ensurePluginsLoaded();
   const { runUninstall } = await import('./src/setup');
   runUninstall();
   process.exit(0);
@@ -76,6 +88,8 @@ function indexInBackground(): void {
 }
 
 if (command === 'report') {
+  const { ensurePluginsLoaded } = await import('./src/plugins/registry');
+  await ensurePluginsLoaded();
   const { parseReportArgs, runReport } = await import('./src/report/index.ts');
   const { renderReportTerminalCard } = await import('./src/report/terminal.ts');
   const opts = parseReportArgs(Bun.argv.slice(3));
@@ -95,6 +109,8 @@ if (command === 'report') {
 }
 
 if (command === 'wrapped') {
+  const { ensurePluginsLoaded } = await import('./src/plugins/registry');
+  await ensurePluginsLoaded();
   const { parseWrappedArgs, runWrapped } = await import('./src/wrapped/index.ts');
   const { renderTerminalCard } = await import('./src/wrapped/terminal.ts');
   const opts = parseWrappedArgs(Bun.argv.slice(3));
@@ -118,6 +134,8 @@ if (command === 'wrapped') {
 }
 
 if (command === 'context') {
+  const { ensurePluginsLoaded } = await import('./src/plugins/registry');
+  await ensurePluginsLoaded();
   const { parseContextArgs, runContext } = await import('./src/context.ts');
   await runContext(parseContextArgs(Bun.argv.slice(3)));
   process.exit(0);
@@ -132,12 +150,16 @@ if (command === 'index') {
 }
 
 if (command === 'digest') {
+  const { ensurePluginsLoaded } = await import('./src/plugins/registry');
+  await ensurePluginsLoaded();
   const { parseDigestArgs, runDigest } = await import('./src/digest.ts');
   await runDigest(parseDigestArgs(Bun.argv.slice(3)));
   process.exit(0);
 }
 
 if (command === 'continue') {
+  const { ensurePluginsLoaded } = await import('./src/plugins/registry');
+  await ensurePluginsLoaded();
   const { parseContinueArgs, runContinue } = await import('./src/continue.ts');
   await runContinue(parseContinueArgs(Bun.argv.slice(3)));
   process.exit(0);
@@ -156,9 +178,23 @@ if (command === 'vault') {
 }
 
 if (command === 'why') {
+  const { ensurePluginsLoaded } = await import('./src/plugins/registry');
+  await ensurePluginsLoaded();
   const { runWhy } = await import('./src/why/cli.ts');
   await runWhy(Bun.argv.slice(3));
   process.exit(0);
+}
+
+// Load plugins before dispatching plugin subcommands or parsing `--tool` for interactive search.
+const { createPluginContext, ensurePluginsLoaded, findPluginCommand } = await import('./src/plugins/registry');
+await ensurePluginsLoaded();
+
+if (command && !command.startsWith('-')) {
+  const pluginCmd = findPluginCommand(command);
+  if (pluginCmd) {
+    await pluginCmd.run(Bun.argv.slice(3), createPluginContext());
+    process.exit(0);
+  }
 }
 
 const args = parseArgs(Bun.argv.slice(2));

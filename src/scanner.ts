@@ -8,6 +8,8 @@ import { cwdUnder } from './repo';
 import { discoverOpencodeSessions } from './opencode';
 import { readSessionLines } from './session-io';
 import { getPiSessionsDir, getPiExtraDirs, PI_EXTRA_GLOBS } from './paths';
+import { discoverFromPluginTool, ensurePluginsLoaded, getPluginTools } from './plugins/registry';
+import type { PluginTool } from './plugins/types';
 
 const home = homedir();
 const CLAUDE_DIR = join(home, '.claude/projects');
@@ -161,6 +163,13 @@ export async function scanSessions(
     scans.push(scanOpencode(repoRoot, searchAll, normalizedQuery));
   }
 
+  await ensurePluginsLoaded();
+  for (const pluginTool of getPluginTools()) {
+    if (toolFilter === '' || toolFilter === pluginTool.id) {
+      scans.push(scanPluginTool(pluginTool, repoRoot, searchAll, normalizedQuery));
+    }
+  }
+
   const all = (await Promise.all(scans)).flat();
   all.sort((a, b) => (b.date > a.date ? 1 : b.date < a.date ? -1 : 0));
   return all;
@@ -171,6 +180,21 @@ async function scanOpencode(repoRoot: string, searchAll: boolean, searchQuery: s
   const results: SessionResult[] = [];
   for (const s of discoverOpencodeSessions()) {
     const r = await processSession(s.path, 'opencode', repoRoot, searchAll, searchQuery);
+    if (r) results.push(r);
+  }
+  return results;
+}
+
+/** No-index fallback for a plugin tool. */
+async function scanPluginTool(
+  pluginTool: PluginTool,
+  repoRoot: string,
+  searchAll: boolean,
+  searchQuery: string,
+): Promise<SessionResult[]> {
+  const results: SessionResult[] = [];
+  for (const s of await discoverFromPluginTool(pluginTool)) {
+    const r = await processSession(s.path, pluginTool.id, repoRoot, searchAll, searchQuery);
     if (r) results.push(r);
   }
   return results;

@@ -19,7 +19,8 @@ import {
 import { dirtyPaths, logSince, resolveRepo, type CommitInfo, type RepoInfo } from './repo';
 import { parseFilesTouched, SLACK_AFTER_MS, toRepoRelative } from './why/correlate';
 import { isTrivia } from './significance';
-import type { Tool } from './types';
+import type { BuiltinTool, Tool } from './types';
+import { ensurePluginsLoaded, findPluginTool, getPluginToolLabel, getPluginTools } from './plugins/registry';
 
 /** Caps that keep the brief bounded (~3k tokens with a full digest). Every capped list
  *  carries its true total, so the brief can say how much it left out. */
@@ -80,10 +81,27 @@ export interface HandoffBrief {
   markdown: string;
 }
 
-const TOOL_NAME = { claude: 'Claude Code', codex: 'Codex', pi: 'Pi', opencode: 'OpenCode' } satisfies Record<
-  Tool,
-  string
->;
+const TOOL_NAME = {
+  claude: 'Claude Code',
+  codex: 'Codex',
+  pi: 'Pi',
+  opencode: 'OpenCode',
+} satisfies Record<BuiltinTool, string>;
+
+function toolDisplayName(tool: Tool): string {
+  switch (tool) {
+    case 'claude':
+      return TOOL_NAME.claude;
+    case 'codex':
+      return TOOL_NAME.codex;
+    case 'pi':
+      return TOOL_NAME.pi;
+    case 'opencode':
+      return TOOL_NAME.opencode;
+    default:
+      return getPluginToolLabel(tool) ?? tool;
+  }
+}
 
 /** The session's [start, end] in epoch ms, falling back to its day when timestamps are missing. */
 function sessionWindow(row: HandoffSessionRow) {
@@ -218,8 +236,7 @@ export interface BriefInput {
 
 /** Pure: the markdown handed to the next agent as its first prompt. */
 export function renderBrief({ row, digest, drift, driftNote, memory, now }: BriefInput): string {
-  // SAFETY: the tool column is written by the index from Tool values only.
-  const tool = TOOL_NAME[row.tool as Tool] ?? row.tool;
+  const tool = toolDisplayName(row.tool);
   const ended = row.ended_at || row.started_at || row.date;
   const out: string[] = [];
 
@@ -336,15 +353,37 @@ export async function buildHandoff(filePath: string, fallbackDir = process.cwd()
 
 // ——— CLI: `sessions continue` ———
 
-/** How each agent starts an interactive session with a first prompt. */
+/** How each built-in agent starts an interactive session with a first prompt. */
 export const LAUNCH = {
-  claude: (p) => ['claude', p],
-  codex: (p) => ['codex', p],
-  pi: (p) => ['pi', '--', p], // `--`: the prompt is a message, never an option or @file
-  opencode: (p) => ['opencode', '--prompt', p],
-} satisfies Record<Tool, (prompt: string) => string[]>;
+  claude: (p: string) => ['claude', p],
+  codex: (p: string) => ['codex', p],
+  pi: (p: string) => ['pi', '--', p], // `--`: the prompt is a message, never an option or @file
+  opencode: (p: string) => ['opencode', '--prompt', p],
+} satisfies Record<BuiltinTool, (prompt: string) => string[]>;
 
-const VALID_TOOLS = new Set<string>(Object.keys(LAUNCH));
+function launchArgsFor(tool: Tool, prompt: string): string[] | null {
+  switch (tool) {
+    case 'claude':
+      return LAUNCH.claude(prompt);
+    case 'codex':
+      return LAUNCH.codex(prompt);
+    case 'pi':
+      return LAUNCH.pi(prompt);
+    case 'opencode':
+      return LAUNCH.opencode(prompt);
+    default: {
+      const pluginTool = findPluginTool(tool);
+      return pluginTool?.launchArgs ? pluginTool.launchArgs(prompt) : null;
+    }
+  }
+}
+
+function launchableToolIds(): string[] {
+  const pluginIds = getPluginTools()
+    .filter((t) => t.launchArgs !== undefined)
+    .map((t) => t.id);
+  return [...Object.keys(LAUNCH), ...pluginIds];
+}
 
 export interface ContinueArgs {
   target: string;
@@ -389,9 +428,9 @@ export function parseContinueArgs(argv: string[]): ContinueArgs {
     else if (a === '--no-color') disableColors();
     else if (a === '--in') {
       const t = argv[++i];
-      if (!t || !VALID_TOOLS.has(t)) die('--in requires one of: claude, codex, pi, opencode');
-      // SAFETY: VALID_TOOLS.has() above proves t is a Tool.
-      args.into = t as Tool;
+      const allowed = launchableToolIds();
+      if (!t || !allowed.includes(t)) die(`--in requires one of: ${allowed.join(', ')}`);
+      args.into = t;
     } else if (a.startsWith('-')) die(`unknown option: ${a}`);
     else if (args.target) die('expected at most one <session> argument');
     else args.target = a;
@@ -432,6 +471,7 @@ export async function resolveTarget(target: string): Promise<string | null> {
 }
 
 export async function runContinue(args: ContinueArgs): Promise<void> {
+  await ensurePluginsLoaded();
   const filePath = await resolveTarget(args.target);
   if (!filePath) {
     die(args.target ? `no session matching ${args.target}` : 'no sessions found for this repo — pass a session');
@@ -445,7 +485,10 @@ export async function runContinue(args: ContinueArgs): Promise<void> {
   }
 
   const into = args.into || brief.tool;
-  const argv = LAUNCH[into](brief.markdown);
+  const argv = launchArgsFor(into, brief.markdown);
+  if (!argv || argv.length === 0) {
+    die(`${into} cannot be launched interactively — use --in <tool> or --print`);
+  }
   if (!Bun.which(argv[0]!)) die(`${argv[0]} is not on your PATH — install it, or use --print`);
 
   const d = brief.drift;

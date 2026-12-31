@@ -2,8 +2,7 @@ import { writeFile } from 'node:fs/promises';
 import { resolveRepo } from './repo';
 import { getContextPrimer } from './cache';
 import type { ContextPrimer, Tool } from './types';
-
-const VALID_TOOLS = new Set<string>(['claude', 'codex', 'pi', 'opencode']);
+import { isValidTool, validToolIds } from './plugins/registry';
 
 export interface ContextArgs {
   here: boolean; // scope to current repo (always true for this command)
@@ -82,9 +81,8 @@ export function parseContextArgs(argv: string[]): ContextArgs {
       }
       case '--tool': {
         const v = argv[++i] ?? '';
-        if (!VALID_TOOLS.has(v)) die('--tool must be claude|codex|pi|opencode');
-        // SAFETY: VALID_TOOLS.has() above proves v is a Tool.
-        args.tool = v as Tool;
+        if (!isValidTool(v)) die(`--tool must be ${validToolIds().join('|')}`);
+        args.tool = v;
         break;
       }
       case '--here':

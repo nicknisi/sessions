@@ -19,6 +19,7 @@ import { getOpencodeDbPath } from '../opencode.ts';
 import { getPiSessionsDir, getPiExtraDirs, getArchiveDir } from '../paths.ts';
 import { listArchived, subagentsDir } from '../vault/archive.ts';
 import type { Tool } from '../types.ts';
+import { collectPluginUsage, ensurePluginsLoaded, getPluginTools } from '../plugins/registry.ts';
 import {
   openEventCache,
   statAll,
@@ -62,6 +63,8 @@ export interface GatherOptions {
   since?: string;
   /** Skip the incremental parse cache and read every file. */
   noCache?: boolean;
+  /** Skip any network calls (e.g. plugin auto-sync). */
+  offline?: boolean;
   /** Files parsed so far out of those needing a parse, per source tree. Cached
    *  path only; a warm run parses nothing and never calls it. */
   onProgress?: (done: number, total: number) => void;
@@ -187,8 +190,18 @@ export async function gatherUsage(
   // incrementally re-walk and stays on the direct path either way.
   const opencode: UsageEvent[] = want('opencode') && roots.opencode ? await parseOpencode(roots.opencode) : [];
 
+  // User-installed O3 plugins emit UsageEvents directly (deduped via dedupeEvents so
+  // forked/replayed responses never double-count).
+  await ensurePluginsLoaded();
+  const pluginEvents: UsageEvent[] = [];
+  for (const pluginTool of getPluginTools()) {
+    if (!want(pluginTool.id)) continue;
+    const rawEvents = await collectPluginUsage(pluginTool, { since: opts.since, offline: opts.offline });
+    pluginEvents.push(...dedupeEvents(rawEvents.map((ev) => ({ ...ev, tool: pluginTool.id }))));
+  }
+
   const direct = async (): Promise<GatheredUsage> => ({
-    events: [...(await gatherDirect(roots, want, opts.since)), ...opencode],
+    events: [...(await gatherDirect(roots, want, opts.since)), ...opencode, ...pluginEvents],
     userTurns: null,
   });
   const db = opts.noCache ? null : openEventCache();
@@ -236,7 +249,7 @@ export async function gatherUsage(
     pruneMissing(db, livePaths, enumeratedRoots);
 
     const { events, userTurns } = merge(parses);
-    return { events: [...events, ...opencode], userTurns };
+    return { events: [...events, ...opencode, ...pluginEvents], userTurns };
   } catch {
     // Any cache-path failure falls back to a plain read rather than a bad report.
     return direct();

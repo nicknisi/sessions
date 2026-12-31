@@ -482,6 +482,28 @@ By default on interactive runs, `sessions wrapped` hands a compact, **stats-only
 
 `--extras <path>` is the manual version: a JSON array of up to six slides (`[{"headline": "...", "title"?, "subline"?, "footnote"?}]`) injected into the story.
 
+## Plugins
+
+`sessions` supports local JavaScript/TypeScript plugins so additional coding agents can plug into search, MCP, digests, `continue`, `vault`, `report`, and `wrapped` without modifying core.
+
+Plugins live in `~/.local/share/sessions/plugins/` (override with `SESSIONS_PLUGINS_DIR`) as either a single `.ts`/`.js`/`.mjs` file or a directory containing `index.ts`/`index.js`/`index.mjs`. Bun's runtime is embedded in the compiled binary, so TypeScript plugins load directly without a separate build step.
+
+```sh
+sessions plugin list                     # show installed plugins, tools, and commands
+sessions plugin add ./path/to/plugin     # symlink a local plugin (validates on load)
+sessions plugin add ./path/to/plugin --copy
+sessions plugin remove <name>            # remove an installed plugin
+```
+
+A plugin's default export is a `SessionsPlugin` object or a factory `(ctx) => SessionsPlugin` (see `src/plugins/types.ts`):
+
+- **`tools`**: session sources returning normalized transcripts (`discover`, `ownsPath`, `stat`, `read`, plus optional `usage`, `collectSubagentText`, `buildResumeCommand`, and `launchArgs`). Normalized transcripts lower into the same JSONL format core parses, so FTS search, extractors, digests, previews, and vault archiving work uniformly.
+- **`commands`**: extra CLI subcommands exposed as `sessions <name> ...` (reserved built-in command and tool names cannot be shadowed).
+- **`setupClients`**: optional `sessions setup` / `sessions uninstall` hooks for wiring MCP and skills into the agent.
+- **`providerLabels`**: display labels for custom providers in `report` and `wrapped`.
+
+Plugin loading fails open (a broken plugin warns to stderr without affecting built-in tools), skips loading during `fzf --preview` for built-in paths, and redirects stdout-writing `console.*` methods (`log`, `info`, `debug`, `dir`, `table`, `group`, etc.) to stderr under `--mcp` (direct `process.stdout.write` remains outside the console guard).
+
 ## How it works
 
 ### Session discovery

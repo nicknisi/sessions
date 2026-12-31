@@ -28,6 +28,8 @@ import {
   type McpClient,
   type WireResult,
 } from './mcp-config';
+import { getPluginSetupClients } from './plugins/registry';
+import type { PluginSetupContext } from './plugins/types';
 
 /** The sessions data dir. Single source of truth is getDataDir() — the memory store
  *  lives in the same directory, and the two must never disagree about where it is. */
@@ -301,8 +303,21 @@ export function runSetup(opts: SetupOptions = {}): void {
   }
 
   const detected = detectClients().filter((t) => t.detected);
+  const pluginSetupCtx: PluginSetupContext = {
+    homeDir: getHome(),
+    dataDir: sessionsDir(),
+    pluginSkillsDir: join(pluginDest(), 'skills'),
+    sessionsCommand: sessionsCommand(),
+  };
+  const detectedPluginClients = getPluginSetupClients().filter((c) => {
+    try {
+      return c.detect(pluginSetupCtx);
+    } catch {
+      return false;
+    }
+  });
 
-  if (detected.length === 0) {
+  if (detected.length === 0 && detectedPluginClients.length === 0) {
     w(`\n  ${C.dim}No AI tools detected. Install Claude Code, Cursor, Codex, or Pi first.${C.reset}\n\n`);
     process.exit(0);
   }
@@ -359,6 +374,51 @@ export function runSetup(opts: SetupOptions = {}): void {
     }
   }
 
+  let pluginLinkedSkills = false;
+  for (const client of detectedPluginClients) {
+    if (client.wireMcp) {
+      try {
+        const res = client.wireMcp(pluginSetupCtx);
+        if (res.status === 'added') {
+          w(
+            `  ${C.green}✓${C.reset} MCP server added to ${C.dim}${client.name}${C.reset}${res.detail ? ` ${C.dim}(${res.detail})${C.reset}` : ''}\n`,
+          );
+        } else if (res.status === 'unchanged') {
+          w(`  ${C.dim}ℹ${C.reset} MCP server already configured for ${C.dim}${client.name}${C.reset}\n`);
+        } else if (res.status === 'refused') {
+          w(`  ${C.yellow}!${C.reset} Left ${C.dim}${client.name}${C.reset} alone — ${res.detail ?? 'refused'}\n`);
+          if (res.manualCommand) {
+            w(`  ${C.dim}  Run this yourself: ${res.manualCommand}${C.reset}\n`);
+          }
+        } else if (res.status === 'failed') {
+          w(`  ${C.red}✗${C.reset} Failed to configure MCP for ${client.name} — ${res.detail ?? 'error'}\n`);
+        }
+      } catch (err) {
+        w(`  ${C.red}✗${C.reset} Failed to configure MCP for ${client.name} — ${String(err)}\n`);
+      }
+    }
+    if (client.linkSkills) {
+      try {
+        const summary = client.linkSkills(pluginSetupCtx);
+        if (summary.linked > 0 || summary.unchanged > 0) pluginLinkedSkills = true;
+        if (summary.linked > 0) {
+          w(
+            `  ${C.green}✓${C.reset} ${summary.linked} skill${summary.linked === 1 ? '' : 's'} linked into ${C.dim}${client.name}${C.reset} ${C.dim}(${summary.skillsDir})${C.reset}\n`,
+          );
+        } else if (summary.unchanged > 0 && summary.refused.length === 0) {
+          w(`  ${C.dim}ℹ${C.reset} Skills already linked for ${C.dim}${client.name}${C.reset}\n`);
+        }
+        for (const name of summary.refused) {
+          w(
+            `  ${C.yellow}!${C.reset} Left ${C.dim}${join(summary.skillsDir, name)}${C.reset} alone — not a sessions link\n`,
+          );
+        }
+      } catch (err) {
+        w(`  ${C.red}✗${C.reset} Failed to link skills for ${client.name} — ${String(err)}\n`);
+      }
+    }
+  }
+
   // SessionStart auto-injection hook — opt-in, Claude Code only for now.
   const claudeDetected = detected.some((t) => t.id === 'claude');
   if (claudeDetected && shouldEnableHook(opts)) {
@@ -371,12 +431,10 @@ export function runSetup(opts: SetupOptions = {}): void {
     w(`  ${C.dim}  Disable any time with \`sessions uninstall\`.${C.reset}\n`);
   }
 
-  // Only Claude Code (plugin) and Pi (symlinks) actually receive the skills; printing
-  // this list to a Cursor/Codex-only user advertises skills they never got. The list is
-  // read from the just-installed skills, not hardcoded — the hardcoded version already
-  // shipped without /why once.
+  // Only Claude Code (plugin), Pi (symlinks), and plugin clients that link skills actually
+  // receive them; printing this list to a Cursor/Codex-only user advertises skills they never got.
   const skills = installedSkills();
-  if (detected.some((t) => t.id === 'claude' || t.id === 'pi') && skills.length) {
+  if ((detected.some((t) => t.id === 'claude' || t.id === 'pi') || pluginLinkedSkills) && skills.length) {
     w(`\n  ${C.bold}Skills available:${C.reset}\n`);
     const width = Math.max(...skills.map((s) => s.name.length));
     for (const s of skills) {
@@ -419,6 +477,50 @@ export function runUninstall(): void {
         w(
           `  ${C.green}✓${C.reset} Removed ${removed.length} skill link${removed.length === 1 ? '' : 's'} from ${C.dim}Pi${C.reset}\n`,
         );
+      }
+    }
+  }
+
+  const pluginSetupCtx: PluginSetupContext = {
+    homeDir: getHome(),
+    dataDir: sessionsDir(),
+    pluginSkillsDir: join(pluginDest(), 'skills'),
+    sessionsCommand: sessionsCommand(),
+  };
+  for (const client of getPluginSetupClients()) {
+    let detected = false;
+    try {
+      detected = client.detect(pluginSetupCtx);
+    } catch (err) {
+      w(`  ${C.red}✗${C.reset} Failed to detect ${client.name} — ${String(err)}\n`);
+      continue;
+    }
+    if (!detected) continue;
+    if (client.unwireMcp) {
+      try {
+        const res = client.unwireMcp(pluginSetupCtx);
+        if (res.status === 'added') {
+          w(`  ${C.green}✓${C.reset} Removed MCP config from ${C.dim}${client.name}${C.reset}\n`);
+        } else if (res.status === 'refused' || res.status === 'failed') {
+          w(`  ${C.yellow}!${C.reset} Left ${C.dim}${client.name}${C.reset} alone — ${res.detail ?? res.status}\n`);
+          if (res.status === 'refused' && res.manualCommand) {
+            w(`  ${C.dim}  Run this yourself: ${res.manualCommand}${C.reset}\n`);
+          }
+        }
+      } catch (err) {
+        w(`  ${C.red}✗${C.reset} Failed to remove MCP config from ${client.name} — ${String(err)}\n`);
+      }
+    }
+    if (client.unlinkSkills) {
+      try {
+        const removed = client.unlinkSkills(pluginSetupCtx);
+        if (removed.length) {
+          w(
+            `  ${C.green}✓${C.reset} Removed ${removed.length} skill link${removed.length === 1 ? '' : 's'} from ${C.dim}${client.name}${C.reset}\n`,
+          );
+        }
+      } catch (err) {
+        w(`  ${C.red}✗${C.reset} Failed to remove skill links from ${client.name} — ${String(err)}\n`);
       }
     }
   }

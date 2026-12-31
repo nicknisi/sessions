@@ -23,13 +23,34 @@ import type { UsageEvent } from './parsers/types.ts';
 import { computeCost } from './pricing.ts';
 import { localDate, localHour, weekEnding } from './parsers/util.ts';
 import { resolveProject } from './project.ts';
+import { getPluginProviderLabel, getPluginToolLabel } from '../plugins/registry.ts';
+import type { BuiltinToolId } from './types.ts';
 
 const TOOL_LABEL = {
   'claude-code': 'Claude Code',
   pi: 'Pi',
   codex: 'Codex',
   opencode: 'OpenCode', // sessions-local extension — not in upstream tokenmaxing (see header)
-} satisfies Record<ToolId, string>;
+} satisfies Record<BuiltinToolId, string>;
+
+function toolLabel(id: ToolId): string {
+  switch (id) {
+    case 'claude-code':
+      return TOOL_LABEL['claude-code'];
+    case 'pi':
+      return TOOL_LABEL.pi;
+    case 'codex':
+      return TOOL_LABEL.codex;
+    case 'opencode':
+      return TOOL_LABEL.opencode;
+    default:
+      return getPluginToolLabel(id) ?? id;
+  }
+}
+
+function providerLabel(id: string): string {
+  return (Object.hasOwn(PROVIDER_LABEL, id) ? PROVIDER_LABEL[id] : undefined) ?? getPluginProviderLabel(id) ?? id;
+}
 interface ProviderLabels {
   [provider: string]: string;
 }
@@ -290,7 +311,7 @@ function deriveTopLevel(daily: DailyEntry[]) {
   const byTool: ToolBreakdown[] = [...byToolMap.entries()]
     .map(([id, v]) => ({
       id,
-      label: TOOL_LABEL[id] ?? id,
+      label: toolLabel(id),
       tokens: v.tokens,
       costUSD: round2(v.costUSD),
       sessions: v.sessions,
@@ -299,7 +320,7 @@ function deriveTopLevel(daily: DailyEntry[]) {
     .sort((a, b) => b.costUSD - a.costUSD);
 
   const byProvider: ProviderBreakdown[] = [...byProviderMap.entries()]
-    .map(([id, v]) => ({ id, label: PROVIDER_LABEL[id] ?? id, tokens: v.tokens, costUSD: round2(v.costUSD) }))
+    .map(([id, v]) => ({ id, label: providerLabel(id), tokens: v.tokens, costUSD: round2(v.costUSD) }))
     .sort((a, b) => b.costUSD - a.costUSD);
 
   const byModel: ModelBreakdown[] = [...byModelMap.values()]

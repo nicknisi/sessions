@@ -7,6 +7,7 @@ import {
   asJsonNumber,
   type JsonValue,
 } from './extract-util';
+import { extractNormalizedErrors } from './plugins/normalize';
 
 export const MAX_ERROR_MESSAGES = 20;
 export const MAX_ERROR_LEN = 300;
@@ -107,5 +108,6 @@ export function extractErrors(lines: string[], tool: Tool): SessionErrors {
   else if (tool === 'codex') extractCodex(lines, push);
   else if (tool === 'pi') extractPi(lines, push);
   else if (tool === 'opencode') extractOpencode(lines, push);
+  else extractNormalizedErrors(lines, push);
   return { errored: count > 0, count, messages };
 }
