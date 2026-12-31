@@ -103,7 +103,7 @@ main() {
   cache="${SESSIONS_CACHE_DIR:-$HOME/.cache/sessions}"
   size=$(du -sh "$cache" 2>/dev/null | awk '{print $1}')
   say "cached ${size:-some files} in $cache so a re-run is fast. Remove it any time: rm -rf '$cache'"
-  say "search and agent memory over these sessions: brew install nicknisi/formulae/sessions"
+  say "search and agent memory over these sessions: brew install nicknisi/tap/sessions"
   return "$status"
 }
 

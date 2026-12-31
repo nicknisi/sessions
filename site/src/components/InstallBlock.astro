@@ -12,7 +12,7 @@ const { variant = 'secondary', caret = false, class: className = '' } = Astro.pr
 // Two commands, one clipboard payload. Pasted together they install the binary
 // and wire the MCP server into every agent CLI already on the machine, which is
 // the whole setup — there is no third step.
-const LINES = ['brew install nicknisi/formulae/sessions', 'sessions setup'];
+const LINES = ['brew install nicknisi/tap/sessions', 'sessions setup'];
 const payload = LINES.join('\n');
 
 const button =

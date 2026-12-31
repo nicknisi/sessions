@@ -25,13 +25,13 @@ Every AI coding session leaves a transcript behind. Claude Code buries them in `
 ### Homebrew
 
 ```sh
-brew install nicknisi/formulae/sessions
+brew install nicknisi/tap/sessions
 ```
 
 Or, equivalently:
 
 ```sh
-brew tap nicknisi/formulae
+brew tap nicknisi/tap
 brew install sessions
 ```
 

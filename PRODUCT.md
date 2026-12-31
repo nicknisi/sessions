@@ -49,7 +49,7 @@ The three surfaces the site must carry:
 
 ## Operating Context
 
-Installed with `brew install nicknisi/formulae/sessions`, then `sessions setup`,
+Installed with `brew install nicknisi/tap/sessions`, then `sessions setup`,
 which detects installed tools (Claude Code, Cursor, Codex), writes the MCP config,
 and registers the plugin so the skills are discoverable. Everything after that
 happens in a terminal or in a browser tab the CLI opened itself.

@@ -23,7 +23,7 @@ export const PLATFORM_PACKAGES = {
 
 const FALLBACK_HINT =
   'Run without Node: curl -fsSL https://sessions.engineering/wrapped | sh\n' +
-  'Or install via Homebrew: brew install nicknisi/formulae/sessions';
+  'Or install via Homebrew: brew install nicknisi/tap/sessions';
 
 /**
  * Resolve the platform binary path or return an actionable error message.
